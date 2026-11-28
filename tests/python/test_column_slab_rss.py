@@ -1,16 +1,23 @@
-"""Peak RSS of read_column_slabs stays within read_con.
+"""Peak RSS of read_column_slabs stays under read_con.
 
 This is a correctness check of the resident set, not a timing benchmark.
-The file is 50 frames of 40000 atoms. Coordinates change on every frame,
-so the read does not take the repeated-tile path.
+The plain file is 50 frames of 40000 atoms. Coordinates change on every
+frame, so the read does not take the repeated-tile path. The copying
+fill sits within about 8 MB of read_con, so the plain-file bound is
+read_con minus 20 MB. A fresh interpreter measures each sample.
 """
 
 from __future__ import annotations
 
+import gzip
 import subprocess
 import sys
 import textwrap
 from pathlib import Path
+
+# KB. The in-place fill is about 30 MB under read_con. The copying fill
+# is at most about 8 MB under it, so 20 MB rejects that path.
+_PLAIN_MARGIN_KB = 20 * 1024
 
 _CHILD = textwrap.dedent(
     """
@@ -21,8 +28,10 @@ _CHILD = textwrap.dedent(
 
     import readcon
 
-    path, mode, threads = sys.argv[1:]
+    path, mode, threads, n_frames, n_atoms, kind = sys.argv[1:]
     threads = int(threads)
+    n_frames = int(n_frames)
+    n_atoms = int(n_atoms)
 
     def vmhwm() -> int:
         with open("/proc/self/status", encoding="ascii") as handle:
@@ -31,31 +40,58 @@ _CHILD = textwrap.dedent(
                     return int(line.split()[1])
         raise SystemExit("VmHWM missing")
 
+    digest = ""
+    exc_type = ""
+    exc_message = ""
+    copies = 0
     if mode == "slabs":
-        got = readcon.read_column_slabs(path, n_threads=threads)
-        hwm = vmhwm()
-        positions = np.asarray(got["positions"])
-        assert positions.shape == (50, 40000, 3)
-        digest = hashlib.sha256(np.ascontiguousarray(positions).tobytes()).hexdigest()
+        try:
+            got = readcon.read_column_slabs(path, n_threads=threads)
+        except Exception as exc:
+            hwm = vmhwm()
+            exc_type = type(exc).__name__
+            exc_message = str(exc)
+        else:
+            hwm = vmhwm()
+            copies = readcon.column_fill_staging_copies()
+            if kind == "ok":
+                positions = np.asarray(got["positions"])
+                assert positions.shape == (n_frames, n_atoms, 3)
+                digest = hashlib.sha256(
+                    np.ascontiguousarray(positions).tobytes()
+                ).hexdigest()
     elif mode == "con":
-        frames = readcon.read_con(path, n_threads=threads)
-        hwm = vmhwm()
-        assert len(frames) == 50
-        digest = hashlib.sha256()
-        for frame in frames:
-            xyz = np.ascontiguousarray(np.asarray(frame.xyz), dtype=np.float64)
-            digest.update(xyz.tobytes())
-        digest = digest.hexdigest()
+        try:
+            frames = readcon.read_con(path, n_threads=threads)
+        except Exception as exc:
+            hwm = vmhwm()
+            exc_type = type(exc).__name__
+            exc_message = str(exc)
+        else:
+            hwm = vmhwm()
+            if kind == "ok":
+                assert len(frames) == n_frames
+                digest_hash = hashlib.sha256()
+                for frame in frames:
+                    xyz = np.ascontiguousarray(
+                        np.asarray(frame.xyz), dtype=np.float64
+                    )
+                    digest_hash.update(xyz.tobytes())
+                digest = digest_hash.hexdigest()
     else:
         raise SystemExit(mode)
-    print(f"{hwm} {digest}")
+    print(hwm)
+    print(digest)
+    print(copies)
+    print(exc_type)
+    print(exc_message)
     """
 )
 
 
-def _write_large(path: Path) -> None:
-    n_atoms = 40_000
-    n_frames = 50
+def _write_coords(
+    path: Path, n_atoms: int, n_frames: int, *, bad_frame: int | None
+) -> None:
     header = (
         "large\n"
         '{"con_spec_version":2}\n'
@@ -74,28 +110,88 @@ def _write_large(path: Path) -> None:
             handle.write(header)
             shift = frame * 0.01
             for atom in range(n_atoms):
-                handle.write(f"{shift + atom * 1e-5:.6f} 0.500000 -0.250000 0 {atom}\n")
+                if bad_frame == frame and atom == 0:
+                    handle.write(f"bad 0.500000 -0.250000 0 {atom}\n")
+                else:
+                    handle.write(
+                        f"{shift + atom * 1e-5:.6f} 0.500000 -0.250000 0 {atom}\n"
+                    )
 
 
-def _measure(path: Path, mode: str, threads: int) -> tuple[int, str]:
+def _measure(
+    path: Path, mode: str, threads: int, n_frames: int, n_atoms: int, kind: str
+) -> tuple[int, str, int, str, str]:
     proc = subprocess.run(
-        [sys.executable, "-c", _CHILD, str(path), mode, str(threads)],
+        [
+            sys.executable,
+            "-c",
+            _CHILD,
+            str(path),
+            mode,
+            str(threads),
+            str(n_frames),
+            str(n_atoms),
+            kind,
+        ],
         check=False,
         capture_output=True,
         text=True,
     )
     assert proc.returncode == 0, proc.stderr
-    hwm, digest = proc.stdout.split()
-    return int(hwm), digest
+    hwm, digest, copies, exc_type, exc_message = proc.stdout.splitlines()
+    return int(hwm), digest, int(copies), exc_type, exc_message
+
+
+def _pair(
+    path: Path,
+    threads: int,
+    n_frames: int,
+    n_atoms: int,
+    *,
+    kind: str,
+    margin_kb: int,
+) -> None:
+    slab_hwm, slab_hash, copies, slab_type, slab_message = _measure(
+        path, "slabs", threads, n_frames, n_atoms, kind
+    )
+    con_hwm, con_hash, _, con_type, con_message = _measure(
+        path, "con", threads, n_frames, n_atoms, kind
+    )
+    if kind == "ok":
+        assert slab_hash == con_hash
+        assert copies == 0, (threads, copies, path.name)
+        assert slab_type == "" and con_type == ""
+    else:
+        assert slab_type == con_type, (slab_type, con_type, threads, path.name)
+        assert slab_message == con_message
+        assert slab_type != ""
+    assert slab_hwm + margin_kb <= con_hwm, (
+        threads,
+        slab_hwm,
+        con_hwm,
+        margin_kb,
+        path.name,
+        path.stat().st_size,
+    )
 
 
 def test_column_slab_rss_stays_within_read_con(tmp_path: Path) -> None:
-    path = tmp_path / "large.con"
-    _write_large(path)
-    size = path.stat().st_size
+    plain = tmp_path / "large.con"
+    _write_coords(plain, 40_000, 50, bad_frame=None)
+    size = plain.stat().st_size
     assert size >= 60_000_000
-    for threads in (1, 4):
-        slab_hwm, slab_hash = _measure(path, "slabs", threads)
-        con_hwm, con_hash = _measure(path, "con", threads)
-        assert slab_hash == con_hash
-        assert slab_hwm <= con_hwm, (threads, slab_hwm, con_hwm, size)
+    gzip_path = tmp_path / "large.con.gz"
+    gzip_path.write_bytes(gzip.compress(plain.read_bytes(), mtime=0))
+    wide = tmp_path / "wide.con"
+    _write_coords(wide, 1_000_000, 1, bad_frame=None)
+    bad = tmp_path / "bad.con"
+    _write_coords(bad, 40_000, 50, bad_frame=1)
+    bad_gz = tmp_path / "bad.con.gz"
+    bad_gz.write_bytes(gzip.compress(bad.read_bytes(), mtime=0))
+    threads = (1, 2, 4, 8)
+    for count in threads:
+        _pair(plain, count, 50, 40_000, kind="ok", margin_kb=_PLAIN_MARGIN_KB)
+        _pair(gzip_path, count, 50, 40_000, kind="ok", margin_kb=0)
+        _pair(wide, count, 1, 1_000_000, kind="ok", margin_kb=0)
+        _pair(bad, count, 50, 40_000, kind="err", margin_kb=0)
+        _pair(bad_gz, count, 50, 40_000, kind="err", margin_kb=0)

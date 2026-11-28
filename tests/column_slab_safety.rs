@@ -1761,6 +1761,9 @@ fn tile_label(name: &str) -> &'static str {
         "magmoms" => "Magmoms of Component 1",
         "velocities" => "Velocities of Component 1",
         "forces" => "Forces of Component 1",
+        "energies" => "Energies of Component 1",
+        "displacements" => "Displacements of Component 1",
+        "spreads" => "Spreads of Component 1",
         _ => panic!("unknown section {name}"),
     }
 }
@@ -1772,6 +1775,9 @@ fn tile_rows(name: &str) -> (&'static str, &'static str) {
         "magmoms" => ("0.25 -0.5 0.75 0 0", "1.25 0.5 1.75 0 1"),
         "velocities" => ("0.4 0.5 0.6 0 0", "1.4 1.5 1.6 0 1"),
         "forces" => ("-0.7 0.8 -0.9 0 0", "0.3 1.8 0.1 0 1"),
+        "energies" => ("-3.25 0 0", "2.0 0 1"),
+        "displacements" => ("1.25 0.0 -1.5 0 0", "0.5 0.25 -0.5 0 1"),
+        "spreads" => ("0.0 0.125 0.375 0 0", "0.25 0.0 0.125 0 1"),
         _ => panic!("unknown section {name}"),
     }
 }
@@ -1851,17 +1857,20 @@ fn assert_repeated_tile(section: &str, motion: &str, copies: usize, threads: usi
     let mut charges = sections.charges.then(|| vec![0.0; n1]);
     let mut spins = sections.spins.then(|| vec![0.0; n1]);
     let mut magmoms = sections.magmoms.then(|| vec![0.0; n3]);
+    let mut energies = sections.energies.then(|| vec![0.0; n1]);
+    let mut displacements = sections.displacements.then(|| vec![0.0; n3]);
+    let mut spreads = sections.spreads.then(|| vec![0.0; n3]);
     let filled = {
         let slabs = Slabs {
             positions: &mut positions,
             velocities: velocities.as_deref_mut(),
             forces: forces.as_deref_mut(),
-            energies: None,
+            energies: energies.as_deref_mut(),
             charges: charges.as_deref_mut(),
             spins: spins.as_deref_mut(),
             magmoms: magmoms.as_deref_mut(),
-            displacements: None,
-            spreads: None,
+            displacements: displacements.as_deref_mut(),
+            spreads: spreads.as_deref_mut(),
         };
         if threads >= 2 {
             fill_bytes_threaded(
@@ -1883,6 +1892,11 @@ fn assert_repeated_tile(section: &str, motion: &str, copies: usize, threads: usi
         for (atom_index, atom) in frame.atom_data.iter().enumerate() {
             let at = frame_index * n_atoms + atom_index;
             let where_ = format!("{name} threads {threads} frame {frame_index} atom {atom_index}");
+            assert_eq!(
+                xyz_at(&positions, n_atoms, frame_index, atom_index),
+                frame.xyz_at(atom_index),
+                "position {where_}"
+            );
             if sections.charges {
                 let got = charges.as_ref().expect("charges")[at];
                 assert_eq!(atom.charge(), Some(got), "charge {where_}");
@@ -1918,6 +1932,28 @@ fn assert_repeated_tile(section: &str, motion: &str, copies: usize, threads: usi
                 );
                 assert_eq!(atom.force(), Some(got), "force {where_}");
             }
+            if sections.energies {
+                let got = energies.as_ref().expect("energies")[at];
+                assert_eq!(atom.energy(), Some(got), "energy {where_}");
+            }
+            if sections.displacements {
+                let got = xyz_at(
+                    displacements.as_ref().expect("displacements"),
+                    n_atoms,
+                    frame_index,
+                    atom_index,
+                );
+                assert_eq!(atom.displacement(), Some(got), "displacement {where_}");
+            }
+            if sections.spreads {
+                let got = xyz_at(
+                    spreads.as_ref().expect("spreads"),
+                    n_atoms,
+                    frame_index,
+                    atom_index,
+                );
+                assert_eq!(atom.spread(), Some(got), "spread {where_}");
+            }
             if atom_index == 0 {
                 match section {
                     "charges" => {
@@ -1945,6 +1981,44 @@ fn assert_repeated_tile(section: &str, motion: &str, copies: usize, threads: usi
                             "slab {where_}"
                         );
                     }
+                    "energies" => {
+                        assert_eq!(atom.energy(), Some(-3.25), "reader {where_}");
+                        assert_eq!(
+                            energies.as_ref().expect("energies")[at],
+                            -3.25,
+                            "slab {where_}"
+                        );
+                    }
+                    "displacements" => {
+                        assert_eq!(
+                            atom.displacement(),
+                            Some([1.25, 0.0, -1.5]),
+                            "reader {where_}"
+                        );
+                        assert_eq!(
+                            xyz_at(
+                                displacements.as_ref().expect("displacements"),
+                                n_atoms,
+                                frame_index,
+                                atom_index
+                            ),
+                            [1.25, 0.0, -1.5],
+                            "slab {where_}"
+                        );
+                    }
+                    "spreads" => {
+                        assert_eq!(atom.spread(), Some([0.0, 0.125, 0.375]), "reader {where_}");
+                        assert_eq!(
+                            xyz_at(
+                                spreads.as_ref().expect("spreads"),
+                                n_atoms,
+                                frame_index,
+                                atom_index
+                            ),
+                            [0.0, 0.125, 0.375],
+                            "slab {where_}"
+                        );
+                    }
                     _ => {}
                 }
             }
@@ -1966,10 +2040,139 @@ fn repeated_scalar_tiles_match_the_frame_reader() {
         ("magmoms", "velocities", 4),
         ("magmoms", "velocities", 170),
         ("spins", "velocities", 4),
+        ("energies", "velocities", 4),
+        ("displacements", "velocities", 4),
+        ("spreads", "forces", 4),
     ];
     for &(section, motion, copies) in &cases {
         for threads in [1usize, 2, 4] {
             assert_repeated_tile(section, motion, copies, threads);
         }
+    }
+    assert_later_charge_is_not_painted_from_frame_zero();
+    assert_two_cu_atoms_share_one_symbol();
+}
+
+/// Two Cu atoms in one charges section. `intern` is called once per atom.
+/// Skipping the table hit leaves `symbols.len() == 2` and `sym_index == [0, 1]`.
+fn assert_two_cu_atoms_share_one_symbol() {
+    let bytes = b"\
+seed
+{\"con_spec_version\":2,\"sections\":[\"charges\"]}
+1.0 1.0 1.0
+90 90 90
+0 0
+0 0 0
+1
+2
+63.546
+Cu
+Coordinates of Component 1
+0.0 0.0 0.0 0 0
+0.1 0.0 0.0 0 1
+
+Cu
+Charges of Component 1
+0.1 0 0
+0.2 0 1
+";
+    let layout = layout_bytes(bytes).expect("two Cu layout");
+    assert_eq!(layout.n_atoms, 2);
+    assert!(layout.sections.charges);
+    let n3 = layout.n_atoms * 3;
+    let mut positions = vec![0.0; n3];
+    let mut charges = vec![0.0; layout.n_atoms];
+    let columns = fill_bytes(
+        bytes,
+        layout.n_frames,
+        layout.n_atoms,
+        layout.sections,
+        Slabs {
+            positions: &mut positions,
+            velocities: None,
+            forces: None,
+            energies: None,
+            charges: Some(&mut charges),
+            spins: None,
+            magmoms: None,
+            displacements: None,
+            spreads: None,
+        },
+    )
+    .expect("two Cu fill");
+    assert_eq!(columns.symbols.len(), 1);
+    assert_eq!(columns.sym_index, vec![0, 0]);
+    assert_eq!(columns.symbol_at(0, 0), "Cu");
+    assert_eq!(columns.symbol_at(0, 1), "Cu");
+    assert_eq!(charges, vec![0.1, 0.2]);
+}
+
+/// Three charge frames. Copies 0 and 1 match. Copy 2 changes `-0.25` to
+/// `-1.25` without changing the byte length. `repeated_span` must not
+/// treat that copy as the first frame. Three copies stay on the serial
+/// `(1..copies).all` check when the parallel feature is on: that check
+/// only hands four or more copies to rayon.
+fn assert_later_charge_is_not_painted_from_frame_zero() {
+    let mut bytes = tile_bytes("charges", "velocities", 3);
+    let needle = b"-0.25";
+    let mut found = 0usize;
+    let mut index = 0usize;
+    while index + needle.len() <= bytes.len() {
+        if &bytes[index..index + needle.len()] == needle {
+            found += 1;
+            if found == 3 {
+                bytes[index + 1] = b'1';
+                break;
+            }
+        }
+        index += 1;
+    }
+    assert_eq!(found, 3, "third charge row");
+    assert!(bytes.windows(5).any(|row| row == b"-1.25"));
+    assert_eq!(bytes.len(), tile_bytes("charges", "velocities", 3).len());
+    for threads in [1usize, 2, 4] {
+        let layout = layout_bytes(&bytes).expect("layout");
+        let n_frames = layout.n_frames;
+        let n_atoms = layout.n_atoms;
+        let n1 = n_frames * n_atoms;
+        let n3 = n1 * 3;
+        let mut positions = vec![0.0; n3];
+        let mut velocities = vec![0.0; n3];
+        let mut charges = vec![0.0; n1];
+        let filled = {
+            let slabs = Slabs {
+                positions: &mut positions,
+                velocities: Some(&mut velocities),
+                forces: None,
+                energies: None,
+                charges: Some(&mut charges),
+                spins: None,
+                magmoms: None,
+                displacements: None,
+                spreads: None,
+            };
+            if threads >= 2 {
+                fill_bytes_threaded(
+                    &bytes,
+                    n_frames,
+                    n_atoms,
+                    layout.sections,
+                    threads,
+                    &layout.frame_offsets,
+                    layout.frames_end,
+                    slabs,
+                )
+            } else {
+                fill_bytes(&bytes, n_frames, n_atoms, layout.sections, slabs)
+            }
+        };
+        filled.unwrap_or_else(|err| panic!("later charge threads {threads}: {err:?}"));
+        assert_eq!(charges[0], -0.25, "frame 0 threads {threads}");
+        assert_eq!(charges[n_atoms], -0.25, "frame 1 threads {threads}");
+        assert_eq!(
+            charges[2 * n_atoms],
+            -1.25,
+            "frame 2 threads {threads} painted frame 0"
+        );
     }
 }

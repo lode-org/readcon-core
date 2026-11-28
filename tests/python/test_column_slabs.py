@@ -234,10 +234,14 @@ def _assert_no_frames(path: Path, threads: int) -> None:
     assert positions.shape == (0, 0, 3)
     assert positions.dtype == np.float64
     assert positions.flags["C_CONTIGUOUS"]
-    assert np.asarray(got["masses"]).shape == (0, 0)
+    masses = np.asarray(got["masses"])
+    assert masses.shape == (0, 0)
+    assert masses.dtype == np.float64
     assert np.asarray(got["fixed"]).shape == (0, 0, 3)
     assert np.asarray(got["fixed"]).dtype == np.float64
-    assert np.asarray(got["cell"]).shape == (0, 6)
+    cell = np.asarray(got["cell"])
+    assert cell.shape == (0, 6)
+    assert cell.dtype == np.float64
     assert np.asarray(got["atom_ids"]).shape == (0, 0)
     assert np.asarray(got["atom_ids"]).dtype == np.uint64
     assert np.asarray(got["atomic_numbers"]).shape == (0, 0)
@@ -258,7 +262,44 @@ def _assert_no_frames(path: Path, threads: int) -> None:
         assert np.array_equal(np.asarray(got[key]), np.asarray(full[key]))
 
 
-def test_zero_atom_then_frame_is_not_an_empty_file() -> None:
+def _ragged_frame(n_atoms: int) -> str:
+    rows = "\n".join(f"0.1 -0.2 0.3 0 {atom}" for atom in range(n_atoms))
+    return (
+        "seed\n"
+        '{"con_spec_version":2}\n'
+        "1.0 1.0 1.0\n"
+        "90 90 90\n"
+        "0 0\n"
+        "0 0 0\n"
+        "1\n"
+        f"{n_atoms}\n"
+        "1.0\n"
+        "H\n"
+        "Coordinates of Component 1\n"
+        f"{rows}\n"
+    )
+
+
+def _assert_ragged_counts(path: Path, counts: list[int]) -> None:
+    import readcon
+
+    name = str(path)
+    fresh = readcon.read_con(name)
+    with pytest.raises(ValueError) as columns:
+        fresh.columns()
+    message = str(columns.value)
+    assert message == "columns() needs the same atom count in every frame"
+    assert "column fill failed" not in message
+    for threads in (1, 2, 4):
+        frames = readcon.read_con(name, n_threads=threads)
+        assert [len(frame.atoms) for frame in frames] == counts
+        with pytest.raises(ValueError) as slabs:
+            readcon.read_column_slabs(name, n_threads=threads)
+        assert type(slabs.value) is type(columns.value)
+        assert str(slabs.value) == message
+
+
+def test_zero_atom_then_frame_is_not_an_empty_file(tmp_path: Path) -> None:
     import readcon
 
     path = VALID / "zero_atom_then_frame.con"
@@ -276,6 +317,14 @@ def test_zero_atom_then_frame_is_not_an_empty_file() -> None:
         assert type(slabs.value) is type(columns.value)
         assert str(slabs.value) == message
         assert "no frames" not in message
+        assert "column fill failed" not in str(slabs.value)
+    for counts in ([2, 1], [1, 2], [1, 3], [3, 3, 2], [1, 1, 2]):
+        raw = "".join(_ragged_frame(count) for count in counts)
+        shaped = tmp_path / (
+            "ragged-" + "-".join(str(count) for count in counts) + ".con"
+        )
+        shaped.write_text(raw, encoding="ascii")
+        _assert_ragged_counts(shaped, counts)
 
 
 def test_empty_inputs_match_read_con(tmp_path: Path) -> None:
@@ -285,6 +334,8 @@ def test_empty_inputs_match_read_con(tmp_path: Path) -> None:
     cases = {
         "empty": b"",
         "whitespace-spaces": b"   \n\n\t",
+        "whitespace-form-feed": b"\x0c",
+        "whitespace-form-feed-line": b"\x0c\n",
         "whitespace-vt": b"\x0b",
         "whitespace-nbsp": "\u00a0".encode(),
         "whitespace-nel": "\u0085".encode(),
@@ -715,6 +766,9 @@ def _tile_frame(section: str, motion: str) -> str:
         "magmoms": "Magmoms of Component 1",
         "velocities": "Velocities of Component 1",
         "forces": "Forces of Component 1",
+        "energies": "Energies of Component 1",
+        "displacements": "Displacements of Component 1",
+        "spreads": "Spreads of Component 1",
     }
     rows = {
         "charges": ("-0.25 0 0", "0.0 0 1"),
@@ -722,6 +776,9 @@ def _tile_frame(section: str, motion: str) -> str:
         "magmoms": ("0.25 -0.5 0.75 0 0", "1.25 0.5 1.75 0 1"),
         "velocities": ("0.4 0.5 0.6 0 0", "1.4 1.5 1.6 0 1"),
         "forces": ("-0.7 0.8 -0.9 0 0", "0.3 1.8 0.1 0 1"),
+        "energies": ("-3.25 0 0", "2.0 0 1"),
+        "displacements": ("1.25 0.0 -1.5 0 0", "0.5 0.25 -0.5 0 1"),
+        "spreads": ("0.0 0.125 0.375 0 0", "0.25 0.0 0.125 0 1"),
     }
     lines = [
         "seed",
@@ -759,11 +816,15 @@ def test_repeated_scalar_tiles_match_read_con(tmp_path: Path) -> None:
         ("magmoms", "velocities", 4, 1160),
         ("magmoms", "velocities", 170, 49300),
         ("spins", "velocities", 4, 1064),
+        ("energies", "velocities", 4, None),
+        ("displacements", "velocities", 4, None),
+        ("spreads", "forces", 4, None),
     )
     for section, motion, copies, nbytes in cases:
         frame = _tile_frame(section, motion)
         raw = (frame * copies).encode()
-        assert len(raw) == nbytes
+        if nbytes is not None:
+            assert len(raw) == nbytes
         if copies == 170:
             assert len(raw) > 48 * 1024
         path = tmp_path / f"{section}-{motion}-{copies}.con"
@@ -790,6 +851,23 @@ def test_repeated_scalar_tiles_match_read_con(tmp_path: Path) -> None:
                     assert slab[index, 0] == 1.5, where
                     assert slab[index, 0] == atoms[0].spin
                     assert slab[index, 1] == atoms[1].spin
+                elif section == "energies":
+                    slab = np.asarray(got["energies"])
+                    assert atoms[0].energy == -3.25
+                    assert atoms[1].energy == 2.0
+                    assert slab[index, 0] == -3.25, where
+                    assert slab[index, 1] == 2.0, where
+                elif section == "displacements":
+                    slab = np.asarray(got["displacements"])
+                    expect = (1.25, 0.0, -1.5)
+                    assert (atoms[0].dx, atoms[0].dy, atoms[0].dz) == expect
+                    assert tuple(slab[index, 0]) == expect, where
+                elif section == "spreads":
+                    slab = np.asarray(got["spreads"])
+                    expect = (0.0, 0.125, 0.375)
+                    assert (atoms[0].sx, atoms[0].sy, atoms[0].sz) == expect
+                    assert tuple(slab[index, 0]) == expect, where
+                    assert tuple(slab[index, 1]) == (0.25, 0.0, 0.125), where
                 else:
                     slab = np.asarray(got["magmoms"])
                     expect = (0.25, -0.5, 0.75)
@@ -805,6 +883,11 @@ def test_repeated_scalar_tiles_match_read_con(tmp_path: Path) -> None:
                         atoms[1].my,
                         atoms[1].mz,
                     )
+                assert tuple(np.asarray(got["positions"])[index, 0]) == (
+                    atoms[0].x,
+                    atoms[0].y,
+                    atoms[0].z,
+                )
                 if motion == "velocities":
                     slab = np.asarray(got["velocities"])
                     assert tuple(slab[index, 0]) == (
@@ -829,3 +912,298 @@ def test_repeated_scalar_tiles_match_read_con(tmp_path: Path) -> None:
                         atoms[1].fy,
                         atoms[1].fz,
                     )
+    _assert_later_charge(tmp_path)
+    _assert_doubled_energy_file(tmp_path)
+    _assert_symbol_identity(tmp_path)
+    _assert_section_unions(tmp_path)
+
+
+def _assert_later_charge(tmp_path: Path) -> None:
+    """Copy 2 changes `-0.25` to `-1.25` at the same width."""
+    import readcon
+
+    frame = _tile_frame("charges", "velocities")
+    # Three copies, not four. At two or more threads a fourth copy takes the
+    # rayon check, and the serial `(1..copies).all` line would stay untested.
+    raw = (frame * 3).encode()
+    needle = b"-0.25"
+    found = 0
+    start = 0
+    while True:
+        at = raw.find(needle, start)
+        if at < 0:
+            break
+        found += 1
+        if found == 3:
+            raw = raw[: at + 1] + b"1" + raw[at + 2 :]
+            break
+        start = at + 1
+    assert found == 3
+    assert raw.count(b"-1.25") == 1
+    path = tmp_path / "later-charge.con"
+    path.write_bytes(raw)
+    for threads in (1, 2, 4):
+        frames = readcon.read_con(str(path), n_threads=threads)
+        got = readcon.read_column_slabs(str(path), n_threads=threads)
+        charges = np.asarray(got["charges"])
+        assert charges[0, 0] == -0.25
+        assert charges[1, 0] == -0.25
+        assert charges[2, 0] == -1.25, threads
+        assert charges[2, 0] == list(frames[2].atoms)[0].charge
+
+
+def _assert_symbol_identity(tmp_path: Path) -> None:
+    """One interned Cu for two atoms, and a later frame keeps its own symbol."""
+    import sys
+
+    import readcon
+
+    two = (
+        "seed\n"
+        '{"con_spec_version":2,"sections":["charges"]}\n'
+        "1.0 1.0 1.0\n"
+        "90 90 90\n"
+        "0 0\n"
+        "0 0 0\n"
+        "1\n"
+        "2\n"
+        "63.546\n"
+        "Cu\n"
+        "Coordinates of Component 1\n"
+        "0.0 0.0 0.0 0 0\n"
+        "0.1 0.0 0.0 0 1\n"
+        "\n"
+        "Cu\n"
+        "Charges of Component 1\n"
+        "0.1 0 0\n"
+        "0.2 0 1\n"
+    )
+    cu_path = tmp_path / "two-cu.con"
+    cu_path.write_text(two, encoding="ascii")
+    got = readcon.read_column_slabs(str(cu_path))
+    row = got["symbols"][0]
+    assert row[0] == "Cu" and row[1] == "Cu"
+    assert row[0] is row[1]
+    assert row[0] is sys.intern("Cu")
+
+    def species(symbol: str) -> str:
+        return (
+            "seed\n"
+            '{"con_spec_version":2}\n'
+            "1.0 1.0 1.0\n"
+            "90 90 90\n"
+            "0 0\n"
+            "0 0 0\n"
+            "1\n"
+            "1\n"
+            "1.0\n"
+            f"{symbol}\n"
+            "Coordinates of Component 1\n"
+            "0.1 -0.2 0.3 0 0\n"
+        )
+
+    species_path = tmp_path / "h-then-he.con"
+    species_path.write_text(species("H") + species("He"), encoding="ascii")
+    got = readcon.read_column_slabs(str(species_path), n_threads=2)
+    assert [list(row) for row in got["symbols"]] == [["H"], ["He"]]
+    assert got["symbols"][0][0] is sys.intern("H")
+    assert got["symbols"][1][0] is sys.intern("He")
+
+
+def _assert_doubled_energy_file(tmp_path: Path) -> None:
+    import readcon
+
+    one = (VALID / "energy_matches_rows.con").read_bytes()
+    target = tmp_path / "energy-twice.con"
+    target.write_bytes(one + one)
+    for threads in (2, 4):
+        got = readcon.read_column_slabs(str(target), n_threads=threads)
+        energies = np.asarray(got["energies"])
+        assert energies.shape == (2, 2)
+        assert list(energies[0]) == [1.0, 2.0], threads
+        assert list(energies[1]) == [1.0, 2.0], threads
+        assert readcon.column_fill_staging_copies() == 0
+
+
+def _section_frame(n_atoms: int, sections: tuple[str, ...], *, shape: bool) -> str:
+    if shape:
+        box = "10.0 12.0 14.0"
+        coord = "-5.0 -7.9 0.2 0 0"
+        vector = "0.1 -0.2 0.3 0 0"
+    else:
+        box = "1.0 1.0 1.0"
+        coord = None
+        vector = None
+    meta = '{"con_spec_version":2}'
+    if sections:
+        listed = ",".join(f'"{name}"' for name in sections)
+        meta = '{"con_spec_version":2,"sections":[%s]}' % listed
+    coords = []
+    for atom in range(n_atoms):
+        if coord is not None:
+            coords.append(coord)
+        else:
+            coords.append(f"0.1 -0.2 0.3 0 {atom}")
+    lines = [
+        "seed",
+        meta,
+        box,
+        "90 90 90",
+        "0 0",
+        "0 0 0",
+        "1",
+        str(n_atoms),
+        "1.0",
+        "H",
+        "Coordinates of Component 1",
+        *coords,
+    ]
+    labels = {
+        "charges": "Charges",
+        "spins": "Spins",
+        "magmoms": "Magmoms",
+        "velocities": "Velocities",
+        "forces": "Forces",
+        "displacements": "Displacements",
+        "energies": "Energies",
+        "spreads": "Spreads",
+    }
+    scalar = {"charges", "spins", "energies"}
+    for name in sections:
+        lines.extend(["", "H", f"{labels[name]} of Component 1"])
+        for atom in range(n_atoms):
+            if name in scalar:
+                value = "-0.25" if atom == 0 else "0.0"
+                lines.append(f"{value} 0 {atom}")
+            elif vector is not None and name in {"velocities", "forces"}:
+                lines.append(vector)
+            elif name == "displacements":
+                lines.append(f"1.25 0.0 -1.5 0 {atom}")
+            else:
+                lines.append(f"0.4 0.5 0.6 0 {atom}")
+    return "\n".join(lines) + "\n"
+
+
+def _assert_matches_columns(path: Path, threads: int) -> None:
+    import readcon
+
+    frames = readcon.read_con(str(path), n_threads=threads)
+    full = frames.columns()
+    got = readcon.read_column_slabs(str(path), n_threads=threads)
+    assert got["n_frames"] == full["n_frames"]
+    assert got["n_atoms"] == full["n_atoms"]
+    for key in (
+        "positions",
+        "masses",
+        "fixed",
+        "cell",
+        "atom_ids",
+        "atomic_numbers",
+        "velocities",
+        "forces",
+    ):
+        column = full[key]
+        if column is None:
+            assert got[key] is None, (path.name, key, threads)
+            continue
+        slab = np.asarray(got[key])
+        expect = np.asarray(column)
+        assert slab.dtype == expect.dtype, (path.name, key, slab.dtype, expect.dtype)
+        assert slab.shape == expect.shape, (path.name, key)
+        assert np.array_equal(slab, expect), (path.name, key, threads)
+    parsed = [[list(frame.atoms) for frame in frames]]
+    atoms = parsed[0]
+
+    def present_scalar(field: str) -> bool:
+        return any(
+            getattr(atom, field) is not None
+            for frame_atoms in atoms
+            for atom in frame_atoms
+        )
+
+    def present_vector(has: str) -> bool:
+        return any(getattr(atom, has) for frame_atoms in atoms for atom in frame_atoms)
+
+    def assert_scalar(key: str, field: str) -> None:
+        if not present_scalar(field):
+            assert got[key] is None, (path.name, key, threads)
+            return
+        slab = np.asarray(got[key])
+        for frame_index, frame_atoms in enumerate(atoms):
+            for atom_index, atom in enumerate(frame_atoms):
+                value = getattr(atom, field)
+                expect = 0.0 if value is None else value
+                assert slab[frame_index, atom_index] == expect, (
+                    path.name,
+                    key,
+                    threads,
+                )
+
+    def assert_vector(key: str, has: str, fields: tuple[str, str, str]) -> None:
+        if not present_vector(has):
+            assert got[key] is None, (path.name, key, threads)
+            return
+        slab = np.asarray(got[key])
+        for frame_index, frame_atoms in enumerate(atoms):
+            for atom_index, atom in enumerate(frame_atoms):
+                if not getattr(atom, has):
+                    expect = (0.0, 0.0, 0.0)
+                else:
+                    expect = tuple(getattr(atom, name) for name in fields)
+                assert tuple(slab[frame_index, atom_index]) == expect, (
+                    path.name,
+                    key,
+                    threads,
+                )
+
+    assert_scalar("energies", "energy")
+    assert_scalar("charges", "charge")
+    assert_scalar("spins", "spin")
+    assert_vector("magmoms", "mx", ("mx", "my", "mz"))
+    assert_vector("displacements", "has_displacement", ("dx", "dy", "dz"))
+    assert_vector("spreads", "has_spread", ("sx", "sy", "sz"))
+    symbols = full["symbols"]
+    if hasattr(symbols, "tolist"):
+        symbols = symbols.tolist()
+    assert got["symbols"] == symbols
+    assert readcon.column_fill_staging_copies() == 0
+
+
+def _assert_section_unions(tmp_path: Path) -> None:
+    shapes = (
+        (("charges",), ()),
+        ((), ("velocities",)),
+        (("velocities",), ("forces",)),
+        (("charges", "spins"), ("charges",)),
+        (("magmoms",), ("magmoms", "displacements")),
+    )
+    for atoms in (1, 4, 12):
+        for index, (left, right) in enumerate(shapes):
+            raw = _section_frame(atoms, left, shape=False) + _section_frame(
+                atoms, right, shape=False
+            )
+            path = tmp_path / f"union-{atoms}-{index}.con"
+            path.write_text(raw, encoding="ascii")
+            for threads in (1, 2, 4, 8):
+                _assert_matches_columns(path, threads)
+    raw = _section_frame(1, ("velocities",), shape=True) + _section_frame(
+        1, ("forces",), shape=True
+    )
+    path = tmp_path / "01120-shape.con"
+    path.write_text(raw, encoding="ascii")
+    for threads in (1, 2, 4, 8):
+        _assert_matches_columns(path, threads)
+        import readcon
+
+        got = readcon.read_column_slabs(str(path), n_threads=threads)
+        velocities = np.asarray(got["velocities"])
+        forces = np.asarray(got["forces"])
+        assert velocities.shape == (2, 1, 3)
+        assert forces.shape == (2, 1, 3)
+        assert list(velocities[0, 0]) == [0.1, -0.2, 0.3]
+        assert list(velocities[1, 0]) == [0.0, 0.0, 0.0]
+        assert list(forces[0, 0]) == [0.0, 0.0, 0.0]
+        assert list(forces[1, 0]) == [0.1, -0.2, 0.3]
+        positions = np.asarray(got["positions"])
+        assert list(positions[0, 0]) == [-5.0, -7.9, 0.2]
+        assert list(positions[1, 0]) == [-5.0, -7.9, 0.2]
