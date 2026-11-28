@@ -3036,8 +3036,9 @@ fn repeated_span(bytes: &[u8], threads: usize) -> Option<usize> {
         let start = copy * span;
         &bytes[start..start + span] == first
     };
-    // One frame compare. A distinct trajectory returns here, before any
-    // worker is started and before the rest of the file is read.
+    // The second frame is the cheap reject. Every later copy is compared
+    // too, including a middle one. The first repeat and the last copy are
+    // not enough: a different third frame would be painted from frame 0.
     if !same(1) {
         return None;
     }
