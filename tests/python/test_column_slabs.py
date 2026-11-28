@@ -492,6 +492,7 @@ def _assert_stock_scanner_matches_read_con(tmp_path: Path) -> None:
         path.write_bytes(payload)
         _assert_compressed_huge_header(path)
     _assert_stock_row_errors(tmp_path)
+    _assert_section_error_parity(tmp_path)
 
 
 def _zstd_level1(raw: bytes) -> bytes:
@@ -622,6 +623,140 @@ def _assert_stock_row_errors(tmp_path: Path) -> None:
         "invalid number format: invalid float: He",
         17,
     )
+
+
+def _section_file(
+    section: str | None,
+    n_atoms: int,
+    tail: list[str],
+    *,
+    final_newline: bool = True,
+) -> bytes:
+    """Coordinates plus the start of one section. `section` None is legacy velocities."""
+    meta = (
+        '{"con_spec_version":2}'
+        if section is None
+        else f'{{"con_spec_version":2,"sections":["{section}"]}}'
+    )
+    lines = [
+        "seed",
+        meta,
+        "1.0 1.0 1.0",
+        "90 90 90",
+        "0 0",
+        "0 0 0",
+        "1",
+        str(n_atoms),
+        "63.546",
+        "Cu",
+        "Coordinates of Component 1",
+    ]
+    lines.extend(f"0.1 -0.2 0.3 0 {atom}" for atom in range(n_atoms))
+    lines.append("")
+    lines.extend(tail)
+    text = "\n".join(lines)
+    if final_newline:
+        text += "\n"
+    return text.encode()
+
+
+def _assert_error_parity(path: Path, cls: type, message: str) -> None:
+    """Slabs match `read_con` at threads 1, 2, 4, and 8."""
+    import readcon
+
+    name = str(path)
+    for threads in (1, 2, 4, 8):
+        with pytest.raises(cls) as reader:
+            readcon.read_con(name, n_threads=threads)
+        assert str(reader.value) == message
+        assert reader.value.frame_index == 0
+        with pytest.raises(cls) as slabs:
+            readcon.read_column_slabs(name, n_threads=threads)
+        assert type(slabs.value) is type(reader.value)
+        assert str(slabs.value) == message
+        assert slabs.value.line == reader.value.line
+        assert slabs.value.frame_index == 0
+
+
+def _assert_section_error_parity(tmp_path: Path) -> None:
+    """Empty vector rows and a section that ends at EOF match `read_con`."""
+    import gzip
+
+    import readcon
+
+    empty = "expected 5 values on line, found 0"
+    cases = {
+        "force-empty.con": (
+            _section_file("forces", 1, ["Cu", "Forces of Component 1", ""]),
+            readcon.InvalidVectorLength,
+            empty,
+        ),
+        "vel-empty.con": (
+            _section_file(None, 1, ["Cu", "Velocities of Component 1", ""]),
+            readcon.InvalidVectorLength,
+            empty,
+        ),
+        "declared-vel-empty.con": (
+            _section_file("velocities", 1, ["Cu", "Velocities of Component 1", ""]),
+            readcon.InvalidVectorLength,
+            empty,
+        ),
+        "trunc-energy-after-symbol.con": (
+            _section_file("energies", 1, ["Cu"]),
+            readcon.IncompleteSection,
+            "file ended unexpectedly while reading energies section",
+        ),
+        "trunc-energy-after-label.con": (
+            _section_file("energies", 1, ["Cu", "Energies of Component 1"]),
+            readcon.IncompleteSection,
+            "file ended unexpectedly while reading energies section",
+        ),
+        "trunc-energy-label-nonewline.con": (
+            _section_file(
+                "energies",
+                1,
+                ["Cu", "Energies of Component 1"],
+                final_newline=False,
+            ),
+            readcon.IncompleteSection,
+            "file ended unexpectedly while reading energies section",
+        ),
+        "trunc-energy-mid-rows.con": (
+            _section_file(
+                "energies",
+                2,
+                ["Cu", "Energies of Component 1", "0.010000 0 0"],
+            ),
+            readcon.IncompleteSection,
+            "file ended unexpectedly while reading energies section",
+        ),
+        "trunc-forces-label.con": (
+            _section_file("forces", 1, ["Cu", "Forces of Component 1"]),
+            readcon.IncompleteSection,
+            "file ended unexpectedly while reading forces section",
+        ),
+        "trunc-forces-mid.con": (
+            _section_file(
+                "forces",
+                2,
+                ["Cu", "Forces of Component 1", "0.010000 0.020000 0.030000 0 0"],
+            ),
+            readcon.IncompleteSection,
+            "file ended unexpectedly while reading forces section",
+        ),
+        "trunc-declared-vel-label.con": (
+            _section_file("velocities", 1, ["Cu", "Velocities of Component 1"]),
+            readcon.IncompleteSection,
+            "file ended unexpectedly while reading velocities section",
+        ),
+    }
+    for name, (payload, cls, message) in cases.items():
+        path = tmp_path / name
+        path.write_bytes(payload)
+        _assert_error_parity(path, cls, message)
+        gzip_path = tmp_path / f"{name}.gz"
+        gzip_path.write_bytes(gzip.compress(payload, mtime=0))
+        _assert_error_parity(gzip_path, cls, message)
 
 
 def _assert_coord_error(path: Path, cls: type, message: str, line: int) -> None:

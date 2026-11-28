@@ -1800,6 +1800,10 @@ fn read_velocity_section<R: Read>(
                 Ok(Some(_)) => {}
                 Ok(None) | Err(()) => return Err(FrameErr::NotStock),
             }
+            // An empty line is a row of no fields. `parse_vector_row_at`
+            // reports that as `IncompleteFrame`, and rewriting it would
+            // name the section instead of the missing values.
+            empty_vector_row(scratch)?;
             let xyz = match crate::parser::parse_vector_row_at(scratch, 0, spec) {
                 Ok(((xyz, _, _), _)) => xyz,
                 // NotStock would drop the line and the caller would read
@@ -2039,6 +2043,45 @@ enum Declared {
     Spreads,
 }
 
+/// An empty vector row is five missing fields, the same error as an
+/// empty coordinate row. `parse_vector_row_at` uses `IncompleteFrame`
+/// for that empty slice.
+fn empty_vector_row(line: &[u8]) -> Result<(), FrameErr> {
+    if line.is_empty() {
+        return Err(FrameErr::Bad(
+            crate::error::ParseError::InvalidVectorLength {
+                expected: 5,
+                found: 0,
+            },
+        ));
+    }
+    Ok(())
+}
+
+/// The next section line, or the missing-line error `read_con` reports.
+///
+/// End of file counts as its own line. The frame reader advances once
+/// there, so a section that stops on its last real line is reported on
+/// the following line.
+fn section_line<R: Read>(
+    lines: &mut LineIn<R>,
+    scratch: &mut Vec<u8>,
+    section: &str,
+) -> Result<(), FrameErr> {
+    match lines.next_line(scratch) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => {
+            lines.note_eof();
+            Err(FrameErr::Bad(crate::error::ParseError::IncompleteSection(
+                section.into(),
+            )))
+        }
+        Err(()) => Err(FrameErr::Bad(crate::error::ParseError::IncompleteSection(
+            section.into(),
+        ))),
+    }
+}
+
 fn section_row_err(error: crate::error::ParseError, section: &str) -> FrameErr {
     match error {
         crate::error::ParseError::IncompleteFrame => {
@@ -2099,15 +2142,8 @@ fn read_declared_section<R: Read>(
     };
     let mut section_atom = 0usize;
     for (component, count) in counts.iter().enumerate() {
-        let missing = FrameErr::Bad(crate::error::ParseError::IncompleteSection(section.into()));
-        if !matches!(lines.next_line(scratch), Ok(Some(_))) {
-            return Err(missing);
-        }
-        if !matches!(lines.next_line(scratch), Ok(Some(_))) {
-            return Err(FrameErr::Bad(crate::error::ParseError::IncompleteSection(
-                section.into(),
-            )));
-        }
+        section_line(lines, scratch, section)?;
+        section_line(lines, scratch, section)?;
         let found = line_str(scratch).map_err(|_| FrameErr::NotStock)?;
         if !section_label(found, label, component) {
             return Err(FrameErr::NotStock);
@@ -2116,12 +2152,9 @@ fn read_declared_section<R: Read>(
             return Err(FrameErr::NotStock);
         }
         for _ in 0..*count {
-            if !matches!(lines.next_line(scratch), Ok(Some(_))) {
-                return Err(FrameErr::Bad(crate::error::ParseError::IncompleteSection(
-                    section.into(),
-                )));
-            }
+            section_line(lines, scratch, section)?;
             if vector {
+                empty_vector_row(scratch)?;
                 let xyz = match crate::parser::parse_vector_row_at(scratch, 0, spec) {
                     Ok(((xyz, _, _), _)) => xyz,
                     Err(error) => return Err(section_row_err(error, section)),

@@ -1065,6 +1065,10 @@ All notable changes to this project will be documented in this file. See [conven
 - A declared charges or spreads file is streamed into the slabs. A
   negative spread is the same `ValidationError` the frame reader raises,
   and the rest of the file is not held beside the slabs.
+- An empty force or velocity row is `InvalidVectorLength` (expected 5,
+  found 0), the same error as an empty coordinate row. A declared
+  section that ends at EOF reports the missing line, not the last line
+  that was present.
 - Positions stored in a dtype other than float64 are converted from the rows
   that were read. The reader does not allocate the declared atom count before
   the first row.
