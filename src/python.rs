@@ -5355,7 +5355,8 @@ fn read_positions(
 ///
 /// `positions` and every section the file carries match `read_con` on a
 /// file whose frames share one atom count and one section shape. Masses
-/// are narrowed the way the reader stores them. `symbols` is a list of
+/// are the parsed values `columns()` reports, including a float32 mass of
+/// `0.1`. `symbols` is a list of
 /// per-frame lists. `n_threads` below 2 stays on this thread. An empty
 /// file raises `ValueError`.
 #[pyfunction]
@@ -5464,13 +5465,6 @@ struct ColumnSlabPack {
     symbols: Vec<String>,
 }
 
-/// The value `mass` has after the reader's storage-dtype narrowing.
-fn mass_as_stored(mass: f64, kind: crate::storage_dtype::ElementKind) -> f64 {
-    let mut one = crate::storage_dtype::FloatArray1::zeros(kind, 1);
-    one.set_f64(0, mass);
-    one.get_f64(0)
-}
-
 fn column_slabs_from_path(path: &Path, threads: usize) -> Result<ColumnSlabPack, String> {
     let mut src = crate::compression::open_decoded(path)
         .map_err(|_| format!("column layout failed for {}", path.display()))?;
@@ -5539,7 +5533,6 @@ fn column_slabs_from_path(path: &Path, threads: usize) -> Result<ColumnSlabPack,
     let mut symbols = Vec::with_capacity(layout.n_frames * layout.n_atoms);
     for frame in 0..layout.n_frames {
         let header = &columns.headers[columns.header_index[frame] as usize];
-        let mass_kind = header.metadata.dtypes().masses;
         let mut frame_masses = Vec::with_capacity(layout.n_atoms);
         if header.natms_per_type.len() != header.masses_per_type.len() {
             return Err(format!("column fill failed for {}", path.display()));
@@ -5549,7 +5542,7 @@ fn column_slabs_from_path(path: &Path, threads: usize) -> Result<ColumnSlabPack,
             .iter()
             .zip(header.masses_per_type.iter())
         {
-            frame_masses.extend(std::iter::repeat_n(mass_as_stored(mass, mass_kind), count));
+            frame_masses.extend(std::iter::repeat_n(mass, count));
         }
         if frame_masses.len() != layout.n_atoms {
             return Err(format!("column fill failed for {}", path.display()));

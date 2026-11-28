@@ -4487,7 +4487,7 @@ pub(crate) fn read_coord_columns_with_metadata(
 ///
 /// The column walk does not apply CON-id.11. Those files use the frame parser,
 /// which does.
-fn persistent_ids_declared(bytes: &[u8]) -> bool {
+pub(crate) fn persistent_ids_declared(bytes: &[u8]) -> bool {
     let key = b"\"ids_persistent\"";
     let mut start = 0;
     while let Some(at) = bytes[start..]

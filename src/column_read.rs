@@ -8,6 +8,26 @@
 //! range and write that range of the slabs. Ids, fixed flags, and the
 //! symbol index are stored once when every frame has the same atoms, and
 //! per frame when they change.
+//!
+//! A file of zero-atom frames is rectangular. The frame iterator accepts
+//! it, and so does this reader: the slabs stay empty and the headers are
+//! the iterator's headers.
+//!
+//! `ids_persistent` is decided by one iterator over the whole file, before
+//! any caller slab is published. A worker that sees only its own frames
+//! cannot accept a file the iterator rejects, and the answer does not
+//! change with the thread count.
+//!
+//! A slab for a section the file does not carry is left as the caller
+//! filled it. The stock painter and `push_frame` both skip that section.
+//! The slab is still bounds-checked, so a short one is refused before any
+//! byte of a requested section is written.
+//!
+//! A tail that [`str::trim`] drops is not another frame. VT (`0x0B`),
+//! NBSP, and NEL are in that set and are not ASCII whitespace.
+//! `layout_indexed` counts frames with [`ConFrameIterator`], so a newline
+//! followed by VT is an error, the same `IncompleteHeader` the iterator
+//! returns. `layout_path` reports the decoded length, including gzip.
 
 #![allow(
     dead_code,
@@ -116,14 +136,23 @@ fn take_frame(buf: &[u8], eof: bool) -> Result<Option<(ConFrame, usize)>, ()> {
     }
 }
 
+/// The frame reader's tail (CON-frame.1).
+///
+/// A tail is not another frame when [`str::trim`] empties every remaining
+/// line. That includes VT (`0x0B`), NBSP (`C2 A0`), and NEL (`C2 85`).
+/// `u8::is_ascii_whitespace` drops none of those, so a later `forward`
+/// reports the tail as `IncompleteHeader`.
+fn reader_tail(bytes: &[u8]) -> bool {
+    bytes.is_empty() || crate::iterators::no_frame_at(bytes, 0)
+}
+
 fn skip_frame(buf: &[u8], eof: bool) -> Result<Option<usize>, ()> {
     let Some(text) = whole_text(buf, eof) else {
         return Ok(None);
     };
-    // A blank line, a form feed, or a final CR is the reader's whitespace
-    // tail, not another frame. `forward` only counts lines and reports
-    // that tail as a broken header.
-    if text.is_empty() || text.iter().all(|byte| byte.is_ascii_whitespace()) {
+    // `forward` counts lines and reports a Unicode whitespace tail as a
+    // broken header. The reader does not, so stop before that call.
+    if reader_tail(text) {
         return Ok(None);
     }
     let mut it = ConFrameIterator::from_bytes(text);
@@ -185,9 +214,8 @@ fn present(rows: usize, atoms: usize) -> Result<bool, ()> {
 
 fn sections_of(frame: &ConFrame) -> Result<(usize, SectionFlags), ()> {
     let atoms = frame.atom_data.len();
-    if atoms == 0 {
-        return Err(());
-    }
+    // Zero atoms is a rectangular empty frame. `present` treats a section
+    // with no rows as absent, and a section with rows as the wrong shape.
     Ok((
         atoms,
         SectionFlags {
@@ -275,10 +303,29 @@ fn layout_reader<R: Read>(src: R, n_bytes: u64) -> Result<Layout, ()> {
     })
 }
 
+struct Counted<R> {
+    inner: R,
+    n: u64,
+}
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.n += n as u64;
+        Ok(n)
+    }
+}
+
 pub fn layout_path(path: &Path) -> Result<Layout, ()> {
-    let n_bytes = std::fs::metadata(path).map_err(|_| ())?.len();
-    let src = crate::compression::open_decoded(path).map_err(|_| ())?;
-    layout_reader(src, n_bytes)
+    // `metadata().len()` is the compressed size. The layout reports the
+    // decoded length, which is what `layout_bytes` reports for the same text.
+    let mut src = Counted {
+        inner: crate::compression::open_decoded(path).map_err(|_| ())?,
+        n: 0,
+    };
+    let mut layout = layout_reader(&mut src, 0)?;
+    layout.n_bytes = src.n;
+    Ok(layout)
 }
 
 pub fn layout_bytes(bytes: &[u8]) -> Result<Layout, ()> {
@@ -297,11 +344,45 @@ fn frame_start_offsets_bytes(bytes: &[u8], threads: usize) -> Result<Vec<usize>,
 ///
 /// The streaming layout walks every frame to skip it. This records the same
 /// starts from the newline index and parses only the first frame for the
-/// shape. `threads < 2` uses the serial scan.
+/// shape. `threads < 2` uses the serial scan. The scan can count a line
+/// `str::trim` drops as another frame; the iterator then returns
+/// `IncompleteHeader`. The frame count is the iterator's count.
 pub fn layout_indexed(bytes: &[u8], threads: usize) -> Result<Layout, ()> {
     // Same starts as the parallel reader. A buffer that is not UTF-8 is
     // not a file that reader accepts.
-    let frame_offsets = frame_start_offsets_bytes(bytes, threads.max(1))?;
+    let scanned = frame_start_offsets_bytes(bytes, threads.max(1))?;
+    // The scan records a newline followed by VT as a frame start. The
+    // iterator returns `IncompleteHeader` for that tail, so this layout
+    // rejects the file. The frame count is the iterator's count.
+    let starts = reader_frame_starts(bytes)?;
+    let frame_offsets = if scanned.len() == starts.len() {
+        scanned
+    } else {
+        starts
+    };
+    layout_from_offsets(bytes, frame_offsets)
+}
+
+/// Starts of every frame `ConFrameIterator` yields.
+///
+/// An error from that iterator is an error here, including a tail it
+/// rejects after a frame it accepted. Stopping on `no_frame_at` hides
+/// that error: after a peeked blank line the cursor sits on the VT, and
+/// that byte alone is a whitespace tail.
+fn reader_frame_starts(bytes: &[u8]) -> Result<Vec<usize>, ()> {
+    let mut it = ConFrameIterator::from_bytes(bytes);
+    let mut starts = Vec::new();
+    loop {
+        let start = it.byte_pos();
+        match it.next() {
+            Some(Ok(_)) => starts.push(start),
+            Some(Err(_)) => return Err(()),
+            None => return Ok(starts),
+        }
+    }
+}
+
+fn layout_from_offsets(bytes: &[u8], frame_offsets: Vec<usize>) -> Result<Layout, ()> {
     if frame_offsets.is_empty() {
         return Ok(Layout {
             n_frames: 0,
@@ -465,53 +546,80 @@ fn push_frame(
         frame.positions.f64_rows3(),
         |atom| frame.xyz_at(atom),
     )?;
-    if let Some(dest) = slabs.velocities.as_deref_mut() {
-        write_vec3(frame_index, n, dest, frame.velocities.f64_rows3(), |atom| {
-            frame.velocities.as_f64_row(atom)
-        })?;
-    }
-    if let Some(dest) = slabs.forces.as_deref_mut() {
-        write_vec3(frame_index, n, dest, frame.forces.f64_rows3(), |atom| {
-            frame.forces.as_f64_row(atom)
-        })?;
-    }
-    if let Some(dest) = slabs.magmoms.as_deref_mut() {
-        write_vec3(frame_index, n, dest, frame.magmoms.f64_rows3(), |atom| {
-            frame.magmoms.as_f64_row(atom)
-        })?;
-    }
-    if let Some(dest) = slabs.displacements.as_deref_mut() {
+    // Sections the file does not carry are not copied. An extra slab stays
+    // at the bytes the caller passed, which is also what the stock painter
+    // does. A requested section with no slab was already refused.
+    if sections.velocities {
         write_vec3(
             frame_index,
             n,
-            dest,
+            slabs.velocities.as_deref_mut().ok_or(())?,
+            frame.velocities.f64_rows3(),
+            |atom| frame.velocities.as_f64_row(atom),
+        )?;
+    }
+    if sections.forces {
+        write_vec3(
+            frame_index,
+            n,
+            slabs.forces.as_deref_mut().ok_or(())?,
+            frame.forces.f64_rows3(),
+            |atom| frame.forces.as_f64_row(atom),
+        )?;
+    }
+    if sections.magmoms {
+        write_vec3(
+            frame_index,
+            n,
+            slabs.magmoms.as_deref_mut().ok_or(())?,
+            frame.magmoms.f64_rows3(),
+            |atom| frame.magmoms.as_f64_row(atom),
+        )?;
+    }
+    if sections.displacements {
+        write_vec3(
+            frame_index,
+            n,
+            slabs.displacements.as_deref_mut().ok_or(())?,
             frame.displacements.f64_rows3(),
             |atom| frame.displacements.as_f64_row(atom),
         )?;
     }
-    if let Some(dest) = slabs.spreads.as_deref_mut() {
-        write_vec3(frame_index, n, dest, frame.spreads.f64_rows3(), |atom| {
-            frame.spreads.as_f64_row(atom)
-        })?;
+    if sections.spreads {
+        write_vec3(
+            frame_index,
+            n,
+            slabs.spreads.as_deref_mut().ok_or(())?,
+            frame.spreads.f64_rows3(),
+            |atom| frame.spreads.as_f64_row(atom),
+        )?;
     }
-    if let Some(dest) = slabs.energies.as_deref_mut() {
+    if sections.energies {
         write_vec1(
             frame_index,
             n,
-            dest,
+            slabs.energies.as_deref_mut().ok_or(())?,
             frame.atom_energies.f64_slice(),
             |atom| frame.atom_energies.get_f64(atom),
         )?;
     }
-    if let Some(dest) = slabs.charges.as_deref_mut() {
-        write_vec1(frame_index, n, dest, frame.charges.f64_slice(), |atom| {
-            frame.charges.get_f64(atom)
-        })?;
+    if sections.charges {
+        write_vec1(
+            frame_index,
+            n,
+            slabs.charges.as_deref_mut().ok_or(())?,
+            frame.charges.f64_slice(),
+            |atom| frame.charges.get_f64(atom),
+        )?;
     }
-    if let Some(dest) = slabs.spins.as_deref_mut() {
-        write_vec1(frame_index, n, dest, frame.spins.f64_slice(), |atom| {
-            frame.spins.get_f64(atom)
-        })?;
+    if sections.spins {
+        write_vec1(
+            frame_index,
+            n,
+            slabs.spins.as_deref_mut().ok_or(())?,
+            frame.spins.f64_slice(),
+            |atom| frame.spins.get_f64(atom),
+        )?;
     }
     push_identity(frame, frame_index, columns, symbols)?;
     let header_at = if columns
@@ -769,7 +877,7 @@ fn paint_standard_frame(
         return Err(());
     }
     let mut saw = SectionFlags::default();
-    while pos < bytes.len() && !bytes[pos..].iter().all(u8::is_ascii_whitespace) {
+    while pos < bytes.len() && !reader_tail(&bytes[pos..]) {
         let blank = take_line(bytes, &mut pos)?;
         if !trim_ascii(blank).is_empty() {
             return Err(());
@@ -927,7 +1035,7 @@ fn paint_checked(
         return Err(());
     }
     let mut saw = SectionFlags::default();
-    while pos < bytes.len() && !bytes[pos..].iter().all(u8::is_ascii_whitespace) {
+    while pos < bytes.len() && !reader_tail(&bytes[pos..]) {
         let blank = take_line(bytes, &mut pos)?;
         if !trim_ascii(blank).is_empty() {
             return Err(());
@@ -1604,13 +1712,15 @@ fn slabs_cover(
     n_atoms: usize,
     sections: SectionFlags,
 ) -> Result<(), ()> {
-    if n_frames == 0 || n_atoms == 0 {
+    if n_frames == 0 {
         return Err(());
     }
+    // `n_atoms == 0` is a rectangular zero-atom file. Every span is empty.
     let need3 = span_len(n_frames, n_atoms, 3)?;
     let need1 = span_len(n_frames, n_atoms, 1)?;
-    // A `Some` slab is indexed even when that section was not requested.
-    // A short one is out of bounds before any byte is written.
+    // A `Some` slab is bounds-checked even when that section is absent.
+    // A short one is out of bounds before any byte is written. `push_frame`
+    // does not copy an absent section, so a long extra slab is left untouched.
     slot_covers(true, Some(slabs.positions), need3)?;
     slot_covers(sections.velocities, slabs.velocities.as_deref(), need3)?;
     slot_covers(sections.forces, slabs.forces.as_deref(), need3)?;
@@ -1761,6 +1871,22 @@ pub fn fill_bytes(
     })
 }
 
+/// One iterator over `bytes`, so CON-id.11 sees every frame.
+///
+/// Workers and `take_frame` each start a fresh iterator. That accepts a
+/// file whose ids change across a split the iterator would reject. The
+/// check runs before those writers, and the caller slabs are published
+/// only after it returns `Ok`.
+fn persistent_ids_hold(bytes: &[u8]) -> Result<(), ()> {
+    if !crate::iterators::persistent_ids_declared(bytes) {
+        return Ok(());
+    }
+    for frame in ConFrameIterator::from_bytes(bytes) {
+        frame.map_err(|_| ())?;
+    }
+    Ok(())
+}
+
 fn fill_bytes_writing(
     bytes: &[u8],
     n_frames: usize,
@@ -1768,6 +1894,7 @@ fn fill_bytes_writing(
     sections: SectionFlags,
     mut slabs: Slabs<'_>,
 ) -> Result<Columns, ()> {
+    persistent_ids_hold(bytes)?;
     guard_bytes(&slabs, bytes, n_frames, n_atoms, sections)?;
     if let Ok(layout) = layout_indexed(bytes, 1)
         && layout.n_frames == n_frames
@@ -1839,6 +1966,7 @@ fn fill_bytes_threaded_writing(
     frames_end: usize,
     slabs: Slabs<'_>,
 ) -> Result<Columns, ()> {
+    persistent_ids_hold(bytes)?;
     guard_bytes(&slabs, bytes, n_frames, n_atoms, sections)?;
     let mut slabs = slabs;
     if offsets.len() == n_frames && n_frames > 0 && frames_end > 0 {

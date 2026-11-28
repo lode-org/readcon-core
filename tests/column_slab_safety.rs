@@ -2,8 +2,9 @@
 
 use readcon_core::column_read::{
     SectionFlags, Slabs, fill_bytes, fill_bytes_threaded, fill_path, fill_path_threaded,
-    layout_bytes,
+    layout_bytes, layout_indexed, layout_path,
 };
+use readcon_core::error::ParseError;
 use readcon_core::iterators::ConFrameIterator;
 use readcon_core::types::ConFrame;
 use std::path::Path;
@@ -687,4 +688,698 @@ fn section_mask_and_offset_checks_refuse_before_writing() {
     );
     assert!(err.is_err());
     assert!(held.iter().all(|value| *value == MARK));
+}
+
+fn frames_of(bytes: &[u8]) -> Result<Vec<ConFrame>, readcon_core::error::ParseError> {
+    ConFrameIterator::from_bytes(bytes).collect()
+}
+
+fn persistent_frame(id: u64) -> String {
+    format!(
+        "\
+seed
+{{\"con_spec_version\":4,\"units\":{{\"length\":\"angstrom\",\"energy\":\"eV\"}},\"sections\":[],\"ids_persistent\":true}}
+1.0 1.0 1.0
+90 90 90
+0 0
+0 0 0
+1
+1
+1.0
+H
+Coordinates of Component 1
+0.0 0.0 0.0 0 {id}
+"
+    )
+}
+
+/// Column read accepts a file exactly when one `ConFrameIterator` does.
+fn assert_iterator_verdict(bytes: &[u8]) {
+    let iterated = frames_of(bytes);
+    let layout = layout_bytes(bytes).expect("layout");
+    let n3 = layout.n_frames * layout.n_atoms * 3;
+    for threads in [1usize, 2, 8] {
+        let mut positions = vec![MARK; n3];
+        let got = fill_bytes_threaded(
+            bytes,
+            layout.n_frames,
+            layout.n_atoms,
+            layout.sections,
+            threads,
+            &layout.frame_offsets,
+            layout.frames_end,
+            bare(&mut positions),
+        );
+        match &iterated {
+            Ok(frames) => {
+                let columns = got.unwrap_or_else(|_| panic!("threads {threads}"));
+                assert_eq!(columns.n_frames, frames.len(), "threads {threads}");
+                assert_eq!(
+                    columns.n_atoms,
+                    frames
+                        .first()
+                        .map(|frame| frame.atom_data.len())
+                        .unwrap_or(0)
+                );
+                for (index, frame) in frames.iter().enumerate() {
+                    let header = &columns.headers[columns.header_index[index] as usize];
+                    assert_eq!(header.boxl, frame.header.boxl, "threads {threads}");
+                    for atom in 0..frame.atom_data.len() {
+                        assert_eq!(
+                            columns.id_at(index, atom),
+                            frame.atom_data[atom].atom_id,
+                            "threads {threads}"
+                        );
+                        let at = (index * columns.n_atoms + atom) * 3;
+                        let xyz = frame.xyz_at(atom);
+                        assert_eq!(&positions[at..at + 3], &xyz, "threads {threads}");
+                    }
+                }
+            }
+            Err(_) => {
+                assert!(got.is_err(), "threads {threads}");
+                assert!(
+                    positions.iter().all(|value| *value == MARK),
+                    "threads {threads}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn persistent_ids_follow_the_iterator_at_every_thread_count() {
+    let same = persistent_frame(1) + &persistent_frame(1);
+    assert!(frames_of(same.as_bytes()).is_ok());
+    assert_iterator_verdict(same.as_bytes());
+
+    let changed = persistent_frame(1) + &persistent_frame(2);
+    assert!(frames_of(changed.as_bytes()).is_err());
+    assert_iterator_verdict(changed.as_bytes());
+
+    let returns = persistent_frame(1) + &persistent_frame(2) + &persistent_frame(1);
+    assert!(frames_of(returns.as_bytes()).is_err());
+    assert_iterator_verdict(returns.as_bytes());
+}
+
+#[test]
+fn rectangular_zero_atom_files_match_the_iterator() {
+    let full = std::fs::read("resources/conformance/valid/zero_atom.con").expect("zero_atom");
+    let eof =
+        std::fs::read("resources/conformance/valid/zero_atom_eof.con").expect("zero_atom_eof");
+    for (name, bytes) in [("zero_atom", &full), ("zero_atom_eof", &eof)] {
+        let once = frames_of(bytes).unwrap_or_else(|err| panic!("{name}: {err}"));
+        assert_eq!(once.len(), 1, "{name}");
+        assert!(once[0].atom_data.is_empty(), "{name}");
+        assert_iterator_verdict(bytes);
+    }
+    // The EOF form has no lines 8 and 9, so it can only be the last frame.
+    // A repeated frame is the full form twice, and the full form plus the EOF form.
+    let mut repeated = full.clone();
+    repeated.extend_from_slice(&full);
+    let mut ending_at_eof = full.clone();
+    ending_at_eof.extend_from_slice(&eof);
+    for (name, bytes) in [("repeated", &repeated), ("repeated eof", &ending_at_eof)] {
+        let twice = frames_of(bytes).unwrap_or_else(|err| panic!("{name}: {err}"));
+        assert_eq!(twice.len(), 2, "{name}");
+        assert!(
+            twice.iter().all(|frame| frame.atom_data.is_empty()),
+            "{name}"
+        );
+        assert_iterator_verdict(bytes);
+    }
+}
+
+fn float32_positions() -> Vec<u8> {
+    let one = "\
+seed
+{\"con_spec_version\":3,\"units\":{\"length\":\"angstrom\",\"energy\":\"eV\"},\"storage_dtypes\":{\"positions\":\"float32\"}}
+1.0 1.0 1.0
+90 90 90
+0 0
+0 0 0
+1
+1
+1.0
+H
+Coordinates of Component 1
+0.1 -0.2 0.3 0 0
+";
+    let mut bytes = one.as_bytes().to_vec();
+    bytes.extend_from_slice(one.as_bytes());
+    bytes
+}
+
+/// A full-size velocities slab for a file that has no velocities.
+fn extra_velocities_stay(bytes: &[u8], label: &str) {
+    let layout = layout_bytes(bytes).unwrap_or_else(|_| panic!("layout {label}"));
+    assert!(!layout.sections.velocities, "{label}");
+    assert!(layout.n_frames >= 1, "{label}");
+    let frames = frames_of(bytes).unwrap_or_else(|err| panic!("{label}: {err}"));
+    let n3 = layout.n_frames * layout.n_atoms * 3;
+    let n1 = layout.n_frames * layout.n_atoms;
+    for threads in [1usize, 2, 8] {
+        let mut positions = vec![MARK; n3];
+        let mut velocities = vec![MARK; n3];
+        let mut forces = vec![MARK; n3];
+        let mut energies = vec![MARK; n1];
+        let mut charges = vec![MARK; n1];
+        let mut spins = vec![MARK; n1];
+        let mut magmoms = vec![MARK; n3];
+        let mut displacements = vec![MARK; n3];
+        let got = fill_bytes_threaded(
+            bytes,
+            layout.n_frames,
+            layout.n_atoms,
+            layout.sections,
+            threads,
+            &layout.frame_offsets,
+            layout.frames_end,
+            Slabs {
+                positions: &mut positions,
+                velocities: Some(&mut velocities),
+                forces: layout.sections.forces.then_some(forces.as_mut_slice()),
+                energies: layout.sections.energies.then_some(energies.as_mut_slice()),
+                charges: layout.sections.charges.then_some(charges.as_mut_slice()),
+                spins: layout.sections.spins.then_some(spins.as_mut_slice()),
+                magmoms: layout.sections.magmoms.then_some(magmoms.as_mut_slice()),
+                displacements: layout
+                    .sections
+                    .displacements
+                    .then_some(displacements.as_mut_slice()),
+                spreads: None,
+            },
+        );
+        got.unwrap_or_else(|_| panic!("{label} threads {threads}"));
+        assert!(
+            velocities.iter().all(|value| *value == MARK),
+            "{label} threads {threads}"
+        );
+        for (index, frame) in frames.iter().enumerate() {
+            for atom in 0..layout.n_atoms {
+                let at3 = (index * layout.n_atoms + atom) * 3;
+                let at1 = index * layout.n_atoms + atom;
+                let xyz = frame.xyz_at(atom);
+                assert_eq!(&positions[at3..at3 + 3], &xyz, "{label} threads {threads}");
+                if layout.sections.forces {
+                    let row = frame.forces.as_f64_row(atom);
+                    assert_eq!(&forces[at3..at3 + 3], &row, "{label}");
+                }
+                if layout.sections.displacements {
+                    let row = frame.displacements.as_f64_row(atom);
+                    assert_eq!(&displacements[at3..at3 + 3], &row, "{label}");
+                }
+                if layout.sections.charges {
+                    assert_eq!(charges[at1], frame.charges.get_f64(atom), "{label}");
+                }
+                if layout.sections.spins {
+                    assert_eq!(spins[at1], frame.spins.get_f64(atom), "{label}");
+                }
+                if layout.sections.magmoms {
+                    let row = frame.magmoms.as_f64_row(atom);
+                    assert_eq!(&magmoms[at3..at3 + 3], &row, "{label}");
+                }
+                if layout.sections.energies {
+                    assert_eq!(energies[at1], frame.atom_energies.get_f64(atom), "{label}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unrequested_velocity_slab_is_skipped_on_every_file() {
+    let stock = {
+        let one = std::fs::read("resources/test/tiny_cuh2.con").expect("stock");
+        let mut bytes = one.clone();
+        bytes.extend_from_slice(&one);
+        bytes
+    };
+    extra_velocities_stay(&stock, "stock positions");
+    extra_velocities_stay(&float32_positions(), "float32 positions");
+    extra_velocities_stay(
+        &std::fs::read("resources/test/tiny_cuh2_forces.con").expect("forces"),
+        "forces",
+    );
+    extra_velocities_stay(
+        &std::fs::read("resources/test/tiny_cuh2_charges_spins_magmoms.con").expect("charges"),
+        "charges spins magmoms",
+    );
+    extra_velocities_stay(
+        &std::fs::read("resources/test/tiny_cuh2_displacements.con").expect("displacements"),
+        "displacements",
+    );
+}
+
+fn symbol_frame(symbol: &str) -> String {
+    format!(
+        "\
+seed
+{{\"con_spec_version\":2}}
+1.0 1.0 1.0
+90 90 90
+0 0
+0 0 0
+1
+1
+1.0
+{symbol}
+Coordinates of Component 1
+0.1 -0.2 0.3 0 7
+"
+    )
+}
+
+#[test]
+fn symbol_identity_is_per_frame_when_the_names_differ() {
+    let bytes = (symbol_frame("H") + &symbol_frame("He")).into_bytes();
+    let layout = layout_bytes(&bytes).expect("layout");
+    assert_eq!(layout.n_frames, 2);
+    let n3 = layout.n_frames * layout.n_atoms * 3;
+    for threads in [1usize, 2] {
+        let mut positions = vec![0.0; n3];
+        let columns = fill_bytes_threaded(
+            &bytes,
+            layout.n_frames,
+            layout.n_atoms,
+            layout.sections,
+            threads,
+            &layout.frame_offsets,
+            layout.frames_end,
+            bare(&mut positions),
+        )
+        .unwrap_or_else(|_| panic!("threads {threads}"));
+        assert!(!columns.identity_shared, "threads {threads}");
+        assert_eq!(columns.symbol_at(0, 0), "H", "threads {threads}");
+        assert_eq!(columns.symbol_at(1, 0), "He", "threads {threads}");
+    }
+}
+
+#[test]
+fn energies_occupy_one_f64_per_atom() {
+    let one =
+        std::fs::read("resources/conformance/valid/energy_matches_rows.con").expect("fixture");
+    let mut bytes = one.clone();
+    bytes.extend_from_slice(&one);
+    let layout = layout_bytes(&bytes).expect("layout");
+    assert!(layout.sections.energies);
+    let frames = frames_of(&bytes).expect("frames");
+    let n3 = layout.n_frames * layout.n_atoms * 3;
+    let n1 = layout.n_frames * layout.n_atoms;
+    let mut positions = vec![MARK; n3];
+    let mut energies = vec![MARK; n1];
+    fill_bytes(
+        &bytes,
+        layout.n_frames,
+        layout.n_atoms,
+        layout.sections,
+        Slabs {
+            positions: &mut positions,
+            velocities: None,
+            forces: None,
+            energies: Some(&mut energies),
+            charges: None,
+            spins: None,
+            magmoms: None,
+            displacements: None,
+            spreads: None,
+        },
+    )
+    .expect("energies");
+    for (index, frame) in frames.iter().enumerate() {
+        for atom in 0..layout.n_atoms {
+            let at1 = index * layout.n_atoms + atom;
+            assert_eq!(energies[at1], frame.atom_energies.get_f64(atom));
+        }
+    }
+}
+
+#[test]
+fn a_short_forces_or_displacements_slab_publishes_nothing() {
+    for (path, forces) in [
+        ("resources/test/tiny_cuh2_forces.con", true),
+        ("resources/test/tiny_cuh2_displacements.con", false),
+    ] {
+        let bytes = std::fs::read(path).expect(path);
+        let layout = layout_bytes(&bytes).expect(path);
+        let n3 = layout.n_frames * layout.n_atoms * 3;
+        let mut positions = vec![MARK; n3];
+        let mut short = [MARK];
+        let err = if forces {
+            fill_bytes(
+                &bytes,
+                layout.n_frames,
+                layout.n_atoms,
+                layout.sections,
+                Slabs {
+                    positions: &mut positions,
+                    velocities: None,
+                    forces: Some(&mut short),
+                    energies: None,
+                    charges: None,
+                    spins: None,
+                    magmoms: None,
+                    displacements: None,
+                    spreads: None,
+                },
+            )
+        } else {
+            fill_bytes(
+                &bytes,
+                layout.n_frames,
+                layout.n_atoms,
+                layout.sections,
+                Slabs {
+                    positions: &mut positions,
+                    velocities: None,
+                    forces: None,
+                    energies: None,
+                    charges: None,
+                    spins: None,
+                    magmoms: None,
+                    displacements: Some(&mut short),
+                    spreads: None,
+                },
+            )
+        };
+        assert!(err.is_err(), "{path}");
+        assert!(positions.iter().all(|value| *value == MARK), "{path}");
+        assert_eq!(short[0], MARK, "{path}");
+    }
+}
+
+/// One atom, mass `1.00`, no velocity block. 114 bytes.
+fn con_114() -> Vec<u8> {
+    let bytes = b"\
+seed
+{\"con_spec_version\":2}
+1.0 1.0 1.0
+90 90 90
+0 0
+0 0 0
+1
+1
+1.00
+H
+Coordinates of Component 1
+0.1 -0.2 0.3 0 0
+";
+    assert_eq!(bytes.len(), 114);
+    bytes.to_vec()
+}
+
+/// One atom plus a velocity block. 159 bytes.
+fn convel_159() -> Vec<u8> {
+    let bytes = stock_frame(
+        "Coordinates of Component 1",
+        Some("Velocities of Component 1"),
+    )
+    .into_bytes();
+    assert_eq!(bytes.len(), 159, "{}", String::from_utf8_lossy(&bytes));
+    bytes
+}
+
+fn with_tail(frame: &[u8], times: usize, tail: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(frame.len() * times + tail.len());
+    for _ in 0..times {
+        bytes.extend_from_slice(frame);
+    }
+    bytes.extend_from_slice(tail);
+    bytes
+}
+
+fn positions_of(frames: &[ConFrame]) -> Vec<f64> {
+    let mut values = Vec::new();
+    for frame in frames {
+        for atom in 0..frame.atom_data.len() {
+            let xyz = frame.xyz_at(atom);
+            values.extend_from_slice(&xyz);
+        }
+    }
+    values
+}
+
+fn with_velocities<'a>(positions: &'a mut [f64], velocities: Option<&'a mut [f64]>) -> Slabs<'a> {
+    Slabs {
+        positions,
+        velocities,
+        forces: None,
+        energies: None,
+        charges: None,
+        spins: None,
+        magmoms: None,
+        displacements: None,
+        spreads: None,
+    }
+}
+
+fn fill_all(bytes: &[u8], frames: &[ConFrame]) {
+    let expect = positions_of(frames);
+    let layout = layout_bytes(bytes).expect("layout_bytes");
+    let n3 = layout.n_frames * layout.n_atoms * 3;
+    assert_eq!(expect.len(), n3);
+    let mut positions = vec![MARK; n3];
+    let mut velocities = layout.sections.velocities.then(|| vec![MARK; n3]);
+    let check = |positions: &[f64], velocities: &Option<Vec<f64>>| {
+        assert_eq!(positions, &expect);
+        let Some(values) = velocities else {
+            return;
+        };
+        let mut at = 0usize;
+        for frame in frames {
+            for atom in 0..frame.atom_data.len() {
+                let row = frame.velocities.as_f64_row(atom);
+                assert_eq!(&values[at..at + 3], &row);
+                at += 3;
+            }
+        }
+    };
+    fill_bytes(
+        bytes,
+        layout.n_frames,
+        layout.n_atoms,
+        layout.sections,
+        with_velocities(&mut positions, velocities.as_deref_mut()),
+    )
+    .expect("fill_bytes");
+    check(&positions, &velocities);
+    for threads in [1usize, 2, 8] {
+        positions.fill(MARK);
+        if let Some(values) = velocities.as_mut() {
+            values.fill(MARK);
+        }
+        fill_bytes_threaded(
+            bytes,
+            layout.n_frames,
+            layout.n_atoms,
+            layout.sections,
+            threads,
+            &layout.frame_offsets,
+            layout.frames_end,
+            with_velocities(&mut positions, velocities.as_deref_mut()),
+        )
+        .expect("fill_bytes_threaded");
+        check(&positions, &velocities);
+    }
+    let (_dir, path) = path_of(bytes, "tail");
+    positions.fill(MARK);
+    if let Some(values) = velocities.as_mut() {
+        values.fill(MARK);
+    }
+    fill_path(
+        &path,
+        layout.n_frames,
+        layout.n_atoms,
+        layout.sections,
+        with_velocities(&mut positions, velocities.as_deref_mut()),
+    )
+    .expect("fill_path");
+    check(&positions, &velocities);
+    positions.fill(MARK);
+    if let Some(values) = velocities.as_mut() {
+        values.fill(MARK);
+    }
+    fill_path_threaded(
+        &path,
+        layout.n_frames,
+        layout.n_atoms,
+        layout.sections,
+        2,
+        &layout.frame_offsets,
+        layout.frames_end,
+        with_velocities(&mut positions, velocities.as_deref_mut()),
+    )
+    .expect("fill_path_threaded");
+    check(&positions, &velocities);
+    let from_path = layout_path(&path).expect("layout_path");
+    assert_eq!(from_path.n_frames, layout.n_frames);
+    assert_eq!(from_path.n_bytes, bytes.len() as u64);
+}
+
+fn refuse_all(bytes: &[u8]) {
+    assert!(layout_bytes(bytes).is_err());
+    for threads in [1usize, 2, 8] {
+        assert!(
+            layout_indexed(bytes, threads).is_err(),
+            "layout_indexed threads {threads} accepted a file the reader rejects"
+        );
+    }
+    let mut positions = [MARK; 3];
+    let sections = SectionFlags::default();
+    let err = fill_bytes(
+        bytes,
+        1,
+        1,
+        sections,
+        Slabs {
+            positions: &mut positions,
+            velocities: None,
+            forces: None,
+            energies: None,
+            charges: None,
+            spins: None,
+            magmoms: None,
+            displacements: None,
+            spreads: None,
+        },
+    );
+    assert!(err.is_err());
+    assert_eq!(positions, [MARK; 3]);
+    let err = fill_bytes_threaded(
+        bytes,
+        1,
+        1,
+        sections,
+        8,
+        &[0],
+        bytes.len(),
+        Slabs {
+            positions: &mut positions,
+            velocities: None,
+            forces: None,
+            energies: None,
+            charges: None,
+            spins: None,
+            magmoms: None,
+            displacements: None,
+            spreads: None,
+        },
+    );
+    assert!(err.is_err());
+    assert_eq!(positions, [MARK; 3]);
+    let (_dir, path) = path_of(bytes, "bad-tail");
+    let err = fill_path(
+        &path,
+        1,
+        1,
+        sections,
+        Slabs {
+            positions: &mut positions,
+            velocities: None,
+            forces: None,
+            energies: None,
+            charges: None,
+            spins: None,
+            magmoms: None,
+            displacements: None,
+            spreads: None,
+        },
+    );
+    assert!(err.is_err());
+    assert_eq!(positions, [MARK; 3]);
+    let err = fill_path_threaded(
+        &path,
+        1,
+        1,
+        sections,
+        2,
+        &[0],
+        bytes.len(),
+        Slabs {
+            positions: &mut positions,
+            velocities: None,
+            forces: None,
+            energies: None,
+            charges: None,
+            spins: None,
+            magmoms: None,
+            displacements: None,
+            spreads: None,
+        },
+    );
+    assert!(err.is_err());
+    assert_eq!(positions, [MARK; 3]);
+    assert!(layout_path(&path).is_err());
+}
+
+/// VT, NBSP, and NEL are whitespace for `str::trim` and not for
+/// `u8::is_ascii_whitespace`. Replacing the tail check with the ASCII
+/// predicate makes the column reader reject a file the iterator accepts.
+#[test]
+fn unicode_whitespace_tails_match_the_frame_reader() {
+    let con = con_114();
+    let vel = convel_159();
+    let tails: [&[u8]; 3] = [b"\x0b", b"\xc2\xa0", b"\xc2\x85"];
+    let bases = [(&con[..], 1usize), (&vel[..], 1), (&vel[..], 2)];
+    for (frame, times) in bases {
+        for tail in tails {
+            let bytes = with_tail(frame, times, tail);
+            let frames = ConFrameIterator::from_bytes(&bytes)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap_or_else(|err| {
+                    panic!("reader rejected {times} frame(s) + {tail:02x?}: {err}")
+                });
+            assert_eq!(frames.len(), times);
+            for threads in [1usize, 2, 8] {
+                let indexed = layout_indexed(&bytes, threads).unwrap_or_else(|_| {
+                    panic!("layout_indexed rejected {times} frame(s) + {tail:02x?}")
+                });
+                assert_eq!(indexed.n_frames, frames.len(), "{tail:02x?}");
+            }
+            fill_all(&bytes, &frames);
+        }
+    }
+}
+
+/// One 113-byte frame plus `0A 0B` is 115 bytes. The scan sees two starts.
+/// The iterator returns `IncompleteHeader`, and so does `layout_indexed`.
+#[test]
+fn layout_indexed_rejects_the_vertical_tab_the_reader_rejects() {
+    let frame = stock_frame("Coordinates of Component 1", None).into_bytes();
+    assert_eq!(frame.len(), 113);
+    let bytes = with_tail(&frame, 1, b"\n\x0b");
+    assert_eq!(bytes.len(), 115);
+    let mut reader = ConFrameIterator::from_bytes(&bytes);
+    assert!(reader.next().expect("first frame").is_ok());
+    let err = reader
+        .next()
+        .expect("reader treats 0A 0B as a finished file")
+        .expect_err("reader accepts one frame plus 0A 0B");
+    assert!(
+        matches!(err, ParseError::IncompleteHeader),
+        "reader error was {err:?}"
+    );
+    refuse_all(&bytes);
+}
+
+#[test]
+fn layout_path_counts_decoded_gzip_bytes() {
+    let bytes = con_114();
+    let dir = tempfile::tempdir().expect("scratch");
+    let plain = dir.path().join("plain.con");
+    std::fs::write(&plain, &bytes).expect("write");
+    let gz = dir.path().join("plain.con.gz");
+    {
+        use std::io::Write;
+        let mut enc = readcon_core::compression::gzip_writer(&gz).expect("gzip");
+        enc.write_all(&bytes).expect("gzip body");
+        enc.finish().expect("gzip finish");
+    }
+    let gz_len = std::fs::metadata(&gz).expect("gz meta").len();
+    assert_ne!(gz_len, bytes.len() as u64);
+    let plain_layout = layout_path(&plain).expect("plain");
+    let gz_layout = layout_path(&gz).expect("gzip");
+    assert_eq!(plain_layout.n_bytes, bytes.len() as u64);
+    assert_eq!(gz_layout.n_bytes, bytes.len() as u64);
+    assert_eq!(gz_layout.n_frames, plain_layout.n_frames);
 }

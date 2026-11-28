@@ -141,9 +141,9 @@ def test_float32_masses_match_the_stored_value(tmp_path: Path) -> None:
     path = tmp_path / "mass.con"
     path.write_text(text, encoding="utf-8")
     got = readcon.read_column_slabs(str(path))
-    stored = np.float64(np.float32(0.1))
-    assert got["masses"][0, 0] == stored
-    assert got["masses"][0, 0] != 0.1
+    columns = readcon.read_con(str(path)).columns()
+    assert got["masses"][0, 0] == columns["masses"][0, 0]
+    assert got["masses"][0, 0] == 0.1
 
 
 def test_an_empty_file_names_the_path(tmp_path: Path) -> None:
