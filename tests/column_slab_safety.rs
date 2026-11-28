@@ -2,7 +2,7 @@
 
 use readcon_core::column_read::{
     SectionFlags, Slabs, fill_bytes, fill_bytes_threaded, fill_path, fill_path_threaded,
-    layout_bytes, layout_indexed, layout_path,
+    layout_bytes, layout_indexed, layout_path, paint_stock_reader,
 };
 use readcon_core::error::ParseError;
 use readcon_core::iterators::ConFrameIterator;
@@ -380,6 +380,58 @@ fn short_slabs_and_extra_frames_do_not_write() {
     let mut extra = bytes.clone();
     extra.extend_from_slice(&bytes);
     untouched(&extra, 1, false);
+    // `paint_stock_reader` is safe. Frame 0 must refuse `n_atoms == 1`
+    // before writing the file's 4 atoms into a 3-float slab. That is the
+    // second open after a probe recorded a shorter count, plain and gzip.
+    assert_short_stock_count_writes_nothing(&bytes);
+}
+
+fn assert_short_stock_count_writes_nothing(bytes: &[u8]) {
+    fn refuse(reader: impl std::io::Read, budget: Option<u64>) {
+        let mut positions = vec![MARK; 3];
+        let mut slabs = bare(&mut positions);
+        assert!(
+            paint_stock_reader(reader, 1, 1, SectionFlags::default(), &mut slabs, budget).is_err()
+        );
+        assert!(
+            positions.iter().all(|value| *value == MARK),
+            "frame 0 wrote past the caller's atom count"
+        );
+    }
+    refuse(
+        std::io::Cursor::new(bytes.to_vec()),
+        Some(bytes.len() as u64),
+    );
+    let dir = tempfile::tempdir().expect("temp");
+    let plain = dir.path().join("changed.con");
+    std::fs::write(&plain, bytes).expect("plain");
+    // Probed count was 1. The file at the second open is the 4-atom fixture.
+    refuse(
+        std::fs::File::open(&plain).expect("reopen"),
+        Some(bytes.len() as u64),
+    );
+    let gz_path = dir.path().join("changed.con.gz");
+    {
+        let mut enc = readcon_core::compression::gzip_writer(&gz_path).expect("gzip");
+        std::io::Write::write_all(&mut enc, bytes).expect("write");
+        enc.finish().expect("finish");
+    }
+    let decoded = readcon_core::compression::open_decoded(&gz_path).expect("decode");
+    refuse(decoded, None);
+    let layout = layout_bytes(bytes).expect("layout");
+    let mut positions = vec![0.0; layout.n_atoms * 3];
+    let mut slabs = bare(&mut positions);
+    assert!(
+        paint_stock_reader(
+            std::io::Cursor::new(bytes.to_vec()),
+            1,
+            layout.n_atoms,
+            SectionFlags::default(),
+            &mut slabs,
+            Some(bytes.len() as u64),
+        )
+        .is_ok()
+    );
 }
 
 #[test]

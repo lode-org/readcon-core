@@ -710,14 +710,18 @@ pub enum StockProbe {
 /// read. A ragged atom count is [`StockProbe::NotStock`]: the caller reads
 /// the bytes and uses `frame_atom_counts_differ`, which is the check the
 /// columns() message comes from.
-pub fn probe_stock_reader<R: Read>(src: R) -> Result<StockProbe, ProbeFail> {
-    match scan_stock_lines(src) {
+pub fn probe_stock_reader<R: Read>(src: R, budget: Option<u64>) -> Result<StockProbe, ProbeFail> {
+    match scan_stock_lines(src, budget) {
         Ok(LineScan::Empty) => Ok(StockProbe::Empty),
         Ok(LineScan::NotStock) => Ok(StockProbe::NotStock),
-        Ok(LineScan::Stock { n_frames, n_atoms }) => Ok(StockProbe::Stock {
+        Ok(LineScan::Stock {
             n_frames,
             n_atoms,
-            sections: SectionFlags::default(),
+            sections,
+        }) => Ok(StockProbe::Stock {
+            n_frames,
+            n_atoms,
+            sections,
         }),
         Err(LineFail::Tail { prefix_len }) => Err(ProbeFail {
             window: Vec::new(),
@@ -752,19 +756,27 @@ fn probe_fail(walk: &StockWalk, window: Vec<u8>) -> ProbeFail {
 /// Paint a stock coordinate file from a reader into `slabs`.
 ///
 /// Each line is parsed and dropped. The text window is one read chunk, not
-/// the frame. `sections` must be empty: a velocity or force block is not
-/// this path.
+/// the frame. `sections` may name velocities. Any other section is not
+/// this path. `budget` is the file length when the caller knows it.
 pub fn paint_stock_reader<R: Read>(
     src: R,
     n_frames: usize,
     n_atoms: usize,
     sections: SectionFlags,
     slabs: &mut Slabs<'_>,
+    budget: Option<u64>,
 ) -> Result<Columns, ()> {
-    if sections != SectionFlags::default() {
+    if sections.forces
+        || sections.energies
+        || sections.charges
+        || sections.spins
+        || sections.magmoms
+        || sections.displacements
+        || sections.spreads
+    {
         return Err(());
     }
-    paint_stock_lines(src, n_frames, n_atoms, slabs)
+    paint_stock_lines(src, n_frames, n_atoms, sections, slabs, budget)
 }
 
 fn frame_start_offsets_bytes(bytes: &[u8], threads: usize) -> Result<Vec<usize>, ()> {
@@ -1224,7 +1236,11 @@ fn scalar_row(line: &[u8], spec: u32) -> Result<f64, ()> {
 enum LineScan {
     Empty,
     NotStock,
-    Stock { n_frames: usize, n_atoms: usize },
+    Stock {
+        n_frames: usize,
+        n_atoms: usize,
+        sections: SectionFlags,
+    },
 }
 
 enum LineFail {
@@ -1273,21 +1289,31 @@ struct LineIn<R> {
     pos: usize,
     eof: bool,
     emitted: u64,
+    /// Bytes `src` has produced. With [`Self::budget`], this is how many
+    /// atom rows the rest of the file can hold.
+    filled: u64,
+    /// File length when the caller knows it. A decoder does not.
+    budget: Option<u64>,
     /// 1-based index of the line most recently returned.
     line_no: u32,
+    /// End of file already advanced `line_no` to the missing line.
+    eof_counted: bool,
     pushed: Option<Vec<u8>>,
     pushed_raw: u64,
 }
 
 impl<R: Read> LineIn<R> {
-    fn new(src: R) -> Self {
+    fn new(src: R, budget: Option<u64>) -> Self {
         Self {
             src,
             buf: Vec::with_capacity(READ_CHUNK),
             pos: 0,
             eof: false,
             emitted: 0,
+            filled: 0,
+            budget,
             line_no: 0,
+            eof_counted: false,
             pushed: None,
             pushed_raw: 0,
         }
@@ -1295,8 +1321,25 @@ impl<R: Read> LineIn<R> {
 
     fn push_line(&mut self, line: &[u8], raw: u64) {
         self.emitted = self.emitted.saturating_sub(raw);
+        self.line_no = self.line_no.saturating_sub(1);
         self.pushed = Some(line.to_vec());
         self.pushed_raw = raw;
+    }
+
+    /// Atom rows the unread bytes can hold, counted the way the frame
+    /// reader counts them. `None` when the length is not known.
+    fn row_budget(&self) -> Option<usize> {
+        let budget = self.budget?;
+        let buffered = self.buf.len().saturating_sub(self.pos) as u64;
+        let unread = budget.saturating_sub(self.filled).saturating_add(buffered);
+        Some((unread / crate::parser::MIN_COORD_ROW_BYTES as u64) as usize)
+    }
+
+    fn note_eof(&mut self) {
+        if !self.eof_counted {
+            self.eof_counted = true;
+            self.line_no = self.line_no.saturating_add(1);
+        }
     }
 
     /// Next line, without its newline. The `u64` counts source bytes,
@@ -1373,6 +1416,7 @@ impl<R: Read> LineIn<R> {
             }
             Ok(n) => {
                 self.buf.truncate(start + n);
+                self.filled = self.filled.saturating_add(n as u64);
                 Ok(())
             }
             Err(_) => Err(()),
@@ -1388,6 +1432,7 @@ struct StockFrame {
     sym_index: Vec<u32>,
     symbols: Vec<Arc<str>>,
     header_text: String,
+    sections: SectionFlags,
 }
 
 enum FrameErr {
@@ -1455,8 +1500,15 @@ fn read_stock_frame<R: Read>(
     if counts.iter().any(|count| *count == 0) {
         return Err(FrameErr::NotStock);
     }
-    let n_atoms = counts.iter().sum::<usize>();
-    if n_atoms == 0 || expected.is_some_and(|want| want != n_atoms) {
+    // `sum` wraps, and `Vec::with_capacity` panics when the product does
+    // not fit in `isize`. The frame reader rejects both before it reserves.
+    // A count the unread bytes cannot hold is not reserved either: a
+    // 200_000_000 header in a short file is `IncompleteFrame`, not a
+    // gigabyte of address space.
+    let Some(n_atoms) = checked_atom_total(&counts) else {
+        return Err(FrameErr::NotStock);
+    };
+    if expected.is_some_and(|want| want != n_atoms) {
         return Err(FrameErr::NotStock);
     }
     pull(lines, scratch)?;
@@ -1469,11 +1521,18 @@ fn read_stock_frame<R: Read>(
     {
         return Err(FrameErr::NotStock);
     }
+    let reserve = match atom_reserve(n_atoms, lines.row_budget()) {
+        Some(reserve) => reserve,
+        None => return Err(FrameErr::NotStock),
+    };
     let mut symbols = Vec::new();
     let mut symbol_map = HashMap::new();
-    let mut flags = Vec::with_capacity(n_atoms);
-    let mut ids = Vec::with_capacity(n_atoms);
-    let mut sym_index = Vec::with_capacity(n_atoms);
+    let mut flags = Vec::new();
+    let mut ids = Vec::new();
+    let mut sym_index = Vec::new();
+    let _ = flags.try_reserve_exact(reserve);
+    let _ = ids.try_reserve_exact(reserve);
+    let _ = sym_index.try_reserve_exact(reserve);
     let mut atom = 0usize;
     let mut default_id = 0u64;
     for (component, count) in counts.iter().enumerate() {
@@ -1490,9 +1549,24 @@ fn read_stock_frame<R: Read>(
         for _ in 0..*count {
             match lines.next_line(scratch) {
                 Ok(Some(_)) => {}
-                Ok(None) | Err(()) => {
+                Ok(None) => {
+                    lines.note_eof();
                     return Err(FrameErr::Bad(crate::error::ParseError::IncompleteFrame));
                 }
+                Err(()) => {
+                    return Err(FrameErr::Bad(crate::error::ParseError::IncompleteFrame));
+                }
+            }
+            // An empty line is a real row. `parse_coord_row_at` treats an
+            // empty slice as end of file and returns `IncompleteFrame`.
+            // The iterator reports `InvalidVectorLength` (found 0).
+            if scratch.is_empty() {
+                return Err(FrameErr::Bad(
+                    crate::error::ParseError::InvalidVectorLength {
+                        expected: 5,
+                        found: 0,
+                    },
+                ));
             }
             let ((xyz, fixed, atom_id), _) =
                 match crate::parser::parse_coord_row_at(scratch, 0, spec, default_id) {
@@ -1517,6 +1591,11 @@ fn read_stock_frame<R: Read>(
     if header_of(header_text.as_bytes()).is_err() {
         return Err(FrameErr::NotStock);
     }
+    let velocities = read_velocity_section(lines, scratch, &counts, spec, dest.as_ref())?;
+    let sections = SectionFlags {
+        velocities,
+        ..SectionFlags::default()
+    };
     Ok(StockFrame {
         n_atoms,
         prefix,
@@ -1525,17 +1604,138 @@ fn read_stock_frame<R: Read>(
         sym_index,
         symbols,
         header_text,
+        sections,
     })
 }
 
-fn scan_stock_lines<R: Read>(src: R) -> Result<LineScan, LineFail> {
-    let mut lines = LineIn::new(src);
+/// Sum of per-type counts when it can be a `Vec` capacity.
+///
+/// `None` wraps or exceeds `isize::MAX / 4`, which is the frame reader's
+/// cutoff. Those headers are not stock: the caller reads them with the
+/// iterator, and nothing is reserved from the count.
+fn checked_atom_total(counts: &[usize]) -> Option<usize> {
+    let mut total = 0usize;
+    for &count in counts {
+        total = total.checked_add(count)?;
+    }
+    if total == 0 || total > (isize::MAX as usize) / 4 {
+        return None;
+    }
+    Some(total)
+}
+
+/// Capacity to reserve before the rows are read.
+///
+/// `None` means a known length cannot hold `n_atoms` rows, so the caller
+/// must not reserve that count. An unknown length reserves nothing above
+/// 2^20; the rows still grow as they are parsed.
+fn atom_reserve(n_atoms: usize, max_rows: Option<usize>) -> Option<usize> {
+    match max_rows {
+        Some(rows) if n_atoms > rows => None,
+        None if n_atoms > (1 << 20) => Some(0),
+        _ => Some(n_atoms),
+    }
+}
+
+/// A blank line, then `Velocities of Component N`, after the coordinates.
+///
+/// Returns whether that section was present. A following frame is put
+/// back. A blank that is not a velocity block is not stock. Rows are
+/// written when `dest` has a velocity slab and are not kept otherwise.
+fn read_velocity_section<R: Read>(
+    lines: &mut LineIn<R>,
+    scratch: &mut Vec<u8>,
+    counts: &[usize],
+    spec: u32,
+    dest: Option<&FrameDest>,
+) -> Result<bool, FrameErr> {
+    let raw = match lines.next_line(scratch) {
+        Ok(None) => return Ok(false),
+        Ok(Some(raw)) => raw,
+        Err(()) => return Err(FrameErr::NotStock),
+    };
+    if !matches!(line_kind(scratch), LineKind::Soft) {
+        let line = scratch.clone();
+        lines.push_line(&line, raw);
+        return Ok(false);
+    }
+    let symbol_raw = match lines.next_line(scratch) {
+        Ok(None) => return Ok(false),
+        Ok(Some(raw)) => raw,
+        Err(()) => return Err(FrameErr::NotStock),
+    };
+    if matches!(line_kind(scratch), LineKind::Soft) {
+        let _ = symbol_raw;
+        return match soft_rest(lines, scratch) {
+            Ok(true) => Ok(false),
+            Ok(false) | Err(()) => Err(FrameErr::NotStock),
+        };
+    }
+    let mut pending = Some(scratch.clone());
+    let mut section_atom = 0usize;
+    for (component, count) in counts.iter().enumerate() {
+        if pending.is_none() {
+            match lines.next_line(scratch) {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(()) => return Err(FrameErr::NotStock),
+            }
+        }
+        pending = None;
+        match lines.next_line(scratch) {
+            Ok(Some(_)) => {}
+            Ok(None) | Err(()) => return Err(FrameErr::NotStock),
+        }
+        let label = line_str(scratch).map_err(|_| FrameErr::NotStock)?;
+        if !section_label(label, "Velocities", component) {
+            return Err(FrameErr::NotStock);
+        }
+        for _ in 0..*count {
+            match lines.next_line(scratch) {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(()) => return Err(FrameErr::NotStock),
+            }
+            let xyz = match crate::parser::parse_vector_row_at(scratch, 0, spec) {
+                Ok(((xyz, _, _), _)) => xyz,
+                Err(_) => return Err(FrameErr::NotStock),
+            };
+            if let Some(dest) = dest {
+                let ptr = dest.velocities.ok_or(FrameErr::NotStock)?;
+                write_xyz(ptr, section_atom, xyz);
+            }
+            section_atom += 1;
+        }
+    }
+    let _ = symbol_raw;
+    if section_atom != counts.iter().sum::<usize>() {
+        return Err(FrameErr::NotStock);
+    }
+    Ok(true)
+}
+
+/// `true` when every line still in `lines` is soft whitespace.
+fn soft_rest<R: Read>(lines: &mut LineIn<R>, scratch: &mut Vec<u8>) -> Result<bool, ()> {
+    loop {
+        match lines.next_line(scratch) {
+            Ok(None) => return Ok(true),
+            Err(()) => return Err(()),
+            Ok(Some(_)) => {
+                if !matches!(line_kind(scratch), LineKind::Soft) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+}
+
+fn scan_stock_lines<R: Read>(src: R, budget: Option<u64>) -> Result<LineScan, LineFail> {
+    let mut lines = LineIn::new(src, budget);
     let mut scratch = Vec::with_capacity(128);
     let mut frames = 0usize;
     let mut n_atoms = 0usize;
     let mut prefix: Vec<u8> = Vec::new();
     let mut flags: Vec<u8> = Vec::new();
     let mut ids: Vec<u64> = Vec::new();
+    let mut sections = SectionFlags::default();
     loop {
         let raw = match lines.next_line(&mut scratch) {
             Ok(Some(raw)) => raw,
@@ -1543,7 +1743,14 @@ fn scan_stock_lines<R: Read>(src: R) -> Result<LineScan, LineFail> {
             Err(()) => return Ok(LineScan::NotStock),
         };
         match line_kind(&scratch) {
-            LineKind::Soft => continue,
+            // A line of only space, tab, CR, or form feed is a frame
+            // comment when more text follows. The iterator then rejects
+            // the real comment as a number. A file of only those lines,
+            // or the same lines after the last frame, has no further frame.
+            LineKind::Soft => match soft_rest(&mut lines, &mut scratch) {
+                Ok(true) => break,
+                Ok(false) | Err(()) => return Ok(LineScan::NotStock),
+            },
             LineKind::Hard => {
                 if frames == 0 {
                     return Ok(LineScan::NotStock);
@@ -1568,7 +1775,11 @@ fn scan_stock_lines<R: Read>(src: R) -> Result<LineScan, LineFail> {
                             prefix = frame.prefix;
                             flags = frame.flags;
                             ids = frame.ids;
-                        } else if frame.prefix != prefix || frame.flags != flags || frame.ids != ids
+                            sections = frame.sections;
+                        } else if frame.prefix != prefix
+                            || frame.flags != flags
+                            || frame.ids != ids
+                            || frame.sections != sections
                         {
                             return Ok(LineScan::NotStock);
                         }
@@ -1592,6 +1803,7 @@ fn scan_stock_lines<R: Read>(src: R) -> Result<LineScan, LineFail> {
         Ok(LineScan::Stock {
             n_frames: frames,
             n_atoms,
+            sections,
         })
     }
 }
@@ -1600,11 +1812,13 @@ fn paint_stock_lines<R: Read>(
     src: R,
     n_frames: usize,
     n_atoms: usize,
+    sections: SectionFlags,
     slabs: &mut Slabs<'_>,
+    budget: Option<u64>,
 ) -> Result<Columns, ()> {
-    slabs_cover(slabs, n_frames, n_atoms, SectionFlags::default())?;
+    slabs_cover(slabs, n_frames, n_atoms, sections)?;
     let raw = raw_slabs(slabs);
-    let mut lines = LineIn::new(src);
+    let mut lines = LineIn::new(src, budget);
     let mut scratch = Vec::with_capacity(128);
     let mut seen = 0usize;
     let mut kept: Option<StockFrame> = None;
@@ -1614,24 +1828,22 @@ fn paint_stock_lines<R: Read>(
             Ok(None) => break,
             Err(()) => return Err(()),
         }
-        match line_kind(&scratch) {
-            LineKind::Soft => continue,
-            LineKind::Hard | LineKind::Text => {}
+        if matches!(line_kind(&scratch), LineKind::Soft) {
+            match soft_rest(&mut lines, &mut scratch) {
+                Ok(true) => break,
+                Ok(false) | Err(()) => return Err(()),
+            }
         }
         if matches!(line_kind(&scratch), LineKind::Hard) || seen >= n_frames {
             return Err(());
         }
         let seed = scratch.clone();
         let dest = frame_dest(raw, seen, n_atoms);
-        let frame = read_stock_frame(
-            &mut lines,
-            &seed,
-            &mut scratch,
-            (seen > 0).then_some(n_atoms),
-            Some(dest),
-        )
-        .map_err(|_| ())?;
-        if frame.n_atoms != n_atoms {
+        // Frame 0 included. `None` used to write every atom of the file
+        // into a slab sized for the caller's count, then compare.
+        let frame = read_stock_frame(&mut lines, &seed, &mut scratch, Some(n_atoms), Some(dest))
+            .map_err(|_| ())?;
+        if frame.n_atoms != n_atoms || frame.sections != sections {
             return Err(());
         }
         if let Some(first) = &kept {

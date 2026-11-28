@@ -354,6 +354,129 @@ def test_empty_inputs_match_read_con(tmp_path: Path) -> None:
     gzip_path.write_bytes(gzip.compress(b""))
     for threads in (1, 2, 4):
         _assert_no_frames(gzip_path, threads)
+    _assert_stock_scanner_matches_read_con(tmp_path)
+
+
+def _stock_body(n_atoms: int, rows: int) -> bytes:
+    """One Cu frame. `rows` coordinate lines, which may be less than `n_atoms`."""
+    return _stock_header("1", str(n_atoms), "63.546", rows)
+
+
+def _stock_header(types: str, counts: str, mass: str, rows: int) -> bytes:
+    lines = [
+        "seed",
+        '{"con_spec_version":2}',
+        "1.0 1.0 1.0",
+        "90 90 90",
+        "0 0",
+        "0 0 0",
+        types,
+        counts,
+        mass,
+        "Cu",
+        "Coordinates of Component 1",
+    ]
+    for atom in range(rows):
+        lines.append(f"0.1 -0.2 0.3 0 {atom}")
+    return ("\n".join(lines) + "\n").encode()
+
+
+def _zstd_bytes(raw: bytes) -> bytes:
+    import subprocess
+
+    proc = subprocess.run(
+        ["zstd", "-c", "-q"],
+        input=raw,
+        capture_output=True,
+        check=True,
+    )
+    return proc.stdout
+
+
+def _assert_reader_pair(path: Path, threads: int) -> None:
+    """`read_column_slabs` raises the same error `read_con` raises."""
+    import readcon
+
+    name = str(path)
+    try:
+        readcon.read_con(name, n_threads=1)
+    except readcon.ConError as reader:
+        with pytest.raises(type(reader)) as slabs:
+            readcon.read_column_slabs(name, n_threads=threads)
+        assert type(slabs.value) is type(reader)
+        assert str(slabs.value) == str(reader)
+        assert slabs.value.line == reader.line
+        assert slabs.value.frame_index == reader.frame_index
+        return
+    raise AssertionError(f"read_con accepted {path.name}")
+
+
+def _assert_stock_scanner_matches_read_con(tmp_path: Path) -> None:
+    """Soft lines, huge counts, and short rows match `read_con`.
+
+    A line of only space, tab, CR, or form feed is not skipped. A header
+    count that does not fit the file is `IncompleteFrame` and does not
+    reserve that count. An empty coordinate line is `InvalidVectorLength`.
+    """
+    import gzip
+
+    import readcon
+
+    frame = _stock_body(1, 1)
+    wide = _stock_body(100_000, 100_000)
+    cases = {
+        "gz-lead-ff.con.gz": gzip.compress(b"\x0c\n" + frame, mtime=0),
+        "gz-lead-nl.con.gz": gzip.compress(b"\n" + frame, mtime=0),
+        "gz-mid-ff.con.gz": gzip.compress(frame + b"\x0c\n" + frame, mtime=0),
+        "lead-ff.con.zst": _zstd_bytes(b"\x0c\n" + frame),
+        "wide-lead-ff.con": b"\x0c\n" + wide,
+        "empty-coord.con": _stock_body(1, 0) + b"\n",
+        "missing-last-row.con": _stock_body(2, 1),
+        "huge-2e63.con": _stock_header("1", "9223372036854775808", "63.546", 0),
+        "huge-u64.con": _stock_header("1", "18446744073709551615", "63.546", 0),
+        "huge-two-halves.con": _stock_header(
+            "2",
+            "4611686018427387904 4611686018427387904",
+            "1.0 1.0",
+            0,
+        ),
+    }
+    assert b"9223372036854775808" in cases["huge-2e63.con"]
+    assert b"18446744073709551615" in cases["huge-u64.con"]
+    cases["gz-huge.con.gz"] = gzip.compress(cases["huge-2e63.con"], mtime=0)
+    for name, payload in cases.items():
+        path = tmp_path / name
+        path.write_bytes(payload)
+        for threads in (1, 4):
+            _assert_reader_pair(path, threads)
+    # Trailing form feed stays one frame. A form feed glued to the comment
+    # is that comment.
+    tail = tmp_path / "trail-ff.con.gz"
+    tail.write_bytes(gzip.compress(frame + b"\x0c\n", mtime=0))
+    glued = tmp_path / "lead-ff-raw.con"
+    glued.write_bytes(b"\x0c" + frame)
+    for path in (tail, glued):
+        for threads in (1, 4):
+            got = readcon.read_column_slabs(str(path), n_threads=threads)
+            frames = readcon.read_con(str(path), n_threads=1)
+            assert got["n_frames"] == len(frames) == 1
+    # 200_000_000 atoms in a short file must not reserve ~1.6 GB.
+    huge = tmp_path / "huge-200m.con"
+    huge.write_bytes(
+        _stock_body(1, 0).replace(b"\n1\n63.546\n", b"\n200000000\n63.546\n", 1)
+    )
+    before = _vm_peak()
+    _assert_reader_pair(huge, 1)
+    after = _vm_peak()
+    assert after - before < 100_000, (before, after)
+
+
+def _vm_peak() -> int:
+    with open("/proc/self/status", encoding="ascii") as handle:
+        for line in handle:
+            if line.startswith("VmPeak:"):
+                return int(line.split()[1])
+    raise AssertionError("VmPeak missing")
 
 
 def _assert_same_reader_error(

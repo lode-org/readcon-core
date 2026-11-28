@@ -5671,22 +5671,35 @@ fn open_slab_reader(path: &Path) -> Result<Box<dyn std::io::Read>, SlabFail> {
     }
 }
 
+fn plain_budget(path: &Path) -> Option<u64> {
+    match path_is_compressed(path) {
+        Ok(false) => std::fs::metadata(path).ok().map(|meta| meta.len()),
+        _ => None,
+    }
+}
+
 fn compressed_slabs(path: &Path, threads: usize, shown: &str) -> Result<ColumnSlabPack, SlabFail> {
+    let budget = plain_budget(path);
     let src = open_slab_reader(path)?;
-    match crate::column_read::probe_stock_reader(src) {
+    match crate::column_read::probe_stock_reader(src, budget) {
         Ok(crate::column_read::StockProbe::Empty) => Ok(empty_slab_pack()),
         Ok(crate::column_read::StockProbe::NotStock) => buffered_compressed(path, threads, shown),
         Ok(crate::column_read::StockProbe::Stock {
             n_frames,
             n_atoms,
             sections,
-        }) => match paint_compressed_stock(path, threads, shown, n_frames, n_atoms, sections) {
-            Ok(pack) => Ok(pack),
-            Err(SlabFail::Message(message)) if message.contains("stock paint did not match") => {
-                buffered_compressed(path, threads, shown)
+        }) => {
+            match paint_compressed_stock(path, threads, shown, n_frames, n_atoms, sections, budget)
+            {
+                Ok(pack) => Ok(pack),
+                Err(SlabFail::Message(message))
+                    if message.contains("stock paint did not match") =>
+                {
+                    buffered_compressed(path, threads, shown)
+                }
+                Err(err) => Err(err),
             }
-            Err(err) => Err(err),
-        },
+        }
         Err(fail) => compressed_probe_fail(path, threads, shown, fail),
     }
 }
@@ -5846,6 +5859,7 @@ fn paint_compressed_stock(
     n_frames: usize,
     n_atoms: usize,
     sections: crate::column_read::SectionFlags,
+    budget: Option<u64>,
 ) -> Result<ColumnSlabPack, SlabFail> {
     if plain_inplace_stock(path, n_atoms) {
         return paint_plain_inplace(path, threads, shown, n_frames, n_atoms, sections);
@@ -5877,7 +5891,7 @@ fn paint_compressed_stock(
             spreads: spreads.as_deref_mut(),
         };
         let columns = crate::column_read::paint_stock_reader(
-            &mut src, n_frames, n_atoms, sections, &mut slabs,
+            &mut src, n_frames, n_atoms, sections, &mut slabs, budget,
         )
         .map_err(|_| {
             SlabFail::Message(format!(
