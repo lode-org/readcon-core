@@ -328,6 +328,33 @@ def _pair(
 
 
 def test_column_slab_rss_stays_within_read_con(tmp_path: Path) -> None:
+    # One coordinate frame under 700 KiB. The column scanner's code pages
+    # sit over read_con at a few thousand atoms. Plain and gzip, one
+    # thread and four.
+    for atoms in (1, 10, 100, 1_000, 10_000):
+        path = tmp_path / f"small-{atoms}.con"
+        _write_coords(path, atoms, 1, bad_frame=None)
+        small_gz = tmp_path / f"small-{atoms}.con.gz"
+        small_gz.write_bytes(gzip.compress(path.read_bytes(), mtime=0))
+        for count in (1, 4):
+            _pair(
+                path,
+                count,
+                1,
+                atoms,
+                kind="ok",
+                margin_kb=0,
+                expect_inplace=False,
+            )
+            _pair(
+                small_gz,
+                count,
+                1,
+                atoms,
+                kind="ok",
+                margin_kb=0,
+                expect_inplace=False,
+            )
     # One coordinate frame. Holding its text and a parsed frame, or a
     # separate id column, sits about 30 MB over read_con at 40_000 atoms
     # and about 45 MB at 99_999. Writing the ids and fixed flags into the

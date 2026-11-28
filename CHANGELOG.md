@@ -1074,6 +1074,9 @@ All notable changes to this project will be documented in this file. See [conven
   a separate id column, sat about 30 MB over `read_con` at 40_000 atoms and
   about 45 MB at 99_999, and a few MB over at 100_000 and 120_000. A file
   of more than one frame under 100_000 atoms still fills in place.
+- A single coordinate frame under 700 KiB is filled from the frame
+  reader's row parser. The column scanner is not entered, so a frame of
+  a few thousand atoms stays at or under `read_con`.
 - Positions stored in a dtype other than float64 are converted from the rows
   that were read. The reader does not allocate the declared atom count before
   the first row.

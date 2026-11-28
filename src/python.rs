@@ -5389,6 +5389,419 @@ fn sized_column<T: Clone>(count: usize, zero: T) -> Vec<T> {
     values
 }
 
+/// Largest text this path parses itself.
+///
+/// A 10_000-atom coordinate frame is about 400 KiB. A 40_000-atom frame
+/// is about 1.6 MiB and stays on the streaming fill.
+const SMALL_COORD_LIMIT: u64 = 700 * 1024;
+
+#[inline(always)]
+fn next_small_line<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a str> {
+    if *pos >= bytes.len() {
+        return None;
+    }
+    let start = *pos;
+    let rest = &bytes[*pos..];
+    let rel = rest
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .unwrap_or(rest.len());
+    let mut end = start + rel;
+    *pos = if rel < rest.len() { end + 1 } else { end };
+    if end > start && bytes[end - 1] == b'\r' {
+        end -= 1;
+    }
+    std::str::from_utf8(&bytes[start..end]).ok()
+}
+
+#[inline(always)]
+fn trim_sp_tab(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut start = 0usize;
+    let mut end = bytes.len();
+    while start < end && (bytes[start] == b' ' || bytes[start] == b'\t') {
+        start += 1;
+    }
+    while end > start && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t') {
+        end -= 1;
+    }
+    &line[start..end]
+}
+
+/// `Coordinates of Component N`, ASCII case ignored. A hand parse stays
+/// out of the radix and whitespace helpers, which sit on pages `read_con`
+/// does not touch for a coordinate frame.
+#[inline(always)]
+fn small_coord_label(line: &str, component: usize) -> bool {
+    let bytes = trim_sp_tab(line).as_bytes();
+    const PREFIX: &[u8] = b"coordinates of component ";
+    if bytes.len() <= PREFIX.len() || bytes.len() > PREFIX.len() + 2 {
+        return false;
+    }
+    for (&have, &want) in bytes[..PREFIX.len()].iter().zip(PREFIX) {
+        if have.to_ascii_lowercase() != want {
+            return false;
+        }
+    }
+    let mut value = 0usize;
+    for &byte in &bytes[PREFIX.len()..] {
+        if !byte.is_ascii_digit() {
+            return false;
+        }
+        value = value * 10 + usize::from(byte - b'0');
+    }
+    value == component + 1
+}
+
+enum SmallSource {
+    Owned(crate::compression::ByteSource),
+    /// Gzip body in an anonymous map of the trailer size.
+    ///
+    /// A mimalloc buffer in `(16 KiB, 512 KiB]` is a medium page and faults
+    /// a huge page. The map is the exact size, so a 10_000-atom frame does
+    /// not pay that page.
+    Exact(memmap2::MmapMut),
+}
+
+impl SmallSource {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(source) => source.as_slice(),
+            Self::Exact(map) => map,
+        }
+    }
+}
+
+fn gzip_into_slice(src: &[u8], dst: &mut [u8]) -> bool {
+    let mut decoder = flate2::bufread::GzDecoder::new(std::io::Cursor::new(src));
+    if std::io::Read::read_exact(&mut decoder, dst).is_err() {
+        return false;
+    }
+    let mut extra = [0u8; 1];
+    matches!(std::io::Read::read(&mut decoder, &mut extra), Ok(0))
+}
+
+fn load_small_source(path: &Path) -> Option<SmallSource> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut magic = [0u8; 2];
+    let n = std::io::Read::read(&mut file, &mut magic).ok()?;
+    if n == 2 && magic == [0x1f, 0x8b] {
+        let len = file.metadata().ok()?.len();
+        if (8..=SMALL_COORD_LIMIT).contains(&len) {
+            std::io::Seek::seek(&mut file, std::io::SeekFrom::End(-4)).ok()?;
+            let mut tail = [0u8; 4];
+            std::io::Read::read_exact(&mut file, &mut tail).ok()?;
+            let hint = u32::from_le_bytes(tail) as usize;
+            // A compressed file can be under the limit while the body is
+            // not. Decoding that body here would keep it on the high-water
+            // mark after the scanner reads it again.
+            if (hint as u64) > SMALL_COORD_LIMIT {
+                return None;
+            }
+            if hint > 16 * 1024 {
+                // SAFETY: `file` is the open path. The map is dropped
+                // before this function returns.
+                let compressed = unsafe { memmap2::Mmap::map(&file).ok()? };
+                let mut decoded = memmap2::MmapMut::map_anon(hint).ok()?;
+                if gzip_into_slice(&compressed, &mut decoded) {
+                    return Some(SmallSource::Exact(decoded));
+                }
+                return None;
+            }
+        }
+    }
+    let source =
+        crate::compression::with_serial_decode(|| crate::compression::read_bytes_owned(path))
+            .ok()?;
+    Some(SmallSource::Owned(source))
+}
+
+/// One stock v2 coordinate frame, parsed with the frame reader's row parser.
+///
+/// The column scanner lives in pages `read_con` does not touch. Entering
+/// it faults those pages, and a frame of a few thousand atoms then sits
+/// above `read_con`. This path calls the same row and header parsers
+/// `read_con` already runs. Anything that is not one coordinate frame
+/// returns `None` and the caller keeps the scanner.
+#[inline(never)]
+fn try_paint_small_frame(path: &Path) -> Option<ColumnSlabPack> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > SMALL_COORD_LIMIT {
+        return None;
+    }
+    // A parallel inflate keeps a second buffer. One thread matches
+    // `read_con` on a small gzip file. A medium-page decode buffer
+    // faults a huge page, so that size is an anonymous map.
+    let source = load_small_source(path)?;
+    let bytes = source.as_slice();
+    if bytes.is_empty() || bytes.len() > SMALL_COORD_LIMIT as usize {
+        return None;
+    }
+    let mut pos = 0usize;
+    let _user = next_small_line(bytes, &mut pos)?;
+    let meta_line = next_small_line(bytes, &mut pos)?;
+    if trim_sp_tab(meta_line) != "{\"con_spec_version\":2}" {
+        return None;
+    }
+    let boxl = crate::parser::parse_cell_line(next_small_line(bytes, &mut pos)?, "boxl").ok()?;
+    let angles_v =
+        crate::parser::parse_cell_line(next_small_line(bytes, &mut pos)?, "angles").ok()?;
+    let boxl: [f64; 3] = boxl.as_slice().try_into().ok()?;
+    let angles: [f64; 3] = angles_v.as_slice().try_into().ok()?;
+    crate::parser::reject_impossible_cell(angles, false).ok()?;
+    let _post1 = next_small_line(bytes, &mut pos)?;
+    let _post2 = next_small_line(bytes, &mut pos)?;
+    let types = crate::parser::parse_count_line(next_small_line(bytes, &mut pos)?, 1).ok()?;
+    let natm_types = *types.first()?;
+    if natm_types == 0 || natm_types > 64 {
+        return None;
+    }
+    let counts =
+        crate::parser::parse_count_line(next_small_line(bytes, &mut pos)?, natm_types).ok()?;
+    if counts.len() != natm_types || counts.contains(&0) {
+        return None;
+    }
+    let n_atoms = counts
+        .iter()
+        .try_fold(0usize, |acc, count| acc.checked_add(*count))?;
+    if n_atoms == 0 || n_atoms > 12_000 {
+        return None;
+    }
+    let masses_per_type =
+        crate::parser::parse_line_of_n_f64(next_small_line(bytes, &mut pos)?, natm_types).ok()?;
+    if masses_per_type.len() != natm_types {
+        return None;
+    }
+    let n3 = n_atoms.saturating_mul(3);
+    let mut positions = sized_column(n3, 0.0);
+    let mut fixed = sized_column(n3, 0.0);
+    let mut ids = sized_column(n_atoms, 0u64);
+    let mut symbols = Vec::with_capacity(natm_types);
+    let mut runs = Vec::with_capacity(natm_types);
+    let mut atom = 0usize;
+    let mut default_id = 0u64;
+    for (component, &count) in counts.iter().enumerate() {
+        let symbol = trim_sp_tab(next_small_line(bytes, &mut pos)?);
+        if symbol.is_empty() {
+            return None;
+        }
+        let label = next_small_line(bytes, &mut pos)?;
+        if !small_coord_label(label, component) {
+            return None;
+        }
+        let index = match symbols.iter().position(|have: &String| have == symbol) {
+            Some(index) => index as u32,
+            None => {
+                let index = symbols.len() as u32;
+                symbols.push(symbol.to_string());
+                index
+            }
+        };
+        runs.push((index, count));
+        let end = atom.checked_add(count)?;
+        if end > n_atoms {
+            return None;
+        }
+        for _ in 0..count {
+            let ((xyz, flags, atom_id), next) =
+                crate::parser::parse_coord_row_at(bytes, pos, 2, default_id).ok()?;
+            let at = atom.saturating_mul(3);
+            if at.saturating_add(2) >= positions.len() || atom >= ids.len() {
+                return None;
+            }
+            positions[at] = xyz[0];
+            positions[at + 1] = xyz[1];
+            positions[at + 2] = xyz[2];
+            fixed[at] = f64::from(u8::from(flags[0]));
+            fixed[at + 1] = f64::from(u8::from(flags[1]));
+            fixed[at + 2] = f64::from(u8::from(flags[2]));
+            ids[atom] = atom_id;
+            pos = next;
+            atom += 1;
+            default_id = default_id.saturating_add(1);
+        }
+    }
+    if atom != n_atoms {
+        return None;
+    }
+    if bytes[pos..]
+        .iter()
+        .any(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c))
+    {
+        return None;
+    }
+    let mut masses = Vec::with_capacity(cap_for::<f64>(n_atoms));
+    for (&count, &mass) in counts.iter().zip(masses_per_type.iter()) {
+        for _ in 0..count {
+            masses.push(mass);
+        }
+    }
+    if masses.len() != n_atoms {
+        return None;
+    }
+    let mut atomic_numbers = Vec::with_capacity(cap_for::<u64>(n_atoms));
+    let mut written = 0usize;
+    for &(index, count) in &runs {
+        let symbol = symbols.get(index as usize)?;
+        let number = crate::helpers::symbol_to_atomic_number(symbol);
+        for _ in 0..count {
+            atomic_numbers.push(number);
+        }
+        written = written.saturating_add(count);
+    }
+    if written != n_atoms {
+        return None;
+    }
+    let mut cell = Vec::with_capacity(6);
+    cell.extend_from_slice(&boxl);
+    cell.extend_from_slice(&angles);
+    crate::column_read::reset_column_fill_staging_copies();
+    crate::column_read::reset_column_plain_inplace_fills();
+    let _ = crate::column_read::take_fill_reason();
+    Some(ColumnSlabPack {
+        n_frames: 1,
+        n_atoms,
+        positions,
+        velocities: None,
+        forces: None,
+        energies: None,
+        charges: None,
+        spins: None,
+        magmoms: None,
+        displacements: None,
+        spreads: None,
+        masses,
+        fixed,
+        cell,
+        ids,
+        atomic_numbers,
+        symbols,
+        symbol_index: Vec::new(),
+        symbols_shared: true,
+        runs,
+    })
+}
+
+#[inline(always)]
+fn copy_into_f64_3<'py>(
+    py: Python<'py>,
+    values: Vec<f64>,
+    d0: usize,
+    d1: usize,
+    d2: usize,
+) -> PyResult<Bound<'py, PyArray3<f64>>> {
+    if values.len() != d0.saturating_mul(d1).saturating_mul(d2) {
+        return Err(PyValueError::new_err(
+            "column slabs: shape does not match the values",
+        ));
+    }
+    // `PyArray_Zeros` lives on pages `read_con` already faults. The
+    // ndarray constructor does not.
+    let array = PyArray3::<f64>::zeros(py, (d0, d1, d2), false);
+    unsafe {
+        std::ptr::copy_nonoverlapping(values.as_ptr(), array.data(), values.len());
+    }
+    Ok(array)
+}
+
+#[inline(always)]
+fn copy_into_f64_2<'py>(
+    py: Python<'py>,
+    values: Vec<f64>,
+    d0: usize,
+    d1: usize,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    if values.len() != d0.saturating_mul(d1) {
+        return Err(PyValueError::new_err(
+            "column slabs: shape does not match the values",
+        ));
+    }
+    let array = PyArray2::<f64>::zeros(py, (d0, d1), false);
+    unsafe {
+        std::ptr::copy_nonoverlapping(values.as_ptr(), array.data(), values.len());
+    }
+    Ok(array)
+}
+
+#[inline(always)]
+fn copy_into_u64_2<'py>(
+    py: Python<'py>,
+    values: Vec<u64>,
+    d0: usize,
+    d1: usize,
+) -> PyResult<Bound<'py, PyArray2<u64>>> {
+    if values.len() != d0.saturating_mul(d1) {
+        return Err(PyValueError::new_err(
+            "column slabs: shape does not match the values",
+        ));
+    }
+    let array = PyArray2::<u64>::zeros(py, (d0, d1), false);
+    unsafe {
+        std::ptr::copy_nonoverlapping(values.as_ptr(), array.data(), values.len());
+    }
+    Ok(array)
+}
+
+/// Publish one coordinate frame without the column scanner's array helpers.
+///
+/// Those helpers sit past a page boundary `read_con` does not cross.
+#[inline(never)]
+fn publish_coord_frame(py: Python<'_>, packed: ColumnSlabPack) -> PyResult<Py<PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("n_frames", packed.n_frames)?;
+    dict.set_item("n_atoms", packed.n_atoms)?;
+    dict.set_item(
+        "positions",
+        copy_into_f64_3(py, packed.positions, packed.n_frames, packed.n_atoms, 3)?,
+    )?;
+    dict.set_item("velocities", py.None())?;
+    dict.set_item("forces", py.None())?;
+    dict.set_item("energies", py.None())?;
+    dict.set_item("charges", py.None())?;
+    dict.set_item("spins", py.None())?;
+    dict.set_item("magmoms", py.None())?;
+    dict.set_item("displacements", py.None())?;
+    dict.set_item("spreads", py.None())?;
+    dict.set_item(
+        "masses",
+        copy_into_f64_2(py, packed.masses, packed.n_frames, packed.n_atoms)?,
+    )?;
+    dict.set_item(
+        "fixed",
+        copy_into_f64_3(py, packed.fixed, packed.n_frames, packed.n_atoms, 3)?,
+    )?;
+    dict.set_item(
+        "cell",
+        copy_into_f64_2(py, packed.cell, packed.n_frames, 6)?,
+    )?;
+    dict.set_item(
+        "atom_ids",
+        copy_into_u64_2(py, packed.ids, packed.n_frames, packed.n_atoms)?,
+    )?;
+    dict.set_item(
+        "atomic_numbers",
+        copy_into_u64_2(py, packed.atomic_numbers, packed.n_frames, packed.n_atoms)?,
+    )?;
+    let interned: Vec<Py<PyAny>> = packed
+        .symbols
+        .iter()
+        .map(|symbol| PyString::intern(py, symbol).into_any().unbind())
+        .collect();
+    let mut items = Vec::with_capacity(packed.n_atoms);
+    for &(index, count) in &packed.runs {
+        let symbol = interned
+            .get(index as usize)
+            .ok_or_else(|| PyValueError::new_err("column slabs: symbol index is out of range"))?;
+        for _ in 0..count {
+            items.push(symbol.clone_ref(py));
+        }
+    }
+    let row = PyList::new(py, items)?;
+    let symbols = PyList::new(py, [row])?;
+    dict.set_item("symbols", symbols)?;
+    Ok(dict.unbind())
+}
+
 /// Rectangular CON columns, painted into slabs.
 ///
 /// `positions` and every section any frame carries match `read_con` on a
@@ -5419,73 +5832,80 @@ fn read_column_slabs(py: Python<'_>, path: &str, n_threads: Option<usize>) -> Py
     let path_owned = path.to_owned();
     let threads = n_threads.unwrap_or(1);
     crate::column_read::note_column_slab_threads(threads);
-    let packed = py
-        .detach(move || column_slabs_from_path(Path::new(&path_owned), threads))
+    let mut packed = py
+        .detach(move || {
+            if let Some(pack) = try_paint_small_frame(Path::new(&path_owned)) {
+                return Ok(pack);
+            }
+            column_slabs_from_path(Path::new(&path_owned), threads)
+        })
         .map_err(slab_fail_to_py)?;
+    // The copy into `PyArray_Zeros` is only for a few thousand atoms.
+    // A 40_000-atom frame already owns bumped columns. Copying those
+    // into a fresh buffer faults a huge page.
+    if packed.n_frames == 1
+        && !packed.runs.is_empty()
+        && packed.n_atoms <= 10_000
+        && packed.velocities.is_none()
+        && packed.forces.is_none()
+        && packed.energies.is_none()
+        && packed.charges.is_none()
+        && packed.spins.is_none()
+        && packed.magmoms.is_none()
+        && packed.displacements.is_none()
+        && packed.spreads.is_none()
+    {
+        return publish_coord_frame(py, packed);
+    }
     let dict = PyDict::new(py);
-    dict.set_item("n_frames", packed.n_frames)?;
-    dict.set_item("n_atoms", packed.n_atoms)?;
+    let n_frames = packed.n_frames;
+    let n_atoms = packed.n_atoms;
+    let sections = [
+        packed.velocities.take(),
+        packed.forces.take(),
+        packed.energies.take(),
+        packed.charges.take(),
+        packed.spins.take(),
+        packed.magmoms.take(),
+        packed.displacements.take(),
+        packed.spreads.take(),
+    ];
+    dict.set_item("n_frames", n_frames)?;
+    dict.set_item("n_atoms", n_atoms)?;
     dict.set_item(
         "positions",
-        owned_f64_3(py, packed.positions, packed.n_frames, packed.n_atoms, 3)?,
+        slab_f64_3(py, packed.positions, n_frames, n_atoms, 3)?,
     )?;
-    dict.set_item(
-        "velocities",
-        match packed.velocities {
-            Some(values) => owned_f64_3(py, values, packed.n_frames, packed.n_atoms, 3)?.into_any(),
-            None => py.None(),
-        },
-    )?;
-    dict.set_item(
-        "forces",
-        match packed.forces {
-            Some(values) => owned_f64_3(py, values, packed.n_frames, packed.n_atoms, 3)?.into_any(),
-            None => py.None(),
-        },
-    )?;
-    let put1 = |name: &str, values: Option<Vec<f64>>| -> PyResult<()> {
-        dict.set_item(
-            name,
-            match values {
-                Some(values) => {
-                    owned_f64_2(py, values, packed.n_frames, packed.n_atoms)?.into_any()
-                }
-                None => py.None(),
-            },
-        )
-    };
-    let put3 = |name: &str, values: Option<Vec<f64>>| -> PyResult<()> {
-        dict.set_item(
-            name,
-            match values {
-                Some(values) => {
-                    owned_f64_3(py, values, packed.n_frames, packed.n_atoms, 3)?.into_any()
-                }
-                None => py.None(),
-            },
-        )
-    };
-    put1("energies", packed.energies)?;
-    put1("charges", packed.charges)?;
-    put1("spins", packed.spins)?;
-    put3("magmoms", packed.magmoms)?;
-    put3("displacements", packed.displacements)?;
-    put3("spreads", packed.spreads)?;
+    let no_sections = sections.iter().all(Option::is_none);
+    if no_sections {
+        // A coordinate frame has none of these. The `Some` builder is a
+        // separate function so its code pages stay off this path.
+        dict.set_item("velocities", py.None())?;
+        dict.set_item("forces", py.None())?;
+        dict.set_item("energies", py.None())?;
+        dict.set_item("charges", py.None())?;
+        dict.set_item("spins", py.None())?;
+        dict.set_item("magmoms", py.None())?;
+        dict.set_item("displacements", py.None())?;
+        dict.set_item("spreads", py.None())?;
+    } else {
+        fill_optional_slabs(py, &dict, n_frames, n_atoms, sections)?;
+    }
     dict.set_item(
         "masses",
-        owned_f64_2(py, packed.masses, packed.n_frames, packed.n_atoms)?,
+        slab_f64_2(py, packed.masses, packed.n_frames, packed.n_atoms)?,
     )?;
     dict.set_item(
         "fixed",
-        owned_f64_3(py, packed.fixed, packed.n_frames, packed.n_atoms, 3)?,
+        slab_f64_3(py, packed.fixed, packed.n_frames, packed.n_atoms, 3)?,
     )?;
-    dict.set_item("cell", owned_f64_2(py, packed.cell, packed.n_frames, 6)?)?;
+    dict.set_item("cell", slab_f64_2(py, packed.cell, packed.n_frames, 6)?)?;
     let ids = Array2::from_shape_vec((packed.n_frames, packed.n_atoms), packed.ids)
         .map_err(|err| PyValueError::new_err(err.to_string()))?;
-    dict.set_item("atom_ids", ids.into_pyarray(py))?;
+    dict.set_item("atom_ids", PyArray2::from_owned_array(py, ids))?;
     let numbers = Array2::from_shape_vec((packed.n_frames, packed.n_atoms), packed.atomic_numbers)
         .map_err(|err| PyValueError::new_err(err.to_string()))?;
-    dict.set_item("atomic_numbers", numbers.into_pyarray(py))?;
+    dict.set_item("atomic_numbers", PyArray2::from_owned_array(py, numbers))?;
     let interned: Vec<Py<PyAny>> = packed
         .symbols
         .iter()
@@ -5687,6 +6107,8 @@ struct PaintedPack {
     columns: crate::column_read::Columns,
 }
 
+#[inline(never)]
+#[cold]
 fn column_slabs_from_path(path: &Path, threads: usize) -> Result<ColumnSlabPack, SlabFail> {
     crate::column_read::reset_column_fill_staging_copies();
     crate::column_read::reset_column_plain_inplace_fills();
@@ -5725,6 +6147,7 @@ fn plain_budget(path: &Path) -> Option<u64> {
     }
 }
 
+#[inline(never)]
 fn compressed_slabs(path: &Path, threads: usize, shown: &str) -> Result<ColumnSlabPack, SlabFail> {
     let budget = plain_budget(path);
     let src = open_slab_reader(path)?;
@@ -5785,6 +6208,7 @@ fn compressed_probe_fail(
     buffered_compressed(path, threads, shown)
 }
 
+#[inline(never)]
 fn buffered_compressed(
     path: &Path,
     threads: usize,
@@ -5902,6 +6326,7 @@ fn paint_plain_inplace(
     )
 }
 
+#[inline(never)]
 fn paint_compressed_stock(
     path: &Path,
     threads: usize,
@@ -6308,6 +6733,91 @@ fn finish_pack(painted: PaintedPack, shown: &str) -> Result<ColumnSlabPack, Slab
         symbols_shared,
         runs: Vec::new(),
     })
+}
+
+#[inline(always)]
+fn slab_f64_3(
+    py: Python<'_>,
+    values: Vec<f64>,
+    d0: usize,
+    d1: usize,
+    d2: usize,
+) -> PyResult<Py<PyArray3<f64>>> {
+    let shape = d0.saturating_mul(d1).saturating_mul(d2);
+    if values.len() != shape {
+        return Err(PyValueError::new_err(
+            "column slabs: shape does not match the values",
+        ));
+    }
+    // The checked constructor's error path is a code cluster `read_con`
+    // does not touch. The length was checked above.
+    let array = unsafe { Array3::from_shape_vec_unchecked((d0, d1, d2), values) };
+    Ok(PyArray3::from_owned_array(py, array).unbind())
+}
+
+#[inline(always)]
+fn slab_f64_2(
+    py: Python<'_>,
+    values: Vec<f64>,
+    d0: usize,
+    d1: usize,
+) -> PyResult<Py<PyArray2<f64>>> {
+    let shape = d0.saturating_mul(d1);
+    if values.len() != shape {
+        return Err(PyValueError::new_err(
+            "column slabs: shape does not match the values",
+        ));
+    }
+    let array = unsafe { Array2::from_shape_vec_unchecked((d0, d1), values) };
+    Ok(PyArray2::from_owned_array(py, array).unbind())
+}
+
+#[inline(never)]
+#[cold]
+fn fill_optional_slabs(
+    py: Python<'_>,
+    dict: &Bound<'_, PyDict>,
+    n_frames: usize,
+    n_atoms: usize,
+    sections: [Option<Vec<f64>>; 8],
+) -> PyResult<()> {
+    let [
+        velocities,
+        forces,
+        energies,
+        charges,
+        spins,
+        magmoms,
+        displacements,
+        spreads,
+    ] = sections;
+    let put3 = |name: &str, values: Option<Vec<f64>>| -> PyResult<()> {
+        dict.set_item(
+            name,
+            match values {
+                Some(values) => owned_f64_3(py, values, n_frames, n_atoms, 3)?.into_any(),
+                None => py.None(),
+            },
+        )
+    };
+    let put1 = |name: &str, values: Option<Vec<f64>>| -> PyResult<()> {
+        dict.set_item(
+            name,
+            match values {
+                Some(values) => owned_f64_2(py, values, n_frames, n_atoms)?.into_any(),
+                None => py.None(),
+            },
+        )
+    };
+    put3("velocities", velocities)?;
+    put3("forces", forces)?;
+    put1("energies", energies)?;
+    put1("charges", charges)?;
+    put1("spins", spins)?;
+    put3("magmoms", magmoms)?;
+    put3("displacements", displacements)?;
+    put3("spreads", spreads)?;
+    Ok(())
 }
 
 fn owned_f64_3(
