@@ -54,12 +54,15 @@ _CHILD = textwrap.dedent(
         else:
             hwm = vmhwm()
             copies = readcon.column_fill_staging_copies()
-            if kind == "ok":
+            if kind in ("ok", "vel"):
                 positions = np.asarray(got["positions"])
                 assert positions.shape == (n_frames, n_atoms, 3)
-                digest = hashlib.sha256(
-                    np.ascontiguousarray(positions).tobytes()
-                ).hexdigest()
+                digest_hash = hashlib.sha256(np.ascontiguousarray(positions).tobytes())
+                if kind == "vel":
+                    velocities = np.asarray(got["velocities"])
+                    assert velocities.shape == (n_frames, n_atoms, 3)
+                    digest_hash.update(np.ascontiguousarray(velocities).tobytes())
+                digest = digest_hash.hexdigest()
     elif mode == "con":
         try:
             frames = readcon.read_con(path, n_threads=threads)
@@ -69,7 +72,7 @@ _CHILD = textwrap.dedent(
             exc_message = str(exc)
         else:
             hwm = vmhwm()
-            if kind == "ok":
+            if kind in ("ok", "vel"):
                 assert len(frames) == n_frames
                 digest_hash = hashlib.sha256()
                 for frame in frames:
@@ -77,6 +80,11 @@ _CHILD = textwrap.dedent(
                         np.asarray(frame.xyz), dtype=np.float64
                     )
                     digest_hash.update(xyz.tobytes())
+                    if kind == "vel":
+                        vel = np.ascontiguousarray(
+                            np.asarray(frame.vel), dtype=np.float64
+                        )
+                        digest_hash.update(vel.tobytes())
                 digest = digest_hash.hexdigest()
     else:
         raise SystemExit(mode)
@@ -87,6 +95,30 @@ _CHILD = textwrap.dedent(
     print(exc_message)
     """
 )
+
+
+def _write_velocities(path: Path, n_atoms: int) -> None:
+    """One frame of coordinates plus a legacy velocity section."""
+    header = (
+        "large\n"
+        '{"con_spec_version":2}\n'
+        "40.0 40.0 40.0\n"
+        "90.0 90.0 90.0\n"
+        "0 0\n"
+        "0 0 0\n"
+        "1\n"
+        f"{n_atoms}\n"
+        "63.546\n"
+        "Cu\n"
+        "Coordinates of Component 1\n"
+    )
+    with path.open("w", encoding="ascii", newline="\n") as handle:
+        handle.write(header)
+        for atom in range(n_atoms):
+            handle.write(f"{atom * 1e-5:.6f} 0.500000 -0.250000 0 {atom}\n")
+        handle.write("\nCu\nVelocities of Component 1\n")
+        for atom in range(n_atoms):
+            handle.write(f"0.010000 -0.020000 0.030000 0 {atom}\n")
 
 
 def _write_coords(
@@ -157,8 +189,8 @@ def _pair(
     con_hwm, con_hash, _, con_type, con_message = _measure(
         path, "con", threads, n_frames, n_atoms, kind
     )
-    if kind == "ok":
-        assert slab_hash == con_hash
+    if kind in ("ok", "vel"):
+        assert slab_hash == con_hash, (threads, path.name)
         assert copies == 0, (threads, copies, path.name)
         assert slab_type == "" and con_type == ""
     else:
@@ -195,3 +227,10 @@ def test_column_slab_rss_stays_within_read_con(tmp_path: Path) -> None:
         _pair(wide, count, 1, 1_000_000, kind="ok", margin_kb=0)
         _pair(bad, count, 50, 40_000, kind="err", margin_kb=0)
         _pair(bad_gz, count, 50, 40_000, kind="err", margin_kb=0)
+    vel = tmp_path / "wide-vel.con"
+    _write_velocities(vel, 1_000_000)
+    vel_gz = tmp_path / "wide-vel.con.gz"
+    vel_gz.write_bytes(gzip.compress(vel.read_bytes(), mtime=0))
+    for count in (1, 4):
+        _pair(vel, count, 1, 1_000_000, kind="vel", margin_kb=0)
+        _pair(vel_gz, count, 1, 1_000_000, kind="vel", margin_kb=0)
