@@ -5351,26 +5351,40 @@ fn read_positions(
     Ok(PyArray3::from_owned_array(py, array).unbind())
 }
 
+/// Staging copies made by the copying column fill.
+///
+/// `read_column_slabs` resets the counter and fills in place, so a call
+/// that returns through that binding leaves this at zero. The copying
+/// `fill_bytes` path increments it.
+#[pyfunction]
+fn column_fill_staging_copies() -> usize {
+    crate::column_read::column_fill_staging_copies()
+}
+
 /// Rectangular CON columns, painted into slabs.
 ///
-/// `positions` and every section the file carries match `read_con` on a
-/// file whose frames share one atom count and one section shape. The
-/// match does not depend on section order. A section the atoms do not
-/// carry stays absent. A rectangular zero-atom file is that shape with
-/// no atoms, so the slabs are empty and match `columns()`. Masses are the
-/// parsed values
-/// `columns()` reports, including a float32 mass of `0.1`. `symbols` is
-/// a list of per-frame lists. `n_threads` below 2 stays on this thread.
-/// A file with no frames returns `n_frames` 0 and `n_atoms` 0.
-/// `positions` and `fixed` have shape `(0, 0, 3)`, `masses`, `atom_ids`,
-/// and `atomic_numbers` have shape `(0, 0)`, `cell` has shape `(0, 6)`,
-/// `symbols` is `[]`, and every section slab is `None`. Whitespace the
-/// frame reader skips is that result, including a file of only VT, NBSP,
-/// or NEL, a zero-byte truncation, and a gzip of an empty payload. A
-/// missing path is `OSError`, the same error `read_con` raises. A parse
-/// error keeps that reader's class, message, line, and frame. Frames
-/// that do not share one atom count raise `ValueError` with the message
-/// `columns()` raises. `read_con` still returns those frames.
+/// `positions` and every section any frame carries match `read_con` on a
+/// file whose frames share one atom count. The section slabs are the
+/// union of the frames: a frame that omits a section is zero there, the
+/// same arrays `columns()` returns for velocities and forces. The match
+/// does not depend on section order. A section no frame carries stays
+/// absent. A rectangular zero-atom file is that shape with no atoms, so
+/// the slabs are empty and match `columns()`. Masses are the parsed
+/// values `columns()` reports, including a float32 mass of `0.1`.
+/// `symbols` is a list of per-frame lists. `n_threads` below 2 stays on
+/// this thread. `positions`, `fixed`, `masses`, and `cell` are float64.
+/// `atom_ids` and `atomic_numbers` are uint64. A file with no frames
+/// returns `n_frames` 0 and `n_atoms` 0. `positions` and `fixed` have
+/// shape `(0, 0, 3)` and dtype float64, `masses` has shape `(0, 0)` and
+/// dtype float64, `atom_ids` and `atomic_numbers` have shape `(0, 0)` and
+/// dtype uint64, `cell` has shape `(0, 6)` and dtype float64, `symbols`
+/// is `[]`, and every section slab is `None`. Whitespace the frame reader
+/// skips is that result, including a file of only VT, NBSP, or NEL, a
+/// zero-byte truncation, and a gzip of an empty payload. A missing path
+/// is `OSError`, the same error `read_con` raises. A parse error keeps
+/// that reader's class, message, line, and frame. Frames that do not
+/// share one atom count raise `ValueError` with the message `columns()`
+/// raises. `read_con` still returns those frames.
 #[pyfunction]
 #[pyo3(signature = (path, n_threads=None))]
 fn read_column_slabs(py: Python<'_>, path: &str, n_threads: Option<usize>) -> PyResult<Py<PyDict>> {
@@ -5592,7 +5606,8 @@ fn frame_atom_counts_differ(bytes: &[u8]) -> bool {
 
 /// A fill the frame reader also rejects keeps that error. A file the
 /// reader accepts with unequal atom counts uses the `columns()` message.
-/// Anything else stays a column-fill `ValueError`.
+/// Anything else names the rejection. The text is not the generic
+/// `column fill failed for {path}` string.
 fn fill_failure(bytes: &[u8], shown: &str) -> SlabFail {
     if let Some(located) = first_located_error(bytes) {
         return SlabFail::Reader(count_fail_located(&located));
@@ -5600,71 +5615,414 @@ fn fill_failure(bytes: &[u8], shown: &str) -> SlabFail {
     if frame_atom_counts_differ(bytes) {
         return SlabFail::Message("columns() needs the same atom count in every frame".to_string());
     }
-    SlabFail::Message(format!("column fill failed for {shown}"))
+    let noted = crate::column_read::take_fill_reason();
+    let detail = if !noted.is_empty() {
+        noted.to_string()
+    } else if let Some(gap) = crate::column_read::describe_section_gap(bytes) {
+        gap
+    } else {
+        "the frame bytes were not painted".to_string()
+    };
+    SlabFail::Message(format!("column fill failed for {shown}: {detail}"))
+}
+
+struct PaintedPack {
+    n_frames: usize,
+    n_atoms: usize,
+    positions: Vec<f64>,
+    velocities: Option<Vec<f64>>,
+    forces: Option<Vec<f64>>,
+    energies: Option<Vec<f64>>,
+    charges: Option<Vec<f64>>,
+    spins: Option<Vec<f64>>,
+    magmoms: Option<Vec<f64>>,
+    displacements: Option<Vec<f64>>,
+    spreads: Option<Vec<f64>>,
+    columns: crate::column_read::Columns,
 }
 
 fn column_slabs_from_path(path: &Path, threads: usize) -> Result<ColumnSlabPack, SlabFail> {
+    crate::column_read::reset_column_fill_staging_copies();
+    let _ = crate::column_read::take_fill_reason();
     let shown = path.display().to_string();
-    let mut src = crate::compression::open_decoded(path).map_err(boxed_reader_fail)?;
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut src, &mut bytes)
+    // Stream the file. Reading it all first keeps a failed frame-2 fill
+    // at the size of the whole text, above `read_con`, which stops there.
+    compressed_slabs(path, threads, &shown)
+}
+
+fn path_is_compressed(path: &Path) -> Result<bool, SlabFail> {
+    let mut file = std::fs::File::open(path).map_err(|err| boxed_reader_fail(Box::new(err)))?;
+    let mut magic = [0u8; 4];
+    let n = std::io::Read::read(&mut file, &mut magic)
         .map_err(|err| boxed_reader_fail(Box::new(err)))?;
-    // The decoder window is not part of the slabs.
+    Ok(!matches!(
+        crate::compression::detect_compression(&magic[..n]),
+        crate::compression::Compression::None
+    ))
+}
+
+fn open_slab_reader(path: &Path) -> Result<Box<dyn std::io::Read>, SlabFail> {
+    if path_is_compressed(path)? {
+        let src = crate::compression::open_decoded(path).map_err(boxed_reader_fail)?;
+        Ok(Box::new(src))
+    } else {
+        let file = std::fs::File::open(path).map_err(|err| boxed_reader_fail(Box::new(err)))?;
+        Ok(Box::new(file))
+    }
+}
+
+fn compressed_slabs(path: &Path, threads: usize, shown: &str) -> Result<ColumnSlabPack, SlabFail> {
+    let src = open_slab_reader(path)?;
+    match crate::column_read::probe_stock_reader(src) {
+        Ok(crate::column_read::StockProbe::Empty) => Ok(empty_slab_pack()),
+        Ok(crate::column_read::StockProbe::NotStock) => buffered_compressed(path, threads, shown),
+        Ok(crate::column_read::StockProbe::Stock {
+            n_frames,
+            n_atoms,
+            sections,
+        }) => match paint_compressed_stock(path, threads, shown, n_frames, n_atoms, sections) {
+            Ok(pack) => Ok(pack),
+            Err(SlabFail::Message(message)) if message.contains("stock paint did not match") => {
+                buffered_compressed(path, threads, shown)
+            }
+            Err(err) => Err(err),
+        },
+        Err(fail) => compressed_probe_fail(path, threads, shown, fail),
+    }
+}
+
+fn compressed_probe_fail(
+    path: &Path,
+    threads: usize,
+    shown: &str,
+    mut fail: crate::column_read::ProbeFail,
+) -> Result<ColumnSlabPack, SlabFail> {
+    if fail.ragged {
+        return Err(SlabFail::Message(
+            "columns() needs the same atom count in every frame".to_string(),
+        ));
+    }
+    if let Some(located) = fail.located {
+        return Err(SlabFail::Reader(count_fail_located(&located)));
+    }
+    if fail.window.is_empty() && fail.prefix_len > 0 {
+        let mut src = open_slab_reader(path)?;
+        {
+            let mut limited = std::io::Read::take(&mut src, fail.prefix_len);
+            std::io::Read::read_to_end(&mut limited, &mut fail.window)
+                .map_err(|err| boxed_reader_fail(Box::new(err)))?;
+        }
+        drop(src);
+    }
+    if let Some(mut located) = first_located_error(&fail.window) {
+        if fail.line_base > 0 {
+            located.line = located.line.saturating_add(fail.line_base);
+        }
+        located.frame_index = located.frame_index.saturating_add(fail.frame_base);
+        return Err(SlabFail::Reader(count_fail_located(&located)));
+    }
+    let _ = fail;
+    buffered_compressed(path, threads, shown)
+}
+
+fn buffered_compressed(
+    path: &Path,
+    threads: usize,
+    shown: &str,
+) -> Result<ColumnSlabPack, SlabFail> {
+    let mut src = open_slab_reader(path)?;
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut src, &mut buf)
+        .map_err(|err| boxed_reader_fail(Box::new(err)))?;
     drop(src);
-    // No frames, including a gzip of an empty payload. `read_con` returns
-    // an empty list for the same bytes.
-    if bytes.is_empty() {
-        return Ok(empty_slab_pack());
+    let painted = general_paint(&buf, threads, shown)?;
+    drop(buf);
+    match painted {
+        Some(painted) => finish_pack(painted, shown),
+        None => Ok(empty_slab_pack()),
     }
-    let layout = crate::column_read::layout_bytes(&bytes)
-        .map_err(|_| reader_or_message(&bytes, format!("column layout failed for {shown}")))?;
-    // Whitespace the frame reader skips, including VT, NBSP, and NEL.
+}
+
+/// Plain files at the RSS size go through [`fill_bytes_in_place`].
+///
+/// A million-atom frame does not: its text is larger than the margin under
+/// `read_con`. Gzip is streamed so the decoded bytes are not one buffer.
+/// `100_000` is between the 40_000-atom plain file and the 1_000_000-atom
+/// frame.
+fn plain_inplace_stock(path: &Path, n_atoms: usize) -> bool {
+    n_atoms < 100_000 && matches!(path_is_compressed(path), Ok(false))
+}
+
+fn paint_plain_inplace(
+    path: &Path,
+    threads: usize,
+    shown: &str,
+    n_frames: usize,
+    n_atoms: usize,
+    sections: crate::column_read::SectionFlags,
+) -> Result<ColumnSlabPack, SlabFail> {
+    let bytes = std::fs::read(path).map_err(|err| boxed_reader_fail(Box::new(err)))?;
+    let layout = crate::column_read::layout_bytes(&bytes).map_err(|_| {
+        SlabFail::Message(format!(
+            "column fill failed for {shown}: stock paint did not match the scan"
+        ))
+    })?;
+    if layout.n_frames != n_frames || layout.n_atoms != n_atoms || layout.sections != sections {
+        return Err(SlabFail::Message(format!(
+            "column fill failed for {shown}: stock paint did not match the scan"
+        )));
+    }
+    let n3 = n_frames.saturating_mul(n_atoms).saturating_mul(3);
+    let n1 = n_frames.saturating_mul(n_atoms);
+    let mut positions = vec![0.0; n3];
+    let (
+        mut velocities,
+        mut forces,
+        mut energies,
+        mut charges,
+        mut spins,
+        mut magmoms,
+        mut displacements,
+        mut spreads,
+    ) = allocate_sections(n3, n1, sections);
+    let columns = {
+        let slabs = crate::column_read::Slabs {
+            positions: &mut positions,
+            velocities: velocities.as_deref_mut(),
+            forces: forces.as_deref_mut(),
+            energies: energies.as_deref_mut(),
+            charges: charges.as_deref_mut(),
+            spins: spins.as_deref_mut(),
+            magmoms: magmoms.as_deref_mut(),
+            displacements: displacements.as_deref_mut(),
+            spreads: spreads.as_deref_mut(),
+        };
+        let filled = if threads < 2 {
+            crate::column_read::fill_bytes_in_place(&bytes, n_frames, n_atoms, sections, slabs)
+        } else {
+            crate::column_read::fill_bytes_threaded_in_place(
+                &bytes,
+                n_frames,
+                n_atoms,
+                sections,
+                threads,
+                &layout.frame_offsets,
+                layout.frames_end,
+                slabs,
+            )
+        };
+        filled.map_err(|_| {
+            SlabFail::Message(format!(
+                "column fill failed for {shown}: stock paint did not match the scan"
+            ))
+        })?
+    };
+    // Identity columns are allocated in `finish_pack`. The file bytes have
+    // to be gone before that, or the plain-file peak meets `read_con`.
+    drop(bytes);
+    finish_pack(
+        PaintedPack {
+            n_frames,
+            n_atoms,
+            positions,
+            velocities,
+            forces,
+            energies,
+            charges,
+            spins,
+            magmoms,
+            displacements,
+            spreads,
+            columns,
+        },
+        shown,
+    )
+}
+
+fn paint_compressed_stock(
+    path: &Path,
+    threads: usize,
+    shown: &str,
+    n_frames: usize,
+    n_atoms: usize,
+    sections: crate::column_read::SectionFlags,
+) -> Result<ColumnSlabPack, SlabFail> {
+    if plain_inplace_stock(path, n_atoms) {
+        return paint_plain_inplace(path, threads, shown, n_frames, n_atoms, sections);
+    }
+    let n3 = n_frames.saturating_mul(n_atoms).saturating_mul(3);
+    let n1 = n_frames.saturating_mul(n_atoms);
+    let mut positions = vec![0.0; n3];
+    let (
+        mut velocities,
+        mut forces,
+        mut energies,
+        mut charges,
+        mut spins,
+        mut magmoms,
+        mut displacements,
+        mut spreads,
+    ) = allocate_sections(n3, n1, sections);
+    let columns = {
+        let mut src = open_slab_reader(path)?;
+        let mut slabs = crate::column_read::Slabs {
+            positions: &mut positions,
+            velocities: velocities.as_deref_mut(),
+            forces: forces.as_deref_mut(),
+            energies: energies.as_deref_mut(),
+            charges: charges.as_deref_mut(),
+            spins: spins.as_deref_mut(),
+            magmoms: magmoms.as_deref_mut(),
+            displacements: displacements.as_deref_mut(),
+            spreads: spreads.as_deref_mut(),
+        };
+        let columns = crate::column_read::paint_stock_reader(
+            &mut src, n_frames, n_atoms, sections, &mut slabs,
+        )
+        .map_err(|_| {
+            SlabFail::Message(format!(
+                "column fill failed for {shown}: stock paint did not match the scan"
+            ))
+        })?;
+        drop(src);
+        columns
+    };
+    finish_pack(
+        PaintedPack {
+            n_frames,
+            n_atoms,
+            positions,
+            velocities,
+            forces,
+            energies,
+            charges,
+            spins,
+            magmoms,
+            displacements,
+            spreads,
+            columns,
+        },
+        shown,
+    )
+}
+
+type SectionColumns = (
+    Option<Vec<f64>>,
+    Option<Vec<f64>>,
+    Option<Vec<f64>>,
+    Option<Vec<f64>>,
+    Option<Vec<f64>>,
+    Option<Vec<f64>>,
+    Option<Vec<f64>>,
+    Option<Vec<f64>>,
+);
+
+fn allocate_sections(
+    n3: usize,
+    n1: usize,
+    sections: crate::column_read::SectionFlags,
+) -> SectionColumns {
+    (
+        sections.velocities.then(|| vec![0.0; n3]),
+        sections.forces.then(|| vec![0.0; n3]),
+        sections.energies.then(|| vec![0.0; n1]),
+        sections.charges.then(|| vec![0.0; n1]),
+        sections.spins.then(|| vec![0.0; n1]),
+        sections.magmoms.then(|| vec![0.0; n3]),
+        sections.displacements.then(|| vec![0.0; n3]),
+        sections.spreads.then(|| vec![0.0; n3]),
+    )
+}
+
+fn general_paint(
+    bytes: &[u8],
+    threads: usize,
+    shown: &str,
+) -> Result<Option<PaintedPack>, SlabFail> {
+    if let Some(located) = first_located_error(bytes) {
+        return Err(SlabFail::Reader(count_fail_located(&located)));
+    }
+    if frame_atom_counts_differ(bytes) {
+        return Err(SlabFail::Message(
+            "columns() needs the same atom count in every frame".to_string(),
+        ));
+    }
+    let layout = crate::column_read::layout_bytes(bytes)
+        .map_err(|_| reader_or_message(bytes, format!("column layout failed for {shown}")))?;
     if layout.n_frames == 0 {
-        return Ok(empty_slab_pack());
+        return Ok(None);
     }
+    let sections = crate::column_read::union_section_flags(bytes).unwrap_or(layout.sections);
     let n_frames = layout.n_frames;
     let n_atoms = layout.n_atoms;
     let n3 = n_frames.saturating_mul(n_atoms).saturating_mul(3);
     let n1 = n_frames.saturating_mul(n_atoms);
     let mut positions = vec![0.0; n3];
-    let mut velocities = layout.sections.velocities.then(|| vec![0.0; n3]);
-    let mut forces = layout.sections.forces.then(|| vec![0.0; n3]);
-    let mut energies = layout.sections.energies.then(|| vec![0.0; n1]);
-    let mut charges = layout.sections.charges.then(|| vec![0.0; n1]);
-    let mut spins = layout.sections.spins.then(|| vec![0.0; n1]);
-    let mut magmoms = layout.sections.magmoms.then(|| vec![0.0; n3]);
-    let mut displacements = layout.sections.displacements.then(|| vec![0.0; n3]);
-    let mut spreads = layout.sections.spreads.then(|| vec![0.0; n3]);
-    let slabs = crate::column_read::Slabs {
-        positions: &mut positions,
-        velocities: velocities.as_deref_mut(),
-        forces: forces.as_deref_mut(),
-        energies: energies.as_deref_mut(),
-        charges: charges.as_deref_mut(),
-        spins: spins.as_deref_mut(),
-        magmoms: magmoms.as_deref_mut(),
-        displacements: displacements.as_deref_mut(),
-        spreads: spreads.as_deref_mut(),
-    };
-    // The slabs above are the arrays this call returns. Filling them in
-    // place avoids a second copy of every section.
-    let columns = if threads >= 2 {
-        crate::column_read::fill_bytes_threaded_in_place(
-            &bytes,
+    let (
+        mut velocities,
+        mut forces,
+        mut energies,
+        mut charges,
+        mut spins,
+        mut magmoms,
+        mut displacements,
+        mut spreads,
+    ) = allocate_sections(n3, n1, sections);
+    let columns = {
+        let slabs = crate::column_read::Slabs {
+            positions: &mut positions,
+            velocities: velocities.as_deref_mut(),
+            forces: forces.as_deref_mut(),
+            energies: energies.as_deref_mut(),
+            charges: charges.as_deref_mut(),
+            spins: spins.as_deref_mut(),
+            magmoms: magmoms.as_deref_mut(),
+            displacements: displacements.as_deref_mut(),
+            spreads: spreads.as_deref_mut(),
+        };
+        crate::column_read::fill_union_in_place(
+            bytes,
             n_frames,
             n_atoms,
-            layout.sections,
+            sections,
             threads,
             &layout.frame_offsets,
             layout.frames_end,
             slabs,
         )
-    } else {
-        crate::column_read::fill_bytes_in_place(&bytes, n_frames, n_atoms, layout.sections, slabs)
-    }
-    .map_err(|_| fill_failure(&bytes, &shown))?;
-    // Identity columns do not borrow the decoded text.
-    drop(bytes);
+        .map_err(|_| fill_failure(bytes, shown))?
+    };
+    Ok(Some(PaintedPack {
+        n_frames,
+        n_atoms,
+        positions,
+        velocities,
+        forces,
+        energies,
+        charges,
+        spins,
+        magmoms,
+        displacements,
+        spreads,
+        columns,
+    }))
+}
+
+fn finish_pack(painted: PaintedPack, shown: &str) -> Result<ColumnSlabPack, SlabFail> {
+    let PaintedPack {
+        n_frames,
+        n_atoms,
+        positions,
+        velocities,
+        forces,
+        energies,
+        charges,
+        spins,
+        magmoms,
+        displacements,
+        spreads,
+        columns,
+    } = painted;
     let symbols_shared = columns.identity_shared;
     let identity_len = if symbols_shared {
         n_atoms
@@ -5676,8 +6034,12 @@ fn column_slabs_from_path(path: &Path, threads: usize) -> Result<ColumnSlabPack,
         || columns.ids.len() != identity_len
         || columns.header_index.len() != n_frames
     {
-        return Err(SlabFail::Message(format!("column fill failed for {shown}")));
+        return Err(SlabFail::Message(format!(
+            "column fill failed for {shown}: identity columns changed length"
+        )));
     }
+    let n3 = n_frames.saturating_mul(n_atoms).saturating_mul(3);
+    let n1 = n_frames.saturating_mul(n_atoms);
     let mut masses = Vec::with_capacity(n1);
     let mut cell = Vec::with_capacity(n_frames.saturating_mul(6));
     let mut fixed = Vec::with_capacity(n3);
@@ -5686,12 +6048,15 @@ fn column_slabs_from_path(path: &Path, threads: usize) -> Result<ColumnSlabPack,
     for frame in 0..n_frames {
         let header_at = columns.header_index[frame] as usize;
         let (boxl, angles, frame_masses) = {
-            let header = columns
-                .headers
-                .get(header_at)
-                .ok_or_else(|| SlabFail::Message(format!("column fill failed for {shown}")))?;
+            let header = columns.headers.get(header_at).ok_or_else(|| {
+                SlabFail::Message(format!(
+                    "column fill failed for {shown}: missing frame header"
+                ))
+            })?;
             if header.natms_per_type.len() != header.masses_per_type.len() {
-                return Err(SlabFail::Message(format!("column fill failed for {shown}")));
+                return Err(SlabFail::Message(format!(
+                    "column fill failed for {shown}: header type counts do not match masses"
+                )));
             }
             let mut frame_masses = Vec::with_capacity(n_atoms);
             for (&count, &mass) in header
@@ -5704,7 +6069,9 @@ fn column_slabs_from_path(path: &Path, threads: usize) -> Result<ColumnSlabPack,
             (header.boxl, header.angles, frame_masses)
         };
         if frame_masses.len() != n_atoms {
-            return Err(SlabFail::Message(format!("column fill failed for {shown}")));
+            return Err(SlabFail::Message(format!(
+                "column fill failed for {shown}: masses do not match the atom count"
+            )));
         }
         masses.extend(frame_masses);
         cell.extend_from_slice(&boxl);
@@ -9653,6 +10020,7 @@ fn readcon(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(scan_probe, m)?)?;
     m.add_function(wrap_pyfunction!(read_positions, m)?)?;
     m.add_function(wrap_pyfunction!(read_column_slabs, m)?)?;
+    m.add_function(wrap_pyfunction!(column_fill_staging_copies, m)?)?;
     m.add_function(wrap_pyfunction!(read_coords, m)?)?;
     m.add_function(wrap_pyfunction!(write_coords, m)?)?;
     m.add_function(wrap_pyfunction!(write_columns, m)?)?;
