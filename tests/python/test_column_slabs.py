@@ -225,6 +225,13 @@ def test_repeated_zero_atom_frames_stay_empty(tmp_path: Path) -> None:
     assert not np.array_equal(np.asarray(got["cell"][0]), np.asarray(got["cell"][1]))
 
 
+def _assert_omitted_threads_are_one(path: Path) -> None:
+    import readcon
+
+    readcon.read_column_slabs(str(path))
+    assert readcon.column_slab_threads() == 1
+
+
 def _assert_no_frames(path: Path, threads: int) -> None:
     import readcon
 
@@ -359,6 +366,7 @@ def test_empty_inputs_match_read_con(tmp_path: Path) -> None:
     for threads in (1, 2, 4):
         _assert_no_frames(gzip_path, threads)
     _assert_stock_scanner_matches_read_con(tmp_path)
+    _assert_omitted_threads_are_one(tmp_path / "empty.con")
 
 
 def _stock_body(n_atoms: int, rows: int) -> bytes:

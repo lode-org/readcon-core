@@ -61,6 +61,43 @@ pub fn reset_column_fill_staging_copies() {
     COLUMN_FILL_STAGING_COPIES.store(0, Ordering::Relaxed);
 }
 
+/// Plain in-place stock fills since the last reset.
+///
+/// `read_column_slabs` resets this on entry. A plain stock file under
+/// 100_000 atoms increments it once. A compressed file and a larger
+/// frame leave it at zero.
+static COLUMN_PLAIN_INPLACE_FILLS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many times the plain in-place stock fill has run since the reset.
+pub fn column_plain_inplace_fills() -> usize {
+    COLUMN_PLAIN_INPLACE_FILLS.load(Ordering::Relaxed)
+}
+
+/// Zero the plain in-place counter. `read_column_slabs` does this on entry.
+pub fn reset_column_plain_inplace_fills() {
+    COLUMN_PLAIN_INPLACE_FILLS.store(0, Ordering::Relaxed);
+}
+
+/// Record one plain in-place stock fill.
+pub fn note_column_plain_inplace_fill() {
+    COLUMN_PLAIN_INPLACE_FILLS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Thread count of the latest `read_column_slabs` call.
+///
+/// An omitted `n_threads` records 1.
+static COLUMN_SLAB_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Thread count recorded by the latest `read_column_slabs` call.
+pub fn column_slab_threads() -> usize {
+    COLUMN_SLAB_THREADS.load(Ordering::Relaxed)
+}
+
+/// Record the thread count `read_column_slabs` is about to use.
+pub fn note_column_slab_threads(threads: usize) {
+    COLUMN_SLAB_THREADS.store(threads, Ordering::Relaxed);
+}
+
 fn note_fill_reason(reason: &'static str) {
     FILL_REASON.with(|slot| {
         if slot.get().is_empty() {
@@ -1637,6 +1674,15 @@ fn counted_atoms(counts: &[usize]) -> Option<usize> {
 /// `true` when `count` rows starting at `written` stay inside `limit`.
 fn rows_fit(written: usize, count: usize, limit: usize) -> bool {
     written.checked_add(count).is_some_and(|end| end <= limit)
+}
+
+/// `usize::MAX + 5` is not four atoms, and that row does not fit a 4-atom slab.
+///
+/// `rows_fit` is redundant once `counted_atoms` has refused the sum, and
+/// the other way around. A test calls this so neither body can be replaced
+/// on its own.
+pub fn count_guards_reject_a_wrap() -> bool {
+    counted_atoms(&[usize::MAX, 5]).is_none() && !rows_fit(0, usize::MAX, 4)
 }
 
 /// Sum of per-type counts when it can be a `Vec` capacity.

@@ -44,6 +44,7 @@ _CHILD = textwrap.dedent(
     exc_type = ""
     exc_message = ""
     copies = 0
+    inplace = 0
     if mode == "slabs":
         try:
             got = readcon.read_column_slabs(path, n_threads=threads)
@@ -54,6 +55,7 @@ _CHILD = textwrap.dedent(
         else:
             hwm = vmhwm()
             copies = readcon.column_fill_staging_copies()
+            inplace = readcon.column_plain_inplace_fills()
             if kind in ("ok", "vel", "energy", "force"):
                 positions = np.asarray(got["positions"])
                 assert positions.shape == (n_frames, n_atoms, 3)
@@ -111,6 +113,7 @@ _CHILD = textwrap.dedent(
     print(copies)
     print(exc_type)
     print(exc_message)
+    print(inplace)
     """
 )
 
@@ -144,9 +147,23 @@ def _write_velocities(path: Path, n_atoms: int, opener: str = "") -> None:
             handle.write(f"0.010000 -0.020000 0.030000 0 {atom}\n")
 
 
-def _write_declared_section(path: Path, n_atoms: int, section: str) -> None:
-    """One frame whose metadata names `energies` or `forces`."""
-    label = "Energies" if section == "energies" else "Forces"
+def _write_declared_section(
+    path: Path,
+    n_atoms: int,
+    section: str,
+    opener: str = "",
+    bad_row: bool = False,
+) -> None:
+    """One frame whose metadata names energies, forces, or velocities.
+
+    `opener` is the section blank before the newline. `bad_row` makes the
+    first section row the token `bad`.
+    """
+    label = {
+        "energies": "Energies",
+        "forces": "Forces",
+        "velocities": "Velocities",
+    }[section]
     header = (
         "large\n"
         f'{{"con_spec_version":2,"sections":["{section}"]}}\n'
@@ -160,13 +177,15 @@ def _write_declared_section(path: Path, n_atoms: int, section: str) -> None:
         "Cu\n"
         "Coordinates of Component 1\n"
     )
-    with path.open("w", encoding="ascii", newline="\n") as handle:
+    with path.open("w", encoding="utf-8", newline="\n") as handle:
         handle.write(header)
         for atom in range(n_atoms):
             handle.write(f"{atom * 1e-5:.6f} 0.500000 -0.250000 0 {atom}\n")
-        handle.write(f"\nCu\n{label} of Component 1\n")
+        handle.write(f"{opener}\nCu\n{label} of Component 1\n")
         for atom in range(n_atoms):
-            if section == "energies":
+            if bad_row and atom == 0:
+                handle.write("bad\n")
+            elif section == "energies":
                 handle.write(f"{atom * 1e-4:.6f} 0 {atom}\n")
             else:
                 handle.write(f"0.010000 -0.020000 0.030000 0 {atom}\n")
@@ -245,8 +264,9 @@ def _measure(
         text=True,
     )
     assert proc.returncode == 0, proc.stderr
-    hwm, digest, copies, exc_type, exc_message = proc.stdout.splitlines()
-    return int(hwm), digest, int(copies), exc_type, exc_message
+    lines = proc.stdout.splitlines()
+    hwm, digest, copies, exc_type, exc_message, inplace = lines
+    return int(hwm), digest, int(copies), exc_type, exc_message, int(inplace)
 
 
 def _pair(
@@ -257,17 +277,20 @@ def _pair(
     *,
     kind: str,
     margin_kb: int,
+    expect_inplace: bool | None = None,
 ) -> None:
-    slab_hwm, slab_hash, copies, slab_type, slab_message = _measure(
+    slab_hwm, slab_hash, copies, slab_type, slab_message, inplace = _measure(
         path, "slabs", threads, n_frames, n_atoms, kind
     )
-    con_hwm, con_hash, _, con_type, con_message = _measure(
+    con_hwm, con_hash, _, con_type, con_message, _ = _measure(
         path, "con", threads, n_frames, n_atoms, kind
     )
     if kind in ("ok", "vel", "energy", "force"):
         assert slab_hash == con_hash, (threads, path.name)
         assert copies == 0, (threads, copies, path.name)
         assert slab_type == "" and con_type == ""
+        if expect_inplace is not None:
+            assert (inplace == 1) is expect_inplace, (threads, inplace, path.name)
     else:
         assert slab_type == con_type, (slab_type, con_type, threads, path.name)
         assert slab_message == con_message
@@ -297,9 +320,33 @@ def test_column_slab_rss_stays_within_read_con(tmp_path: Path) -> None:
     bad_gz.write_bytes(gzip.compress(bad.read_bytes(), mtime=0))
     threads = (1, 2, 4, 8)
     for count in threads:
-        _pair(plain, count, 50, 40_000, kind="ok", margin_kb=_PLAIN_MARGIN_KB)
-        _pair(gzip_path, count, 50, 40_000, kind="ok", margin_kb=0)
-        _pair(wide, count, 1, 1_000_000, kind="ok", margin_kb=0)
+        _pair(
+            plain,
+            count,
+            50,
+            40_000,
+            kind="ok",
+            margin_kb=_PLAIN_MARGIN_KB,
+            expect_inplace=True,
+        )
+        _pair(
+            gzip_path,
+            count,
+            50,
+            40_000,
+            kind="ok",
+            margin_kb=0,
+            expect_inplace=False,
+        )
+        _pair(
+            wide,
+            count,
+            1,
+            1_000_000,
+            kind="ok",
+            margin_kb=0,
+            expect_inplace=False,
+        )
         _pair(bad, count, 50, 40_000, kind="err", margin_kb=0)
         _pair(bad_gz, count, 50, 40_000, kind="err", margin_kb=0)
     vel = tmp_path / "wide-vel.con"
@@ -340,3 +387,22 @@ def test_column_slab_rss_stays_within_read_con(tmp_path: Path) -> None:
         _pair(energy_gz, count, 1, 1_000_000, kind="energy", margin_kb=0)
         _pair(forces, count, 1, 1_000_000, kind="force", margin_kb=0)
         _pair(bad_vel, count, 1, 1_000_000, kind="err", margin_kb=0)
+    # 120_000 atoms. Dropping the velocities plan, accepting only a soft
+    # blank, or turning a declared-row parse error into NotStock keeps the
+    # decoded text and lifts VmHWM above read_con.
+    declared_vel = tmp_path / "decl-vel.con"
+    _write_declared_section(declared_vel, 120_000, "velocities")
+    for count in (1, 4):
+        _pair(declared_vel, count, 1, 120_000, kind="vel", margin_kb=0)
+    for name, opener in (("vt", "\x0b"), ("nel", "\u0085"), ("nbsp", "\u00a0")):
+        path = tmp_path / f"decl-energy-{name}.con"
+        _write_declared_section(path, 120_000, "energies", opener)
+        for count in (1, 4):
+            _pair(path, count, 1, 120_000, kind="energy", margin_kb=0)
+    bad_energy = tmp_path / "decl-energy-bad.con"
+    _write_declared_section(bad_energy, 120_000, "energies", bad_row=True)
+    bad_force = tmp_path / "decl-force-bad.con"
+    _write_declared_section(bad_force, 120_000, "forces", bad_row=True)
+    for count in (1, 4):
+        _pair(bad_energy, count, 1, 120_000, kind="err", margin_kb=0)
+        _pair(bad_force, count, 1, 120_000, kind="err", margin_kb=0)

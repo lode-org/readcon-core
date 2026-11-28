@@ -5361,6 +5361,23 @@ fn column_fill_staging_copies() -> usize {
     crate::column_read::column_fill_staging_copies()
 }
 
+/// Plain in-place stock fills made by the last `read_column_slabs` call.
+///
+/// A plain stock file under 100_000 atoms reports 1. A compressed file
+/// and a larger frame report 0.
+#[pyfunction]
+fn column_plain_inplace_fills() -> usize {
+    crate::column_read::column_plain_inplace_fills()
+}
+
+/// Thread count of the last `read_column_slabs` call.
+///
+/// An omitted `n_threads` is 1.
+#[pyfunction]
+fn column_slab_threads() -> usize {
+    crate::column_read::column_slab_threads()
+}
+
 /// Rectangular CON columns, painted into slabs.
 ///
 /// `positions` and every section any frame carries match `read_con` on a
@@ -5390,6 +5407,7 @@ fn column_fill_staging_copies() -> usize {
 fn read_column_slabs(py: Python<'_>, path: &str, n_threads: Option<usize>) -> PyResult<Py<PyDict>> {
     let path_owned = path.to_owned();
     let threads = n_threads.unwrap_or(1);
+    crate::column_read::note_column_slab_threads(threads);
     let packed = py
         .detach(move || column_slabs_from_path(Path::new(&path_owned), threads))
         .map_err(slab_fail_to_py)?;
@@ -5643,6 +5661,7 @@ struct PaintedPack {
 
 fn column_slabs_from_path(path: &Path, threads: usize) -> Result<ColumnSlabPack, SlabFail> {
     crate::column_read::reset_column_fill_staging_copies();
+    crate::column_read::reset_column_plain_inplace_fills();
     let _ = crate::column_read::take_fill_reason();
     let shown = path.display().to_string();
     // Stream the file. Reading it all first keeps a failed frame-2 fill
@@ -5785,6 +5804,7 @@ fn paint_plain_inplace(
             "column fill failed for {shown}: stock paint did not match the scan"
         )));
     }
+    crate::column_read::note_column_plain_inplace_fill();
     let n3 = n_frames.saturating_mul(n_atoms).saturating_mul(3);
     let n1 = n_frames.saturating_mul(n_atoms);
     let mut positions = vec![0.0; n3];
@@ -10035,6 +10055,8 @@ fn readcon(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(read_positions, m)?)?;
     m.add_function(wrap_pyfunction!(read_column_slabs, m)?)?;
     m.add_function(wrap_pyfunction!(column_fill_staging_copies, m)?)?;
+    m.add_function(wrap_pyfunction!(column_plain_inplace_fills, m)?)?;
+    m.add_function(wrap_pyfunction!(column_slab_threads, m)?)?;
     m.add_function(wrap_pyfunction!(read_coords, m)?)?;
     m.add_function(wrap_pyfunction!(write_coords, m)?)?;
     m.add_function(wrap_pyfunction!(write_columns, m)?)?;
