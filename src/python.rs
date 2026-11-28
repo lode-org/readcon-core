@@ -5436,15 +5436,35 @@ fn read_column_slabs(py: Python<'_>, path: &str, n_threads: Option<usize>) -> Py
     let numbers = Array2::from_shape_vec((packed.n_frames, packed.n_atoms), packed.atomic_numbers)
         .map_err(|err| PyValueError::new_err(err.to_string()))?;
     dict.set_item("atomic_numbers", numbers.into_pyarray(py))?;
+    let interned: Vec<Py<PyAny>> = packed
+        .symbols
+        .iter()
+        .map(|symbol| PyString::intern(py, symbol).into_any().unbind())
+        .collect();
     let symbols = PyList::empty(py);
-    let mut offset = 0usize;
-    for _ in 0..packed.n_frames {
+    let row_of = |start: usize| -> PyResult<Bound<'_, PyList>> {
         let row = PyList::empty(py);
-        for symbol in &packed.symbols[offset..offset + packed.n_atoms] {
-            row.append(symbol)?;
+        let end = start + packed.n_atoms;
+        for index in &packed.symbol_index[start..end] {
+            let symbol = interned.get(*index as usize).ok_or_else(|| {
+                PyValueError::new_err("column slabs: symbol index is out of range")
+            })?;
+            row.append(symbol.clone_ref(py))?;
         }
-        offset += packed.n_atoms;
-        symbols.append(row)?;
+        Ok(row)
+    };
+    if packed.n_frames > 0 {
+        if packed.symbols_shared {
+            for _ in 0..packed.n_frames {
+                symbols.append(row_of(0)?)?;
+            }
+        } else {
+            let mut start = 0usize;
+            for _ in 0..packed.n_frames {
+                symbols.append(row_of(start)?)?;
+                start += packed.n_atoms;
+            }
+        }
     }
     dict.set_item("symbols", symbols)?;
     Ok(dict.unbind())
@@ -5467,7 +5487,11 @@ struct ColumnSlabPack {
     cell: Vec<f64>,
     ids: Vec<u64>,
     atomic_numbers: Vec<u64>,
+    /// Unique species names. `symbol_index` points into this table.
     symbols: Vec<String>,
+    /// One entry per atom. Length `n_atoms` when `symbols_shared`.
+    symbol_index: Vec<u32>,
+    symbols_shared: bool,
 }
 
 /// A column-slab failure at the Python boundary.
@@ -5524,6 +5548,8 @@ fn column_slabs_from_path(path: &Path, threads: usize) -> Result<ColumnSlabPack,
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut src, &mut bytes)
         .map_err(|err| boxed_reader_fail(Box::new(err)))?;
+    // The decoder window is not part of the slabs.
+    drop(src);
     if bytes.is_empty() {
         return Err(SlabFail::Message(format!(
             "column slabs: {shown} has no frames"
@@ -5538,11 +5564,10 @@ fn column_slabs_from_path(path: &Path, threads: usize) -> Result<ColumnSlabPack,
             "column slabs: {shown} has no frames"
         )));
     }
-    let n3 = layout
-        .n_frames
-        .saturating_mul(layout.n_atoms)
-        .saturating_mul(3);
-    let n1 = layout.n_frames.saturating_mul(layout.n_atoms);
+    let n_frames = layout.n_frames;
+    let n_atoms = layout.n_atoms;
+    let n3 = n_frames.saturating_mul(n_atoms).saturating_mul(3);
+    let n1 = n_frames.saturating_mul(n_atoms);
     let mut positions = vec![0.0; n3];
     let mut velocities = layout.sections.velocities.then(|| vec![0.0; n3]);
     let mut forces = layout.sections.forces.then(|| vec![0.0; n3]);
@@ -5563,11 +5588,13 @@ fn column_slabs_from_path(path: &Path, threads: usize) -> Result<ColumnSlabPack,
         displacements: displacements.as_deref_mut(),
         spreads: spreads.as_deref_mut(),
     };
+    // The slabs above are the arrays this call returns. Filling them in
+    // place avoids a second copy of every section.
     let columns = if threads >= 2 {
-        crate::column_read::fill_bytes_threaded(
+        crate::column_read::fill_bytes_threaded_in_place(
             &bytes,
-            layout.n_frames,
-            layout.n_atoms,
+            n_frames,
+            n_atoms,
             layout.sections,
             threads,
             &layout.frame_offsets,
@@ -5575,53 +5602,73 @@ fn column_slabs_from_path(path: &Path, threads: usize) -> Result<ColumnSlabPack,
             slabs,
         )
     } else {
-        crate::column_read::fill_bytes(
-            &bytes,
-            layout.n_frames,
-            layout.n_atoms,
-            layout.sections,
-            slabs,
-        )
+        crate::column_read::fill_bytes_in_place(&bytes, n_frames, n_atoms, layout.sections, slabs)
     }
     .map_err(|_| reader_or_message(&bytes, format!("column fill failed for {shown}")))?;
-    let mut masses = Vec::with_capacity(layout.n_frames * layout.n_atoms);
-    let mut cell = Vec::with_capacity(layout.n_frames * 6);
-    let mut fixed = Vec::with_capacity(layout.n_frames * layout.n_atoms * 3);
-    let mut ids = Vec::with_capacity(layout.n_frames * layout.n_atoms);
-    let mut atomic_numbers = Vec::with_capacity(layout.n_frames * layout.n_atoms);
-    let mut symbols = Vec::with_capacity(layout.n_frames * layout.n_atoms);
-    for frame in 0..layout.n_frames {
-        let header = &columns.headers[columns.header_index[frame] as usize];
-        let mut frame_masses = Vec::with_capacity(layout.n_atoms);
-        if header.natms_per_type.len() != header.masses_per_type.len() {
-            return Err(SlabFail::Message(format!("column fill failed for {shown}")));
-        }
-        for (&count, &mass) in header
-            .natms_per_type
-            .iter()
-            .zip(header.masses_per_type.iter())
-        {
-            frame_masses.extend(std::iter::repeat_n(mass, count));
-        }
-        if frame_masses.len() != layout.n_atoms {
+    // Identity columns do not borrow the decoded text.
+    drop(bytes);
+    let symbols_shared = columns.identity_shared;
+    let identity_len = if symbols_shared {
+        n_atoms
+    } else {
+        n_frames.saturating_mul(n_atoms)
+    };
+    if columns.sym_index.len() != identity_len
+        || columns.flags.len() != identity_len
+        || columns.ids.len() != identity_len
+        || columns.header_index.len() != n_frames
+    {
+        return Err(SlabFail::Message(format!("column fill failed for {shown}")));
+    }
+    let mut masses = Vec::with_capacity(n1);
+    let mut cell = Vec::with_capacity(n_frames.saturating_mul(6));
+    let mut fixed = Vec::with_capacity(n3);
+    let mut ids = Vec::with_capacity(n1);
+    let mut atomic_numbers = Vec::with_capacity(n1);
+    for frame in 0..n_frames {
+        let header_at = columns.header_index[frame] as usize;
+        let (boxl, angles, frame_masses) = {
+            let header = columns
+                .headers
+                .get(header_at)
+                .ok_or_else(|| SlabFail::Message(format!("column fill failed for {shown}")))?;
+            if header.natms_per_type.len() != header.masses_per_type.len() {
+                return Err(SlabFail::Message(format!("column fill failed for {shown}")));
+            }
+            let mut frame_masses = Vec::with_capacity(n_atoms);
+            for (&count, &mass) in header
+                .natms_per_type
+                .iter()
+                .zip(header.masses_per_type.iter())
+            {
+                frame_masses.extend(std::iter::repeat_n(mass, count));
+            }
+            (header.boxl, header.angles, frame_masses)
+        };
+        if frame_masses.len() != n_atoms {
             return Err(SlabFail::Message(format!("column fill failed for {shown}")));
         }
         masses.extend(frame_masses);
-        cell.extend_from_slice(&header.boxl);
-        cell.extend_from_slice(&header.angles);
-        for atom in 0..layout.n_atoms {
+        cell.extend_from_slice(&boxl);
+        cell.extend_from_slice(&angles);
+        for atom in 0..n_atoms {
             for bit in columns.flag_at(frame, atom) {
                 fixed.push(if bit { 1.0 } else { 0.0 });
             }
-            let symbol = columns.symbol_at(frame, atom);
             ids.push(columns.id_at(frame, atom));
-            atomic_numbers.push(crate::helpers::symbol_to_atomic_number(symbol));
-            symbols.push(symbol.to_string());
+            atomic_numbers.push(crate::helpers::symbol_to_atomic_number(
+                columns.symbol_at(frame, atom),
+            ));
         }
     }
+    let symbols = columns
+        .symbols
+        .iter()
+        .map(|symbol| symbol.as_ref().to_string())
+        .collect();
     Ok(ColumnSlabPack {
-        n_frames: layout.n_frames,
-        n_atoms: layout.n_atoms,
+        n_frames,
+        n_atoms,
         positions,
         velocities,
         forces,
@@ -5637,6 +5684,8 @@ fn column_slabs_from_path(path: &Path, threads: usize) -> Result<ColumnSlabPack,
         ids,
         atomic_numbers,
         symbols,
+        symbol_index: columns.sym_index,
+        symbols_shared,
     })
 }
 

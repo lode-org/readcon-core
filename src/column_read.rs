@@ -1871,6 +1871,21 @@ pub fn fill_bytes(
     })
 }
 
+/// Fill `slabs` in the buffers the caller already allocated.
+///
+/// A failure can leave a prefix of those buffers written. [`fill_bytes`]
+/// copies first so a failed call leaves the caller untouched. This entry
+/// point does not allocate that copy.
+pub fn fill_bytes_in_place(
+    bytes: &[u8],
+    n_frames: usize,
+    n_atoms: usize,
+    sections: SectionFlags,
+    slabs: Slabs<'_>,
+) -> Result<Columns, ()> {
+    fill_bytes_writing(bytes, n_frames, n_atoms, sections, slabs)
+}
+
 /// One iterator over `bytes`, so CON-id.11 sees every frame.
 ///
 /// Workers and `take_frame` each start a fresh iterator. That accepts a
@@ -1954,6 +1969,25 @@ pub fn fill_bytes_threaded(
             bytes, n_frames, n_atoms, sections, threads, offsets, frames_end, slabs,
         )
     })
+}
+
+/// Threaded fill into the caller's slabs, with no staging copy.
+///
+/// Same failure rule as [`fill_bytes_in_place`]. [`fill_bytes_threaded`]
+/// still publishes only after every frame is accepted.
+pub fn fill_bytes_threaded_in_place(
+    bytes: &[u8],
+    n_frames: usize,
+    n_atoms: usize,
+    sections: SectionFlags,
+    threads: usize,
+    offsets: &[usize],
+    frames_end: usize,
+    slabs: Slabs<'_>,
+) -> Result<Columns, ()> {
+    fill_bytes_threaded_writing(
+        bytes, n_frames, n_atoms, sections, threads, offsets, frames_end, slabs,
+    )
 }
 
 fn fill_bytes_threaded_writing(
