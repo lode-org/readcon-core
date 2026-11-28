@@ -5379,8 +5379,8 @@ fn column_fill_staging_copies() -> usize {
 /// dtype float64, `atom_ids` and `atomic_numbers` have shape `(0, 0)` and
 /// dtype uint64, `cell` has shape `(0, 6)` and dtype float64, `symbols`
 /// is `[]`, and every section slab is `None`. Whitespace the frame reader
-/// skips is that result, including a file of only VT, NBSP, or NEL, a
-/// zero-byte truncation, and a gzip of an empty payload. A missing path
+/// skips is that result, including a file of only form feed, VT, NBSP,
+/// or NEL, a zero-byte truncation, and a gzip of an empty payload. A missing path
 /// is `OSError`, the same error `read_con` raises. A parse error keeps
 /// that reader's class, message, line, and frame. Frames that do not
 /// share one atom count raise `ValueError` with the message `columns()`

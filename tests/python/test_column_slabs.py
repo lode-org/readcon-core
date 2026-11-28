@@ -164,11 +164,15 @@ def test_zero_atom_slabs_match_columns() -> None:
             assert got["positions"].dtype == np.float64
             assert got["positions"].flags.c_contiguous
             assert got["masses"].shape == (1, 0)
+            assert got["masses"].dtype == np.float64
             assert got["fixed"].shape == (1, 0, 3)
+            assert got["fixed"].dtype == np.float64
             assert got["atom_ids"].shape == (1, 0)
             assert got["atom_ids"].dtype == np.uint64
             assert got["atomic_numbers"].shape == (1, 0)
+            assert got["atomic_numbers"].dtype == np.uint64
             assert got["cell"].shape == (1, 6)
+            assert got["cell"].dtype == np.float64
             assert got["symbols"] == [[]]
             assert got["velocities"] is None
             assert got["forces"] is None
@@ -479,6 +483,7 @@ def _assert_stock_scanner_matches_read_con(tmp_path: Path) -> None:
         path = tmp_path / f"huge-200m.con.{suffix}"
         path.write_bytes(payload)
         _assert_compressed_huge_header(path)
+    _assert_stock_row_errors(tmp_path)
 
 
 def _zstd_level1(raw: bytes) -> bytes:
@@ -537,6 +542,96 @@ if after - before >= 100_000:
             text=True,
         )
         assert proc.returncode == 0, (path.name, threads, proc.stdout, proc.stderr)
+
+
+def _assert_stock_row_errors(tmp_path: Path) -> None:
+    """A bad stock row keeps `read_con`'s class, message, and line."""
+    import readcon
+
+    rows = (
+        (
+            "bad-float.con",
+            "bad -0.2 0.3 0 0",
+            readcon.InvalidNumberFormat,
+            "invalid number format: invalid float: bad",
+            12,
+        ),
+        (
+            "bad-flag.con",
+            "0.1 -0.2 0.3 99 0",
+            readcon.InvalidFixedFlag,
+            'invalid fixed flag: column 4 flag "99" is not a legal integer for spec 2',
+            12,
+        ),
+        (
+            "short-row.con",
+            "0.1",
+            readcon.InvalidVectorLength,
+            "expected 5 values on line, found 1",
+            12,
+        ),
+        (
+            "inf-row.con",
+            "inf -0.2 0.3 0 0",
+            readcon.NonFiniteValue,
+            "non-finite value: inf",
+            12,
+        ),
+    )
+    for name, row, cls, message, line in rows:
+        path = tmp_path / name
+        path.write_bytes(_stock_body(1, 0) + (row + "\n").encode())
+        _assert_coord_error(path, cls, message, line)
+    wrapped = tmp_path / "wrap-count.con"
+    wrapped.write_text(
+        "\n".join(
+            [
+                "seed",
+                '{"con_spec_version":2}',
+                "1.0 1.0 1.0",
+                "90 90 90",
+                "0 0",
+                "0 0 0",
+                "2",
+                "18446744073709551615 5",
+                "1.0 1.0",
+                "Cu",
+                "Coordinates of Component 1",
+                "0.1 -0.2 0.3 0 0",
+                "0.1 -0.2 0.3 0 1",
+                "0.1 -0.2 0.3 0 2",
+                "0.1 -0.2 0.3 0 3",
+                "0.1 -0.2 0.3 0 4",
+                "bad",
+            ]
+        )
+        + "\n",
+        encoding="ascii",
+    )
+    _assert_coord_error(
+        wrapped,
+        readcon.InvalidNumberFormat,
+        "invalid number format: invalid float: bad",
+        17,
+    )
+
+
+def _assert_coord_error(path: Path, cls: type, message: str, line: int) -> None:
+    import readcon
+
+    name = str(path)
+    with pytest.raises(cls) as reader:
+        readcon.read_con(name, n_threads=1)
+    assert str(reader.value) == message
+    assert reader.value.line == line
+    assert reader.value.frame_index == 0
+    for threads in (1, 2, 4):
+        with pytest.raises(cls) as slabs:
+            readcon.read_column_slabs(name, n_threads=threads)
+        assert type(slabs.value) is type(reader.value)
+        assert str(slabs.value) == message
+        assert slabs.value.line == line
+        assert slabs.value.frame_index == 0
 
 
 def _vm_peak() -> int:
