@@ -416,11 +416,19 @@ def test_column_slab_rss_stays_within_read_con(tmp_path: Path) -> None:
     _write_declared_section(declared_vel, 120_000, "velocities")
     for count in (1, 4):
         _pair(declared_vel, count, 1, 120_000, kind="vel", margin_kb=0)
-    for name, opener in (("vt", "\x0b"), ("nel", "\u0085"), ("nbsp", "\u00a0")):
-        path = tmp_path / f"decl-energy-{name}.con"
-        _write_declared_section(path, 120_000, "energies", opener)
-        for count in (1, 4):
-            _pair(path, count, 1, 120_000, kind="energy", margin_kb=0)
+    # A hard blank is not text. Narrowing that check to soft whitespace
+    # accepts a newline and buffers VT, NBSP, and NEL for every declared
+    # section. Energies, forces, and declared velocities share the check.
+    for section, kind, stem in (
+        ("energies", "energy", "energy"),
+        ("forces", "force", "force"),
+        ("velocities", "vel", "vel"),
+    ):
+        for name, opener in (("vt", "\x0b"), ("nel", "\u0085"), ("nbsp", "\u00a0")):
+            path = tmp_path / f"decl-{stem}-{name}.con"
+            _write_declared_section(path, 120_000, section, opener)
+            for count in (1, 4):
+                _pair(path, count, 1, 120_000, kind=kind, margin_kb=0)
     bad_energy = tmp_path / "decl-energy-bad.con"
     _write_declared_section(bad_energy, 120_000, "energies", bad_row=True)
     bad_force = tmp_path / "decl-force-bad.con"
