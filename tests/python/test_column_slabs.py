@@ -221,28 +221,88 @@ def test_repeated_zero_atom_frames_stay_empty(tmp_path: Path) -> None:
     assert not np.array_equal(np.asarray(got["cell"][0]), np.asarray(got["cell"][1]))
 
 
+def _assert_no_frames(path: Path, threads: int) -> None:
+    import readcon
+
+    frames = readcon.read_con(str(path), n_threads=threads)
+    assert len(frames) == 0
+    full = frames.columns()
+    got = readcon.read_column_slabs(str(path), n_threads=threads)
+    assert got["n_frames"] == 0
+    assert got["n_atoms"] == 0
+    positions = np.asarray(got["positions"])
+    assert positions.shape == (0, 0, 3)
+    assert positions.dtype == np.float64
+    assert positions.flags["C_CONTIGUOUS"]
+    assert np.asarray(got["masses"]).shape == (0, 0)
+    assert np.asarray(got["fixed"]).shape == (0, 0, 3)
+    assert np.asarray(got["fixed"]).dtype == np.float64
+    assert np.asarray(got["cell"]).shape == (0, 6)
+    assert np.asarray(got["atom_ids"]).shape == (0, 0)
+    assert np.asarray(got["atom_ids"]).dtype == np.uint64
+    assert np.asarray(got["atomic_numbers"]).shape == (0, 0)
+    assert np.asarray(got["atomic_numbers"]).dtype == np.uint64
+    assert got["symbols"] == []
+    for key in (
+        "velocities",
+        "forces",
+        "energies",
+        "charges",
+        "spins",
+        "magmoms",
+        "displacements",
+        "spreads",
+    ):
+        assert got[key] is None
+    for key in ("positions", "masses", "fixed", "cell", "atom_ids", "atomic_numbers"):
+        assert np.array_equal(np.asarray(got[key]), np.asarray(full[key]))
+
+
 def test_zero_atom_then_frame_is_not_an_empty_file() -> None:
     import readcon
 
     path = VALID / "zero_atom_then_frame.con"
-    frames = readcon.read_con(str(path))
-    with pytest.raises(ValueError, match="same atom count"):
+    name = str(path)
+    frames = readcon.read_con(name)
+    with pytest.raises(ValueError) as columns:
         frames.columns()
-    frames = readcon.read_con(str(path))
-    assert [len(frame.atoms) for frame in frames] == [0, 1]
-    for threads in (1, 4):
-        with pytest.raises(ValueError, match="column fill failed") as caught:
-            readcon.read_column_slabs(str(path), n_threads=threads)
-        assert "no frames" not in str(caught.value)
+    message = str(columns.value)
+    assert message == "columns() needs the same atom count in every frame"
+    for threads in (1, 2, 4):
+        frames = readcon.read_con(name, n_threads=threads)
+        assert [len(frame.atoms) for frame in frames] == [0, 1]
+        with pytest.raises(ValueError) as slabs:
+            readcon.read_column_slabs(name, n_threads=threads)
+        assert type(slabs.value) is type(columns.value)
+        assert str(slabs.value) == message
+        assert "no frames" not in message
 
 
-def test_an_empty_file_names_the_path(tmp_path: Path) -> None:
-    import readcon
+def test_empty_inputs_match_read_con(tmp_path: Path) -> None:
+    import gzip
 
-    path = tmp_path / "empty.con"
-    path.write_bytes(b"")
-    with pytest.raises(ValueError, match="no frames"):
-        readcon.read_column_slabs(str(path))
+    two = (CORPUS / "tiny_multi_cuh2.con").read_bytes()
+    cases = {
+        "empty": b"",
+        "whitespace-spaces": b"   \n\n\t",
+        "whitespace-vt": b"\x0b",
+        "whitespace-nbsp": "\u00a0".encode(),
+        "whitespace-nel": "\u0085".encode(),
+        "newlines": b"\n\n\n",
+        "trunc-two-0": two[:0],
+        "trunc-wide-abs-0": b"",
+        "gzip-empty-file": b"",
+    }
+    for name, payload in cases.items():
+        suffix = ".gz" if name.startswith("gzip-") else ".con"
+        path = tmp_path / f"{name}{suffix}"
+        path.write_bytes(payload)
+        for threads in (1, 2, 4):
+            _assert_no_frames(path, threads)
+    gzip_path = tmp_path / "gzip-empty-payload.gz"
+    gzip_path.write_bytes(gzip.compress(b""))
+    for threads in (1, 2, 4):
+        _assert_no_frames(gzip_path, threads)
 
 
 def _assert_same_reader_error(

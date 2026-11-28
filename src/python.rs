@@ -5361,9 +5361,16 @@ fn read_positions(
 /// parsed values
 /// `columns()` reports, including a float32 mass of `0.1`. `symbols` is
 /// a list of per-frame lists. `n_threads` below 2 stays on this thread.
-/// A file with no frames raises `ValueError`. A missing path is
-/// `OSError`, the same error `read_con` raises. A parse error keeps
-/// that reader's class, message, line, and frame.
+/// A file with no frames returns `n_frames` 0 and `n_atoms` 0.
+/// `positions` and `fixed` have shape `(0, 0, 3)`, `masses`, `atom_ids`,
+/// and `atomic_numbers` have shape `(0, 0)`, `cell` has shape `(0, 6)`,
+/// `symbols` is `[]`, and every section slab is `None`. Whitespace the
+/// frame reader skips is that result, including a file of only VT, NBSP,
+/// or NEL, a zero-byte truncation, and a gzip of an empty payload. A
+/// missing path is `OSError`, the same error `read_con` raises. A parse
+/// error keeps that reader's class, message, line, and frame. Frames
+/// that do not share one atom count raise `ValueError` with the message
+/// `columns()` raises. `read_con` still returns those frames.
 #[pyfunction]
 #[pyo3(signature = (path, n_threads=None))]
 fn read_column_slabs(py: Python<'_>, path: &str, n_threads: Option<usize>) -> PyResult<Py<PyDict>> {
@@ -5542,6 +5549,60 @@ fn reader_or_message(bytes: &[u8], message: String) -> SlabFail {
     }
 }
 
+fn empty_slab_pack() -> ColumnSlabPack {
+    ColumnSlabPack {
+        n_frames: 0,
+        n_atoms: 0,
+        positions: Vec::new(),
+        velocities: None,
+        forces: None,
+        energies: None,
+        charges: None,
+        spins: None,
+        magmoms: None,
+        displacements: None,
+        spreads: None,
+        masses: Vec::new(),
+        fixed: Vec::new(),
+        cell: Vec::new(),
+        ids: Vec::new(),
+        atomic_numbers: Vec::new(),
+        symbols: Vec::new(),
+        symbol_index: Vec::new(),
+        symbols_shared: true,
+    }
+}
+
+/// True when the frame reader accepts `bytes` and atom counts differ.
+fn frame_atom_counts_differ(bytes: &[u8]) -> bool {
+    let mut expected: Option<usize> = None;
+    for item in ConFrameIterator::from_bytes(bytes) {
+        let Ok(frame) = item else {
+            return false;
+        };
+        let count = frame.atom_data.len();
+        match expected {
+            None => expected = Some(count),
+            Some(first) if first != count => return true,
+            Some(_) => {}
+        }
+    }
+    false
+}
+
+/// A fill the frame reader also rejects keeps that error. A file the
+/// reader accepts with unequal atom counts uses the `columns()` message.
+/// Anything else stays a column-fill `ValueError`.
+fn fill_failure(bytes: &[u8], shown: &str) -> SlabFail {
+    if let Some(located) = first_located_error(bytes) {
+        return SlabFail::Reader(count_fail_located(&located));
+    }
+    if frame_atom_counts_differ(bytes) {
+        return SlabFail::Message("columns() needs the same atom count in every frame".to_string());
+    }
+    SlabFail::Message(format!("column fill failed for {shown}"))
+}
+
 fn column_slabs_from_path(path: &Path, threads: usize) -> Result<ColumnSlabPack, SlabFail> {
     let shown = path.display().to_string();
     let mut src = crate::compression::open_decoded(path).map_err(boxed_reader_fail)?;
@@ -5550,19 +5611,16 @@ fn column_slabs_from_path(path: &Path, threads: usize) -> Result<ColumnSlabPack,
         .map_err(|err| boxed_reader_fail(Box::new(err)))?;
     // The decoder window is not part of the slabs.
     drop(src);
+    // No frames, including a gzip of an empty payload. `read_con` returns
+    // an empty list for the same bytes.
     if bytes.is_empty() {
-        return Err(SlabFail::Message(format!(
-            "column slabs: {shown} has no frames"
-        )));
+        return Ok(empty_slab_pack());
     }
     let layout = crate::column_read::layout_bytes(&bytes)
         .map_err(|_| reader_or_message(&bytes, format!("column layout failed for {shown}")))?;
-    // A zero-atom frame is rectangular. `columns()` returns empty slabs
-    // for it. Only a file that yielded no frames is empty.
+    // Whitespace the frame reader skips, including VT, NBSP, and NEL.
     if layout.n_frames == 0 {
-        return Err(SlabFail::Message(format!(
-            "column slabs: {shown} has no frames"
-        )));
+        return Ok(empty_slab_pack());
     }
     let n_frames = layout.n_frames;
     let n_atoms = layout.n_atoms;
@@ -5604,7 +5662,7 @@ fn column_slabs_from_path(path: &Path, threads: usize) -> Result<ColumnSlabPack,
     } else {
         crate::column_read::fill_bytes_in_place(&bytes, n_frames, n_atoms, layout.sections, slabs)
     }
-    .map_err(|_| reader_or_message(&bytes, format!("column fill failed for {shown}")))?;
+    .map_err(|_| fill_failure(&bytes, &shown))?;
     // Identity columns do not borrow the decoded text.
     drop(bytes);
     let symbols_shared = columns.identity_shared;
