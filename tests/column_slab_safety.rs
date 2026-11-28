@@ -1753,3 +1753,223 @@ fn every_declared_section_order_keeps_the_file_value() {
     assert_eq!(count, 40_320);
     assert_eq!(seen.len(), 40_320);
 }
+
+fn tile_label(name: &str) -> &'static str {
+    match name {
+        "charges" => "Charges of Component 1",
+        "spins" => "Spins of Component 1",
+        "magmoms" => "Magmoms of Component 1",
+        "velocities" => "Velocities of Component 1",
+        "forces" => "Forces of Component 1",
+        _ => panic!("unknown section {name}"),
+    }
+}
+
+fn tile_rows(name: &str) -> (&'static str, &'static str) {
+    match name {
+        "charges" => ("-0.25 0 0", "0.0 0 1"),
+        "spins" => ("1.5 0 0", "-2.0 0 1"),
+        "magmoms" => ("0.25 -0.5 0.75 0 0", "1.25 0.5 1.75 0 1"),
+        "velocities" => ("0.4 0.5 0.6 0 0", "1.4 1.5 1.6 0 1"),
+        "forces" => ("-0.7 0.8 -0.9 0 0", "0.3 1.8 0.1 0 1"),
+        _ => panic!("unknown section {name}"),
+    }
+}
+
+/// One frame, then `copies` identical copies. `paint_tile` is the path
+/// that copies a parsed frame into every slab of a byte-identical file.
+fn tile_bytes(section: &str, motion: &str, copies: usize) -> Vec<u8> {
+    let (row0, row1) = tile_rows(section);
+    let (motion0, motion1) = tile_rows(motion);
+    let one = format!(
+        "\
+seed
+{{\"con_spec_version\":2,\"sections\":[\"{section}\",\"{motion}\"]}}
+1.0 1.0 1.0
+90 90 90
+0 0
+0 0 0
+1
+2
+1.0
+H
+Coordinates of Component 1
+0.1 -0.2 0.3 0 0
+1.1 -0.2 0.3 0 1
+
+H
+{}
+{row0}
+{row1}
+
+H
+{}
+{motion0}
+{motion1}
+",
+        tile_label(section),
+        tile_label(motion),
+    );
+    let mut bytes = Vec::with_capacity(one.len().saturating_mul(copies));
+    for _ in 0..copies {
+        bytes.extend_from_slice(one.as_bytes());
+    }
+    bytes
+}
+
+fn xyz_at(values: &[f64], n_atoms: usize, frame: usize, atom: usize) -> [f64; 3] {
+    let at = (frame * n_atoms + atom) * 3;
+    [values[at], values[at + 1], values[at + 2]]
+}
+
+fn assert_repeated_tile(section: &str, motion: &str, copies: usize, threads: usize) {
+    let bytes = tile_bytes(section, motion, copies);
+    let name = format!("{section}+{motion} x{copies}");
+    if section == "charges" && motion == "velocities" && copies == 4 {
+        assert_eq!(bytes.len(), 1084, "{name}");
+    }
+    if section == "magmoms" && copies == 170 {
+        assert_eq!(bytes.len(), 49_300, "{name}");
+        assert!(bytes.len() > 48 * 1024, "{name}");
+    }
+    let frames: Vec<ConFrame> = ConFrameIterator::from_bytes(&bytes)
+        .map(|item| item.unwrap_or_else(|err| panic!("{name}: {err}")))
+        .collect();
+    assert_eq!(frames.len(), copies, "{name}");
+    let layout = layout_bytes(&bytes).unwrap_or_else(|err| panic!("{name}: {err:?}"));
+    assert_eq!(layout.n_frames, copies, "{name}");
+    assert_eq!(layout.n_atoms, 2, "{name}");
+    let n_frames = layout.n_frames;
+    let n_atoms = layout.n_atoms;
+    let sections = layout.sections;
+    let n3 = n_frames * n_atoms * 3;
+    let n1 = n_frames * n_atoms;
+    // Same initial value as `column_slabs_from_path`: a missing copy stays 0.
+    let mut positions = vec![0.0; n3];
+    let mut velocities = sections.velocities.then(|| vec![0.0; n3]);
+    let mut forces = sections.forces.then(|| vec![0.0; n3]);
+    let mut charges = sections.charges.then(|| vec![0.0; n1]);
+    let mut spins = sections.spins.then(|| vec![0.0; n1]);
+    let mut magmoms = sections.magmoms.then(|| vec![0.0; n3]);
+    let filled = {
+        let slabs = Slabs {
+            positions: &mut positions,
+            velocities: velocities.as_deref_mut(),
+            forces: forces.as_deref_mut(),
+            energies: None,
+            charges: charges.as_deref_mut(),
+            spins: spins.as_deref_mut(),
+            magmoms: magmoms.as_deref_mut(),
+            displacements: None,
+            spreads: None,
+        };
+        if threads >= 2 {
+            fill_bytes_threaded(
+                &bytes,
+                n_frames,
+                n_atoms,
+                sections,
+                threads,
+                &layout.frame_offsets,
+                layout.frames_end,
+                slabs,
+            )
+        } else {
+            fill_bytes(&bytes, n_frames, n_atoms, sections, slabs)
+        }
+    };
+    filled.unwrap_or_else(|err| panic!("{name} threads {threads}: {err:?}"));
+    for (frame_index, frame) in frames.iter().enumerate() {
+        for (atom_index, atom) in frame.atom_data.iter().enumerate() {
+            let at = frame_index * n_atoms + atom_index;
+            let where_ = format!("{name} threads {threads} frame {frame_index} atom {atom_index}");
+            if sections.charges {
+                let got = charges.as_ref().expect("charges")[at];
+                assert_eq!(atom.charge(), Some(got), "charge {where_}");
+            }
+            if sections.spins {
+                let got = spins.as_ref().expect("spins")[at];
+                assert_eq!(atom.spin(), Some(got), "spin {where_}");
+            }
+            if sections.magmoms {
+                let got = xyz_at(
+                    magmoms.as_ref().expect("magmoms"),
+                    n_atoms,
+                    frame_index,
+                    atom_index,
+                );
+                assert_eq!(atom.magmom(), Some(got), "magmom {where_}");
+            }
+            if sections.velocities {
+                let got = xyz_at(
+                    velocities.as_ref().expect("velocities"),
+                    n_atoms,
+                    frame_index,
+                    atom_index,
+                );
+                assert_eq!(atom.velocity(), Some(got), "velocity {where_}");
+            }
+            if sections.forces {
+                let got = xyz_at(
+                    forces.as_ref().expect("forces"),
+                    n_atoms,
+                    frame_index,
+                    atom_index,
+                );
+                assert_eq!(atom.force(), Some(got), "force {where_}");
+            }
+            if atom_index == 0 {
+                match section {
+                    "charges" => {
+                        assert_eq!(atom.charge(), Some(-0.25), "reader {where_}");
+                        assert_eq!(
+                            charges.as_ref().expect("charges")[at],
+                            -0.25,
+                            "slab {where_}"
+                        );
+                    }
+                    "spins" => {
+                        assert_eq!(atom.spin(), Some(1.5), "reader {where_}");
+                        assert_eq!(spins.as_ref().expect("spins")[at], 1.5, "slab {where_}");
+                    }
+                    "magmoms" => {
+                        assert_eq!(atom.magmom(), Some([0.25, -0.5, 0.75]), "reader {where_}");
+                        assert_eq!(
+                            xyz_at(
+                                magmoms.as_ref().expect("magmoms"),
+                                n_atoms,
+                                frame_index,
+                                atom_index
+                            ),
+                            [0.25, -0.5, 0.75],
+                            "slab {where_}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// Identical frames whose scalar section precedes velocities or forces.
+///
+/// `read_column_slabs` at two or four threads parses one frame and
+/// `paint_tile` copies that column into every frame. The slabs start at
+/// 0, so dropping the copy returns 0 where the frame reader has the
+/// file value.
+#[test]
+fn repeated_scalar_tiles_match_the_frame_reader() {
+    let cases = [
+        ("charges", "velocities", 4usize),
+        ("charges", "forces", 4),
+        ("magmoms", "velocities", 4),
+        ("magmoms", "velocities", 170),
+        ("spins", "velocities", 4),
+    ];
+    for &(section, motion, copies) in &cases {
+        for threads in [1usize, 2, 4] {
+            assert_repeated_tile(section, motion, copies, threads);
+        }
+    }
+}

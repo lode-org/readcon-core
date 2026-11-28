@@ -646,3 +646,126 @@ def test_wide_file_enters_the_threaded_painter(tmp_path: Path) -> None:
         assert not atom_ids.flags.owndata
         del atom_ids
         _slice_container_refcount_falls(got, "atom_ids")
+
+
+def _tile_frame(section: str, motion: str) -> str:
+    labels = {
+        "charges": "Charges of Component 1",
+        "spins": "Spins of Component 1",
+        "magmoms": "Magmoms of Component 1",
+        "velocities": "Velocities of Component 1",
+        "forces": "Forces of Component 1",
+    }
+    rows = {
+        "charges": ("-0.25 0 0", "0.0 0 1"),
+        "spins": ("1.5 0 0", "-2.0 0 1"),
+        "magmoms": ("0.25 -0.5 0.75 0 0", "1.25 0.5 1.75 0 1"),
+        "velocities": ("0.4 0.5 0.6 0 0", "1.4 1.5 1.6 0 1"),
+        "forces": ("-0.7 0.8 -0.9 0 0", "0.3 1.8 0.1 0 1"),
+    }
+    lines = [
+        "seed",
+        '{"con_spec_version":2,"sections":["%s","%s"]}' % (section, motion),
+        "1.0 1.0 1.0",
+        "90 90 90",
+        "0 0",
+        "0 0 0",
+        "1",
+        "2",
+        "1.0",
+        "H",
+        "Coordinates of Component 1",
+        "0.1 -0.2 0.3 0 0",
+        "1.1 -0.2 0.3 0 1",
+        "",
+        "H",
+        labels[section],
+        *rows[section],
+        "",
+        "H",
+        labels[motion],
+        *rows[motion],
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def test_repeated_scalar_tiles_match_read_con(tmp_path: Path) -> None:
+    """Identical scalar frames match read_con at one, two, and four threads."""
+    import readcon
+
+    cases = (
+        ("charges", "velocities", 4, 1084),
+        ("charges", "forces", 4, 1060),
+        ("magmoms", "velocities", 4, 1160),
+        ("magmoms", "velocities", 170, 49300),
+        ("spins", "velocities", 4, 1064),
+    )
+    for section, motion, copies, nbytes in cases:
+        frame = _tile_frame(section, motion)
+        raw = (frame * copies).encode()
+        assert len(raw) == nbytes
+        if copies == 170:
+            assert len(raw) > 48 * 1024
+        path = tmp_path / f"{section}-{motion}-{copies}.con"
+        path.write_bytes(raw)
+        for threads in (1, 2, 4):
+            frames = readcon.read_con(str(path), n_threads=threads)
+            got = readcon.read_column_slabs(str(path), n_threads=threads)
+            assert len(frames) == copies
+            assert got["n_frames"] == copies
+            assert got["n_atoms"] == 2
+            where = f"{section}+{motion} x{copies} threads {threads}"
+            for index, parsed in enumerate(frames):
+                atoms = list(parsed.atoms)
+                assert len(atoms) == 2
+                if section == "charges":
+                    slab = np.asarray(got["charges"])
+                    assert atoms[0].charge == -0.25
+                    assert slab[index, 0] == -0.25, where
+                    assert slab[index, 0] == atoms[0].charge
+                    assert slab[index, 1] == atoms[1].charge
+                elif section == "spins":
+                    slab = np.asarray(got["spins"])
+                    assert atoms[0].spin == 1.5
+                    assert slab[index, 0] == 1.5, where
+                    assert slab[index, 0] == atoms[0].spin
+                    assert slab[index, 1] == atoms[1].spin
+                else:
+                    slab = np.asarray(got["magmoms"])
+                    expect = (0.25, -0.5, 0.75)
+                    assert (atoms[0].mx, atoms[0].my, atoms[0].mz) == expect
+                    assert tuple(slab[index, 0]) == expect, where
+                    assert tuple(slab[index, 0]) == (
+                        atoms[0].mx,
+                        atoms[0].my,
+                        atoms[0].mz,
+                    )
+                    assert tuple(slab[index, 1]) == (
+                        atoms[1].mx,
+                        atoms[1].my,
+                        atoms[1].mz,
+                    )
+                if motion == "velocities":
+                    slab = np.asarray(got["velocities"])
+                    assert tuple(slab[index, 0]) == (
+                        atoms[0].vx,
+                        atoms[0].vy,
+                        atoms[0].vz,
+                    )
+                    assert tuple(slab[index, 1]) == (
+                        atoms[1].vx,
+                        atoms[1].vy,
+                        atoms[1].vz,
+                    )
+                else:
+                    slab = np.asarray(got["forces"])
+                    assert tuple(slab[index, 0]) == (
+                        atoms[0].fx,
+                        atoms[0].fy,
+                        atoms[0].fz,
+                    )
+                    assert tuple(slab[index, 1]) == (
+                        atoms[1].fx,
+                        atoms[1].fy,
+                        atoms[1].fz,
+                    )
