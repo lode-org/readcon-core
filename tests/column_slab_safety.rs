@@ -2171,6 +2171,7 @@ fn repeated_scalar_tiles_match_the_frame_reader() {
     assert_later_charge_is_not_painted_from_frame_zero();
     assert_fourth_frame_charge_is_not_copied_from_frame_zero();
     assert_middle_copy_charge_is_not_copied_from_frame_zero();
+    assert_second_copy_charge_is_not_copied_from_frame_zero();
     assert_omitted_energy_and_spread_rows_stay_zero();
     assert_two_cu_atoms_share_one_symbol();
 }
@@ -2449,6 +2450,86 @@ fn assert_middle_copy_charge_is_not_copied_from_frame_zero() {
             charges[2 * n_atoms],
             reader,
             "frame 2 threads {threads} painted frame 0"
+        );
+    }
+}
+
+/// Four charge frames. Copies 0, 2, and 3 match. Copy 1, the second
+/// frame, changes `-0.25` to `-1.25` at the same width. With `parallel`,
+/// two or more threads and four or more copies take the rayon check.
+/// Dropping the early `same(1)` reject and starting that iterator at 2
+/// leaves this frame unchecked, and `paint_tile` copies frame 0.
+fn assert_second_copy_charge_is_not_copied_from_frame_zero() {
+    let mut bytes = tile_bytes("charges", "velocities", 4);
+    let needle = b"-0.25";
+    let mut found = 0usize;
+    let mut index = 0usize;
+    while index + needle.len() <= bytes.len() {
+        if &bytes[index..index + needle.len()] == needle {
+            found += 1;
+            if found == 2 {
+                bytes[index + 1] = b'1';
+                break;
+            }
+        }
+        index += 1;
+    }
+    assert_eq!(found, 2, "second charge row");
+    assert!(bytes.windows(5).any(|row| row == b"-1.25"));
+    assert_eq!(bytes.len(), tile_bytes("charges", "velocities", 4).len());
+    let frames: Vec<ConFrame> = ConFrameIterator::from_bytes(&bytes)
+        .map(|item| item.expect("second charge frame"))
+        .collect();
+    assert_eq!(frames.len(), 4);
+    assert_eq!(frames[0].atom_data[0].charge(), Some(-0.25));
+    assert_eq!(frames[1].atom_data[0].charge(), Some(-1.25));
+    assert_eq!(frames[2].atom_data[0].charge(), Some(-0.25));
+    assert_eq!(frames[3].atom_data[0].charge(), Some(-0.25));
+    for threads in [1usize, 2, 4] {
+        let layout = layout_bytes(&bytes).expect("layout");
+        let n_frames = layout.n_frames;
+        let n_atoms = layout.n_atoms;
+        assert_eq!(n_frames, 4);
+        let n1 = n_frames * n_atoms;
+        let n3 = n1 * 3;
+        let mut positions = vec![0.0; n3];
+        let mut velocities = vec![0.0; n3];
+        let mut charges = vec![0.0; n1];
+        let filled = {
+            let slabs = Slabs {
+                positions: &mut positions,
+                velocities: Some(&mut velocities),
+                forces: None,
+                energies: None,
+                charges: Some(&mut charges),
+                spins: None,
+                magmoms: None,
+                displacements: None,
+                spreads: None,
+            };
+            if threads >= 2 {
+                fill_bytes_threaded(
+                    &bytes,
+                    n_frames,
+                    n_atoms,
+                    layout.sections,
+                    threads,
+                    &layout.frame_offsets,
+                    layout.frames_end,
+                    slabs,
+                )
+            } else {
+                fill_bytes(&bytes, n_frames, n_atoms, layout.sections, slabs)
+            }
+        };
+        filled.unwrap_or_else(|err| panic!("second charge threads {threads}: {err:?}"));
+        assert_eq!(charges[0], -0.25, "frame 0 threads {threads}");
+        assert_eq!(charges[2 * n_atoms], -0.25, "frame 2 threads {threads}");
+        assert_eq!(charges[3 * n_atoms], -0.25, "frame 3 threads {threads}");
+        let reader = frames[1].atom_data[0].charge().expect("reader charge");
+        assert_eq!(
+            charges[n_atoms], reader,
+            "frame 1 threads {threads} painted frame 0"
         );
     }
 }

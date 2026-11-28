@@ -1201,6 +1201,7 @@ def test_repeated_scalar_tiles_match_read_con(tmp_path: Path) -> None:
     _assert_later_charge(tmp_path)
     _assert_fourth_charge(tmp_path)
     _assert_middle_charge(tmp_path)
+    _assert_second_charge(tmp_path)
     _assert_doubled_energy_file(tmp_path)
     _assert_symbol_identity(tmp_path)
     _assert_section_unions(tmp_path)
@@ -1278,6 +1279,44 @@ def _assert_fourth_charge(tmp_path: Path) -> None:
         assert charges[2, 0] == -0.25
         assert charges[3, 0] == -1.25, threads
         assert charges[3, 0] == list(frames[3].atoms)[0].charge
+
+
+def _assert_second_charge(tmp_path: Path) -> None:
+    """Copy 2 of four changes `-0.25` to `-1.25` at the same width.
+
+    Four copies at two or four threads take the rayon check. Dropping
+    the early second-frame reject and starting that check at copy 2
+    paints frame 0 onto this frame.
+    """
+    import readcon
+
+    frame = _tile_frame("charges", "velocities")
+    raw = (frame * 4).encode()
+    needle = b"-0.25"
+    found = 0
+    start = 0
+    while True:
+        at = raw.find(needle, start)
+        if at < 0:
+            break
+        found += 1
+        if found == 2:
+            raw = raw[: at + 1] + b"1" + raw[at + 2 :]
+            break
+        start = at + 1
+    assert found == 2
+    assert raw.count(b"-1.25") == 1
+    assert len(raw) == len(frame.encode()) * 4
+    path = tmp_path / "second-charge.con"
+    path.write_bytes(raw)
+    for threads in (1, 2, 4):
+        frames = readcon.read_con(str(path), n_threads=threads)
+        got = readcon.read_column_slabs(str(path), n_threads=threads)
+        charges = np.asarray(got["charges"])
+        assert charges.shape[0] == 4
+        assert list(charges[:, 0]) == [-0.25, -1.25, -0.25, -0.25]
+        for index, frame_obj in enumerate(frames):
+            assert charges[index, 0] == list(frame_obj.atoms)[0].charge, threads
 
 
 def _assert_middle_charge(tmp_path: Path) -> None:
