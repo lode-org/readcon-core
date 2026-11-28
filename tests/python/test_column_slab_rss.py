@@ -115,8 +115,13 @@ _CHILD = textwrap.dedent(
 )
 
 
-def _write_velocities(path: Path, n_atoms: int) -> None:
-    """One frame of coordinates plus a legacy velocity section."""
+def _write_velocities(path: Path, n_atoms: int, opener: str = "") -> None:
+    """One frame of coordinates plus a legacy velocity section.
+
+    `opener` is the section blank before the newline. An empty opener is
+    a newline. VT, NBSP, and NEL are the blanks the stock scan used to
+    leave on the buffered path.
+    """
     header = (
         "large\n"
         '{"con_spec_version":2}\n'
@@ -130,11 +135,11 @@ def _write_velocities(path: Path, n_atoms: int) -> None:
         "Cu\n"
         "Coordinates of Component 1\n"
     )
-    with path.open("w", encoding="ascii", newline="\n") as handle:
+    with path.open("w", encoding="utf-8", newline="\n") as handle:
         handle.write(header)
         for atom in range(n_atoms):
             handle.write(f"{atom * 1e-5:.6f} 0.500000 -0.250000 0 {atom}\n")
-        handle.write("\nCu\nVelocities of Component 1\n")
+        handle.write(f"{opener}\nCu\nVelocities of Component 1\n")
         for atom in range(n_atoms):
             handle.write(f"0.010000 -0.020000 0.030000 0 {atom}\n")
 
@@ -304,6 +309,24 @@ def test_column_slab_rss_stays_within_read_con(tmp_path: Path) -> None:
     for count in (1, 4):
         _pair(vel, count, 1, 1_000_000, kind="vel", margin_kb=0)
         _pair(vel_gz, count, 1, 1_000_000, kind="vel", margin_kb=0)
+    # 120_000 is above the plain in-place cutoff, so a hard blank that
+    # misses the stock reader keeps the decoded text beside the slabs.
+    blanks = {
+        "nl": "",
+        "ff": "\x0c",
+        "sp": " ",
+        "vt": "\x0b",
+        "nbsp": "\u00a0",
+        "nel": "\u0085",
+    }
+    blank_paths = []
+    for name, opener in blanks.items():
+        path = tmp_path / f"vel-blank-{name}.con"
+        _write_velocities(path, 120_000, opener)
+        blank_paths.append(path)
+    for count in (1, 2, 8):
+        for path in blank_paths:
+            _pair(path, count, 1, 120_000, kind="vel", margin_kb=0)
     energy = tmp_path / "wide-energy.con"
     _write_declared_section(energy, 1_000_000, "energies")
     energy_gz = tmp_path / "wide-energy.con.gz"

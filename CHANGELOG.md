@@ -1056,6 +1056,9 @@ All notable changes to this project will be documented in this file. See [conven
 - A declared energies or forces file is streamed into the slabs. The
   text is not kept beside them. A velocity row that does not parse is
   that parse error, and the rest of the file is not read into one buffer.
+- A velocity blank of VT, NBSP, or NEL is streamed with the other blanks.
+  Those lines used to miss the stock reader, and the decoded file stayed
+  beside the slabs.
 - Positions stored in a dtype other than float64 are converted from the rows
   that were read. The reader does not allocate the declared atom count before
   the first row.

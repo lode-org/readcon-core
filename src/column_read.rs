@@ -1682,7 +1682,10 @@ fn read_velocity_section<R: Read>(
         Ok(Some(raw)) => raw,
         Err(()) => return Err(FrameErr::NotStock),
     };
-    if !matches!(line_kind(scratch), LineKind::Soft) {
+    // VT, NBSP, and NEL are blank to the frame reader (`str::trim`).
+    // Treating them as "no section" pushes the line back. The scan then
+    // reports a tail, and the caller keeps the decoded file while it paints.
+    if matches!(line_kind(scratch), LineKind::Text) {
         let line = scratch.clone();
         lines.push_line(&line, raw);
         return Ok(false);
@@ -2014,7 +2017,7 @@ fn read_declared_section<R: Read>(
         Declared::Velocities => ("Velocities", "velocities", true),
     };
     match lines.next_line(scratch) {
-        Ok(Some(_)) if matches!(line_kind(scratch), LineKind::Soft) => {}
+        Ok(Some(_)) if !matches!(line_kind(scratch), LineKind::Text) => {}
         _ => return Err(FrameErr::NotStock),
     }
     let Some(total) = counted_atoms(counts) else {
