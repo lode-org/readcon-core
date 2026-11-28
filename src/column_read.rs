@@ -604,7 +604,10 @@ impl StockWalk {
                             self.decided_pass = true;
                             return StockStep::Pass;
                         }
-                        let n_atoms = header.natms_per_type.iter().sum();
+                        let Some(n_atoms) = counted_atoms(&header.natms_per_type) else {
+                            self.decided_pass = true;
+                            return StockStep::Pass;
+                        };
                         if n_atoms == 0 {
                             self.decided_pass = true;
                             return StockStep::Pass;
@@ -635,7 +638,10 @@ impl StockWalk {
 
     fn note_reject(&mut self, frame: &[u8]) -> bool {
         if let Ok(header) = header_of(frame) {
-            let atoms: usize = header.natms_per_type.iter().sum();
+            let Some(atoms) = counted_atoms(&header.natms_per_type) else {
+                self.ragged = true;
+                return true;
+            };
             if atoms != self.n_atoms {
                 self.ragged = true;
                 return true;
@@ -1546,6 +1552,9 @@ fn read_stock_frame<R: Read>(
             return Err(FrameErr::NotStock);
         }
         let index = intern(&mut symbols, &mut symbol_map, &symbol);
+        if !rows_fit(atom, *count, n_atoms) {
+            return Err(FrameErr::NotStock);
+        }
         for _ in 0..*count {
             match lines.next_line(scratch) {
                 Ok(Some(_)) => {}
@@ -1608,16 +1617,30 @@ fn read_stock_frame<R: Read>(
     })
 }
 
+/// Sum of `counts`, or `None` when the addition wraps.
+///
+/// `usize::MAX + 5` is 4 in release and a panic in debug. Neither result
+/// is an atom count a caller can pass to a slab.
+fn counted_atoms(counts: &[usize]) -> Option<usize> {
+    let mut total = 0usize;
+    for &count in counts {
+        total = total.checked_add(count)?;
+    }
+    Some(total)
+}
+
+/// `true` when `count` rows starting at `written` stay inside `limit`.
+fn rows_fit(written: usize, count: usize, limit: usize) -> bool {
+    written.checked_add(count).is_some_and(|end| end <= limit)
+}
+
 /// Sum of per-type counts when it can be a `Vec` capacity.
 ///
 /// `None` wraps or exceeds `isize::MAX / 4`, which is the frame reader's
 /// cutoff. Those headers are not stock: the caller reads them with the
 /// iterator, and nothing is reserved from the count.
 fn checked_atom_total(counts: &[usize]) -> Option<usize> {
-    let mut total = 0usize;
-    for &count in counts {
-        total = total.checked_add(count)?;
-    }
+    let total = counted_atoms(counts)?;
     if total == 0 || total > (isize::MAX as usize) / 4 {
         return None;
     }
@@ -1671,6 +1694,9 @@ fn read_velocity_section<R: Read>(
             Ok(false) | Err(()) => Err(FrameErr::NotStock),
         };
     }
+    let Some(total) = counted_atoms(counts) else {
+        return Err(FrameErr::NotStock);
+    };
     let mut pending = Some(scratch.clone());
     let mut section_atom = 0usize;
     for (component, count) in counts.iter().enumerate() {
@@ -1687,6 +1713,9 @@ fn read_velocity_section<R: Read>(
         }
         let label = line_str(scratch).map_err(|_| FrameErr::NotStock)?;
         if !section_label(label, "Velocities", component) {
+            return Err(FrameErr::NotStock);
+        }
+        if !rows_fit(section_atom, *count, total) {
             return Err(FrameErr::NotStock);
         }
         for _ in 0..*count {
@@ -1706,7 +1735,7 @@ fn read_velocity_section<R: Read>(
         }
     }
     let _ = symbol_raw;
-    if section_atom != counts.iter().sum::<usize>() {
+    if section_atom != total {
         return Err(FrameErr::NotStock);
     }
     Ok(true)
@@ -1935,7 +1964,7 @@ fn paint_standard_frame(
     let counts =
         crate::parser::parse_count_line(line_str(take_line(bytes, &mut pos)?)?, natm_types)
             .map_err(|_| ())?;
-    if counts.iter().any(|count| *count == 0) || counts.iter().sum::<usize>() != n_atoms {
+    if counts.iter().any(|count| *count == 0) || counted_atoms(&counts) != Some(n_atoms) {
         return Err(());
     }
     let _masses =
@@ -1959,6 +1988,9 @@ fn paint_standard_frame(
         let index = intern(&mut symbols, &mut symbol_map, &symbol);
         if atom == 0 {
             prefix = pos;
+        }
+        if !rows_fit(atom, *count, n_atoms) {
+            return Err(());
         }
         for _ in 0..*count {
             let ((xyz, fixed, atom_id), next) = parse_row(bytes, pos, spec, Some(default_id))?;
@@ -1997,6 +2029,9 @@ fn paint_standard_frame(
                 return Err(());
             }
             let kind = next_word;
+            if !rows_fit(section_atom, *count, n_atoms) {
+                return Err(());
+            }
             for _ in 0..*count {
                 match kind {
                     "Velocities" => {
@@ -2091,6 +2126,7 @@ fn paint_checked(
         || first.len() < template.prefix
         || bytes.len() < template.prefix
         || bytes[..template.prefix] != first[..template.prefix]
+        || counted_atoms(&template.counts) != Some(n_atoms)
     {
         return Err(());
     }
@@ -2115,6 +2151,9 @@ fn paint_checked(
             if !coord_label(label, component) {
                 return Err(());
             }
+        }
+        if !rows_fit(atom, *count, n_atoms) {
+            return Err(());
         }
         for _ in 0..*count {
             let ((xyz, fixed, atom_id), next) = parse_row(bytes, pos, spec, Some(default_id))?;
@@ -2152,6 +2191,9 @@ fn paint_checked(
                 word = Some(next_word);
             }
             if !section_label(label, next_word, component) {
+                return Err(());
+            }
+            if !rows_fit(section_atom, *count, n_atoms) {
                 return Err(());
             }
             for _ in 0..*count {

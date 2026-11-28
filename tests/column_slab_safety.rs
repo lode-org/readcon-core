@@ -2,8 +2,8 @@
 
 use readcon_core::column_read::{
     SectionFlags, Slabs, fill_bytes, fill_bytes_threaded, fill_path, fill_path_threaded,
-    fill_union_in_place, layout_bytes, layout_indexed, layout_path, paint_stock_reader,
-    union_section_flags,
+    fill_stock_in_place, fill_union_in_place, layout_bytes, layout_indexed, layout_path,
+    paint_stock_reader, union_section_flags,
 };
 use readcon_core::error::ParseError;
 use readcon_core::iterators::ConFrameIterator;
@@ -385,6 +385,7 @@ fn short_slabs_and_extra_frames_do_not_write() {
     // before writing the file's 4 atoms into a 3-float slab. That is the
     // second open after a probe recorded a shorter count, plain and gzip.
     assert_short_stock_count_writes_nothing(&bytes);
+    assert_wrapping_count_writes_nothing();
 }
 
 fn assert_short_stock_count_writes_nothing(bytes: &[u8]) {
@@ -433,6 +434,71 @@ fn assert_short_stock_count_writes_nothing(bytes: &[u8]) {
         )
         .is_ok()
     );
+}
+
+/// `usize::MAX + 5` wraps to 4. Five good rows would write past a 4-atom slab.
+///
+/// The next token is the error `read_con` reports. Both in-place fills
+/// return before that write, and the caller's floats stay put.
+fn assert_wrapping_count_writes_nothing() {
+    let bytes = b"\
+seed
+{\"con_spec_version\":2}
+1.0 1.0 1.0
+90 90 90
+0 0
+0 0 0
+2
+18446744073709551615 5
+1.0 1.0
+Cu
+Coordinates of Component 1
+0.1 -0.2 0.3 0 0
+0.1 -0.2 0.3 0 1
+0.1 -0.2 0.3 0 2
+0.1 -0.2 0.3 0 3
+0.1 -0.2 0.3 0 4
+He
+";
+    let mut iter = ConFrameIterator::from_bytes(bytes);
+    let error = iter.next().expect("a frame").expect_err("bad symbol");
+    assert_eq!(error.class_name(), "InvalidNumberFormat");
+    assert_eq!(
+        error.to_string(),
+        "invalid number format: invalid float: He"
+    );
+    assert_eq!(iter.error_line(&error), 17);
+    let end = bytes.len();
+    let offsets = [0usize];
+    let mut positions = vec![MARK; 12];
+    assert!(
+        fill_stock_in_place(
+            bytes,
+            1,
+            4,
+            SectionFlags::default(),
+            1,
+            &offsets,
+            end,
+            bare(&mut positions),
+        )
+        .is_err()
+    );
+    assert!(positions.iter().all(|value| *value == MARK));
+    assert!(
+        fill_union_in_place(
+            bytes,
+            1,
+            4,
+            SectionFlags::default(),
+            1,
+            &offsets,
+            end,
+            bare(&mut positions),
+        )
+        .is_err()
+    );
+    assert!(positions.iter().all(|value| *value == MARK));
 }
 
 #[test]

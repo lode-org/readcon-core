@@ -1048,6 +1048,11 @@ All notable changes to this project will be documented in this file. See [conven
   hold returns `IncompleteFrame` or `InvalidVectorLength`. It does not reserve
   that declared count up front. A frame skip returns the same error when the
   declared atom count would overflow `usize`.
+- A per-type atom count that overflows `usize` is rejected before a
+  coordinate or section row is written into a slab. `usize::MAX` plus a
+  later count used to wrap, and a caller that passed the wrapped total
+  wrote past the allocation. `read_con` still reports the parse error for
+  that row.
 - Positions stored in a dtype other than float64 are converted from the rows
   that were read. The reader does not allocate the declared atom count before
   the first row.

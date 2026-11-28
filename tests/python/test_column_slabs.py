@@ -602,7 +602,7 @@ def _assert_stock_row_errors(tmp_path: Path) -> None:
                 "0.1 -0.2 0.3 0 2",
                 "0.1 -0.2 0.3 0 3",
                 "0.1 -0.2 0.3 0 4",
-                "bad",
+                "He",
             ]
         )
         + "\n",
@@ -611,7 +611,7 @@ def _assert_stock_row_errors(tmp_path: Path) -> None:
     _assert_coord_error(
         wrapped,
         readcon.InvalidNumberFormat,
-        "invalid number format: invalid float: bad",
+        "invalid number format: invalid float: He",
         17,
     )
 
