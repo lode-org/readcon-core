@@ -7,6 +7,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 CORPUS = ROOT / "resources" / "test"
+VALID = ROOT / "resources" / "conformance" / "valid"
 
 
 def _compare(path: Path, threads: int) -> None:
@@ -144,6 +145,95 @@ def test_float32_masses_match_the_stored_value(tmp_path: Path) -> None:
     columns = readcon.read_con(str(path)).columns()
     assert got["masses"][0, 0] == columns["masses"][0, 0]
     assert got["masses"][0, 0] == 0.1
+
+
+def test_zero_atom_slabs_match_columns() -> None:
+    import readcon
+
+    for name in ("zero_atom.con", "zero_atom_eof.con"):
+        path = VALID / name
+        frames = readcon.read_con(str(path), n_threads=1)
+        full = frames.columns()
+        assert len(frames) == 1
+        assert np.asarray(frames[0].xyz).shape == (0, 3)
+        for threads in (1, 4):
+            got = readcon.read_column_slabs(str(path), n_threads=threads)
+            assert got["n_frames"] == 1
+            assert got["n_atoms"] == 0
+            assert got["positions"].shape == (1, 0, 3)
+            assert got["positions"].dtype == np.float64
+            assert got["positions"].flags.c_contiguous
+            assert got["masses"].shape == (1, 0)
+            assert got["fixed"].shape == (1, 0, 3)
+            assert got["atom_ids"].shape == (1, 0)
+            assert got["atom_ids"].dtype == np.uint64
+            assert got["atomic_numbers"].shape == (1, 0)
+            assert got["cell"].shape == (1, 6)
+            assert got["symbols"] == [[]]
+            assert got["velocities"] is None
+            assert got["forces"] is None
+            for key in (
+                "positions",
+                "masses",
+                "fixed",
+                "cell",
+                "atom_ids",
+                "atomic_numbers",
+            ):
+                assert np.array_equal(np.asarray(got[key]), np.asarray(full[key]))
+            assert np.array_equal(
+                np.asarray(got["positions"][0]), np.asarray(frames[0].xyz)
+            )
+
+
+def test_repeated_zero_atom_frames_stay_empty(tmp_path: Path) -> None:
+    import readcon
+
+    one = (VALID / "zero_atom.con").read_text(encoding="utf-8")
+    lines = one.splitlines(keepends=True)
+    other = lines.copy()
+    other[2] = "12.500000 8.000000 9.000000\n"
+    other[3] = "90.000000 80.000000 70.000000\n"
+    path = tmp_path / "twice.con"
+    path.write_text(one + "".join(other), encoding="utf-8")
+    frames = readcon.read_con(str(path))
+    full = frames.columns()
+    n = len(frames)
+    assert n == 2
+    for threads in (1, 4):
+        got = readcon.read_column_slabs(str(path), n_threads=threads)
+        assert got["n_frames"] == n
+        assert got["n_atoms"] == 0
+        assert got["positions"].shape == (n, 0, 3)
+        assert got["cell"].shape == (n, 6)
+        assert got["symbols"] == [[], []]
+        assert np.array_equal(
+            np.asarray(got["positions"]), np.asarray(full["positions"])
+        )
+        assert np.array_equal(np.asarray(got["cell"]), np.asarray(full["cell"]))
+        assert np.array_equal(np.asarray(got["masses"]), np.asarray(full["masses"]))
+    frames = readcon.read_con(str(path))
+    got = readcon.read_column_slabs(str(path))
+    for index, frame in enumerate(frames):
+        expect = np.asarray([*frame.cell, *frame.angles], dtype=np.float64)
+        assert np.array_equal(np.asarray(got["cell"][index]), expect)
+        assert np.asarray(got["positions"][index]).shape == (0, 3)
+    assert not np.array_equal(np.asarray(got["cell"][0]), np.asarray(got["cell"][1]))
+
+
+def test_zero_atom_then_frame_is_not_an_empty_file() -> None:
+    import readcon
+
+    path = VALID / "zero_atom_then_frame.con"
+    frames = readcon.read_con(str(path))
+    with pytest.raises(ValueError, match="same atom count"):
+        frames.columns()
+    frames = readcon.read_con(str(path))
+    assert [len(frame.atoms) for frame in frames] == [0, 1]
+    for threads in (1, 4):
+        with pytest.raises(ValueError, match="column fill failed") as caught:
+            readcon.read_column_slabs(str(path), n_threads=threads)
+        assert "no frames" not in str(caught.value)
 
 
 def test_an_empty_file_names_the_path(tmp_path: Path) -> None:

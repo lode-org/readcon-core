@@ -810,6 +810,72 @@ fn rectangular_zero_atom_files_match_the_iterator() {
     }
 }
 
+/// Both conformance files are one frame of no atoms. `read_coord_columns`
+/// is the Rust side of `columns()`, and the slab fill uses that shape.
+#[test]
+fn zero_atom_files_match_columns() {
+    for name in ["zero_atom.con", "zero_atom_eof.con"] {
+        let path = Path::new("resources/conformance/valid").join(name);
+        let bytes = std::fs::read(&path).unwrap_or_else(|err| panic!("{name}: {err}"));
+        let frames = frames_of(&bytes).unwrap_or_else(|err| panic!("{name}: {err}"));
+        assert_eq!(frames.len(), 1, "{name}");
+        assert!(frames[0].atom_data.is_empty(), "{name}");
+        assert_eq!(frames[0].positions.nrows(), 0, "{name}");
+
+        let columns = readcon_core::iterators::read_coord_columns(&path, Some(1))
+            .unwrap_or_else(|err| panic!("{name}: {err}"));
+        assert_eq!(
+            (columns.block.n_frames, columns.block.n_atoms),
+            (1, 0),
+            "{name}"
+        );
+        assert!(columns.block.values.is_empty(), "{name}");
+        assert!(columns.masses.is_empty(), "{name}");
+        assert!(columns.atom_ids.is_empty(), "{name}");
+        assert_eq!(columns.cells.len(), 6, "{name}");
+
+        let layout = layout_bytes(&bytes).unwrap_or_else(|_| panic!("layout {name}"));
+        assert_eq!((layout.n_frames, layout.n_atoms), (1, 0), "{name}");
+        let mut positions = Vec::new();
+        let painted = fill_bytes(
+            &bytes,
+            layout.n_frames,
+            layout.n_atoms,
+            layout.sections,
+            bare(&mut positions),
+        )
+        .unwrap_or_else(|_| panic!("fill {name}"));
+        assert_eq!((painted.n_frames, painted.n_atoms), (1, 0), "{name}");
+        assert_eq!(positions, columns.block.values, "{name}");
+        assert!(painted.ids.is_empty(), "{name}");
+        let header = &painted.headers[painted.header_index[0] as usize];
+        assert_eq!(header.boxl, frames[0].header.boxl, "{name}");
+        assert_eq!(header.angles, frames[0].header.angles, "{name}");
+        let mut cell = Vec::new();
+        cell.extend_from_slice(&header.boxl);
+        cell.extend_from_slice(&header.angles);
+        assert_eq!(cell, columns.cells, "{name}");
+
+        for threads in [1usize, 2, 8] {
+            positions.clear();
+            let painted = fill_bytes_threaded(
+                &bytes,
+                layout.n_frames,
+                layout.n_atoms,
+                layout.sections,
+                threads,
+                &layout.frame_offsets,
+                layout.frames_end,
+                bare(&mut positions),
+            )
+            .unwrap_or_else(|_| panic!("threads {threads} {name}"));
+            assert_eq!((painted.n_frames, painted.n_atoms), (1, 0), "{name}");
+            assert!(positions.is_empty(), "{name}");
+            assert_eq!(painted.ids.len(), columns.atom_ids.len(), "{name}");
+        }
+    }
+}
+
 fn float32_positions() -> Vec<u8> {
     let one = "\
 seed

@@ -5354,11 +5354,12 @@ fn read_positions(
 /// Rectangular CON columns, painted into slabs.
 ///
 /// `positions` and every section the file carries match `read_con` on a
-/// file whose frames share one atom count and one section shape. Masses
-/// are the parsed values `columns()` reports, including a float32 mass of
-/// `0.1`. `symbols` is a list of
-/// per-frame lists. `n_threads` below 2 stays on this thread. An empty
-/// file raises `ValueError`.
+/// file whose frames share one atom count and one section shape. A
+/// rectangular zero-atom file is that shape with no atoms, so the slabs
+/// are empty and match `columns()`. Masses are the parsed values
+/// `columns()` reports, including a float32 mass of `0.1`. `symbols` is
+/// a list of per-frame lists. `n_threads` below 2 stays on this thread.
+/// A file with no frames raises `ValueError`.
 #[pyfunction]
 #[pyo3(signature = (path, n_threads=None))]
 fn read_column_slabs(py: Python<'_>, path: &str, n_threads: Option<usize>) -> PyResult<Py<PyDict>> {
@@ -5476,7 +5477,9 @@ fn column_slabs_from_path(path: &Path, threads: usize) -> Result<ColumnSlabPack,
     }
     let layout = crate::column_read::layout_bytes(&bytes)
         .map_err(|_| format!("column layout failed for {}", path.display()))?;
-    if layout.n_frames == 0 || layout.n_atoms == 0 {
+    // A zero-atom frame is rectangular. `columns()` returns empty slabs
+    // for it. Only a file that yielded no frames is empty.
+    if layout.n_frames == 0 {
         return Err(format!("column slabs: {} has no frames", path.display()));
     }
     let n3 = layout
