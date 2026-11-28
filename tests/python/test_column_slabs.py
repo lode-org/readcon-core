@@ -390,3 +390,259 @@ def test_repeated_frames_match_full_frames(tmp_path: Path) -> None:
     path.write_text(text * 4, encoding="utf-8")
     _compare(path, 1)
     _compare(path, 4)
+
+
+_SCALARS = (
+    "charges",
+    "spins",
+    "energies",
+    "magmoms",
+    "displacements",
+    "spreads",
+)
+_MOTION = ("velocities", "forces")
+_ALL_SECTIONS = _SCALARS + _MOTION
+_ATOM_FIELDS = {
+    "charges": ("charge",),
+    "spins": ("spin",),
+    "energies": ("energy",),
+    "magmoms": ("mx", "my", "mz"),
+    "displacements": ("dx", "dy", "dz"),
+    "spreads": ("sx", "sy", "sz"),
+    "velocities": ("vx", "vy", "vz"),
+    "forces": ("fx", "fy", "fz"),
+}
+_LABELS = {
+    "charges": "Charges of Component 1",
+    "spins": "Spins of Component 1",
+    "energies": "Energies of Component 1",
+    "magmoms": "Magmoms of Component 1",
+    "displacements": "Displacements of Component 1",
+    "spreads": "Spreads of Component 1",
+    "velocities": "Velocities of Component 1",
+    "forces": "Forces of Component 1",
+}
+
+
+def _scalar_value(name: str, atom: int, *, zero_charge: bool) -> float:
+    if zero_charge and name == "charges":
+        return 0.0
+    pair = {
+        "charges": (-0.25, 0.0),
+        "spins": (1.5, -2.0),
+        "energies": (-3.25, 4.5),
+    }[name]
+    return pair[atom]
+
+
+def _vector_value(name: str, atom: int) -> tuple[float, float, float]:
+    row = {
+        "velocities": (0.4, 0.5, 0.6),
+        "forces": (-0.7, 0.8, -0.9),
+        "magmoms": (0.25, -0.5, 0.75),
+        "displacements": (1.25, 0.0, -1.5),
+        "spreads": (0.0, 0.125, 0.375),
+    }[name]
+    if atom == 0:
+        return row
+    return (row[0] + 1.0, row[1] + 1.0, row[2] + 1.0)
+
+
+def _ordered_con(
+    order: tuple[str, ...], *, atoms: int = 2, zero_charge: bool = False
+) -> str:
+    listed = ",".join(f'"{name}"' for name in order)
+    header = (
+        "seed\n"
+        f'{{"con_spec_version":2,"sections":[{listed}]}}\n'
+        "1.0 1.0 1.0\n"
+        "90 90 90\n"
+        "0 0\n"
+        "0 0 0\n"
+        "1\n"
+        f"{atoms}\n"
+        "1.0\n"
+        "H\n"
+        "Coordinates of Component 1\n"
+    )
+    coords = ["0.1 -0.2 0.3 0 0\n", "0.4 -0.5 0.6 0 1\n"]
+    text = header + "".join(coords[:atoms])
+    for name in order:
+        text += f"\nH\n{_LABELS[name]}\n"
+        for atom in range(atoms):
+            if name in ("charges", "spins", "energies"):
+                value = _scalar_value(name, atom, zero_charge=zero_charge)
+                text += f"{value} 0 {atom}\n"
+            else:
+                x, y, z = _vector_value(name, atom)
+                text += f"{x} {y} {z} 0 {atom}\n"
+    return text
+
+
+def _covering_orders() -> list[tuple[str, ...]]:
+    orders: list[tuple[str, ...]] = []
+    for scalar in _SCALARS:
+        without_velocity = [
+            name for name in _ALL_SECTIONS if name not in (scalar, "velocities")
+        ]
+        without_force = [
+            name for name in _ALL_SECTIONS if name not in (scalar, "forces")
+        ]
+        between = [
+            name
+            for name in _ALL_SECTIONS
+            if name not in (scalar, "velocities", "forces")
+        ]
+        after = [
+            name
+            for name in _ALL_SECTIONS
+            if name not in (scalar, "velocities", "forces")
+        ]
+        orders.append((scalar, "velocities", *without_velocity))
+        orders.append((scalar, "forces", *without_force))
+        orders.append(("velocities", scalar, "forces", *between))
+        orders.append(("velocities", "forces", scalar, *after))
+    orders.append(_ALL_SECTIONS)
+    orders.append(tuple(reversed(_ALL_SECTIONS)))
+    orders.append(("charges", "velocities"))
+    return orders
+
+
+def _assert_order(
+    path: Path, order: tuple[str, ...], *, zero_charge: bool, atoms: int
+) -> None:
+    import readcon
+
+    present = set(order)
+    for threads in (1, 4):
+        frames = readcon.read_con(str(path), n_threads=threads)
+        got = readcon.read_column_slabs(str(path), n_threads=threads)
+        assert len(frames) == 1
+        assert got["n_atoms"] == atoms
+        parsed = list(frames[0].atoms)
+        assert len(parsed) == atoms
+        for name, fields in _ATOM_FIELDS.items():
+            slab = got[name]
+            if name not in present:
+                assert slab is None
+                for atom in parsed:
+                    for field in fields:
+                        assert getattr(atom, field) is None
+                continue
+            values = np.asarray(slab)
+            for index, atom in enumerate(parsed):
+                if len(fields) == 1:
+                    expect = _scalar_value(name, index, zero_charge=zero_charge)
+                    assert getattr(atom, fields[0]) == expect
+                    assert values[0, index] == expect
+                else:
+                    expect = _vector_value(name, index)
+                    got_atom = tuple(getattr(atom, field) for field in fields)
+                    assert got_atom == expect
+                    assert tuple(values[0, index]) == expect
+
+
+def test_declared_section_order_matches_read_con(tmp_path: Path) -> None:
+    for index, order in enumerate(_covering_orders()):
+        path = tmp_path / f"order-{index}.con"
+        path.write_text(_ordered_con(order), encoding="utf-8")
+        _assert_order(path, order, zero_charge=False, atoms=2)
+    zero = tmp_path / "zero-charge.con"
+    zero.write_text(
+        _ordered_con(("charges", "velocities"), zero_charge=True),
+        encoding="utf-8",
+    )
+    _assert_order(zero, ("charges", "velocities"), zero_charge=True, atoms=2)
+    bare = tmp_path / "coords.con"
+    bare.write_text(
+        "seed\n"
+        '{"con_spec_version":2}\n'
+        "1.0 1.0 1.0\n"
+        "90 90 90\n"
+        "0 0\n"
+        "0 0 0\n"
+        "1\n"
+        "2\n"
+        "1.0\n"
+        "H\n"
+        "Coordinates of Component 1\n"
+        "0.1 -0.2 0.3 0 0\n"
+        "0.4 -0.5 0.6 0 1\n",
+        encoding="utf-8",
+    )
+    _assert_order(bare, (), zero_charge=False, atoms=2)
+
+
+def _wide_trajectory(n_frames: int = 60, n_atoms: int = 92) -> str:
+    frames = []
+    for frame_index in range(n_frames):
+        lines = [
+            "seed",
+            '{"con_spec_version":2}',
+            "1.0 1.0 1.0",
+            "90 90 90",
+            "0 0",
+            "0 0 0",
+            "1",
+            str(n_atoms),
+            "1.0",
+            "H",
+            "Coordinates of Component 1",
+        ]
+        for atom in range(n_atoms):
+            x = frame_index * 0.01 + atom * 0.001
+            lines.append(f"{x:.5f} {-x:.5f} {x + 0.2:.5f} 0 {atom}")
+        frames.append("\n".join(lines) + "\n")
+    return "".join(frames)
+
+
+def _slice_container_refcount_falls(got: dict, key: str) -> None:
+    import gc
+    import sys
+
+    array = got.pop(key)
+    base = array.base
+    assert type(base).__name__ == "PySliceContainer"
+    before = sys.getrefcount(base)
+    del array
+    gc.collect()
+    assert sys.getrefcount(base) < before
+
+
+def test_wide_file_enters_the_threaded_painter(tmp_path: Path) -> None:
+    """Sixty frames past the 48 KiB cutoff agree at one thread and four."""
+    text = _wide_trajectory()
+    raw = text.encode()
+    assert len(raw) > 48 * 1024
+    assert len(raw) > 170_000
+    path = tmp_path / "wide.con"
+    path.write_bytes(raw)
+    for threads in (1, 4):
+        _compare(path, threads)
+        import readcon
+
+        got = readcon.read_column_slabs(str(path), n_threads=threads)
+        assert got["n_frames"] == 60
+        assert got["n_atoms"] == 92
+        positions = got["positions"]
+        assert positions.shape == (60, 92, 3)
+        assert positions.dtype == np.float64
+        assert positions.flags.c_contiguous
+        assert positions.flags.aligned
+        assert positions.flags.writeable
+        assert not positions.flags.owndata
+        del positions
+        _slice_container_refcount_falls(got, "positions")
+        masses = got["masses"]
+        assert masses.dtype == np.float64
+        assert masses.flags.c_contiguous and masses.flags.aligned
+        assert masses.flags.writeable and not masses.flags.owndata
+        assert type(masses.base).__name__ == "PySliceContainer"
+        atom_ids = got["atom_ids"]
+        assert atom_ids.dtype == np.uint64
+        assert atom_ids.flags.c_contiguous
+        assert atom_ids.flags.aligned
+        assert atom_ids.flags.writeable
+        assert not atom_ids.flags.owndata
+        del atom_ids
+        _slice_container_refcount_falls(got, "atom_ids")

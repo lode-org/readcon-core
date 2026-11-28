@@ -1449,3 +1449,307 @@ fn layout_path_counts_decoded_gzip_bytes() {
     assert_eq!(gz_layout.n_bytes, bytes.len() as u64);
     assert_eq!(gz_layout.n_frames, plain_layout.n_frames);
 }
+
+const SECTION_ORDER: [&str; 8] = [
+    "charges",
+    "spins",
+    "energies",
+    "magmoms",
+    "displacements",
+    "spreads",
+    "velocities",
+    "forces",
+];
+
+fn scalar_of(name: &str, atom: usize) -> f64 {
+    let pair = match name {
+        "charges" => [-0.25, 0.0],
+        "spins" => [1.5, -2.0],
+        "energies" => [-3.25, 4.5],
+        _ => panic!("not a scalar section: {name}"),
+    };
+    pair[atom]
+}
+
+fn vector_of(name: &str, atom: usize) -> [f64; 3] {
+    let row = match name {
+        "velocities" => [0.4, 0.5, 0.6],
+        "forces" => [-0.7, 0.8, -0.9],
+        "magmoms" => [0.25, -0.5, 0.75],
+        "displacements" => [1.25, 0.0, -1.5],
+        "spreads" => [0.0, 0.125, 0.375],
+        _ => panic!("not a vector section: {name}"),
+    };
+    if atom == 0 {
+        row
+    } else {
+        [row[0] + 1.0, row[1] + 1.0, row[2] + 1.0]
+    }
+}
+
+fn section_label(name: &str) -> &'static str {
+    match name {
+        "charges" => "Charges of Component 1",
+        "spins" => "Spins of Component 1",
+        "energies" => "Energies of Component 1",
+        "magmoms" => "Magmoms of Component 1",
+        "displacements" => "Displacements of Component 1",
+        "spreads" => "Spreads of Component 1",
+        "velocities" => "Velocities of Component 1",
+        "forces" => "Forces of Component 1",
+        _ => panic!("unknown section {name}"),
+    }
+}
+
+fn is_scalar_section(name: &str) -> bool {
+    matches!(name, "charges" | "spins" | "energies")
+}
+
+fn pack_order(order: &[&str]) -> u32 {
+    let mut packed = 0u32;
+    for name in order {
+        let index = SECTION_ORDER
+            .iter()
+            .position(|section| section == name)
+            .unwrap_or_else(|| panic!("unknown section {name}"));
+        packed = packed * 8 + index as u32;
+    }
+    packed
+}
+
+fn ordered_frame(order: &[&str]) -> String {
+    let listed = order
+        .iter()
+        .map(|name| format!("\"{name}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut text = format!(
+        "\
+seed
+{{\"con_spec_version\":2,\"sections\":[{listed}]}}
+1.0 1.0 1.0
+90 90 90
+0 0
+0 0 0
+1
+2
+1.0
+H
+Coordinates of Component 1
+0.1 -0.2 0.3 0 0
+0.4 -0.5 0.6 0 1
+"
+    );
+    for name in order {
+        text.push('\n');
+        text.push_str("H\n");
+        text.push_str(section_label(name));
+        text.push('\n');
+        for atom in 0..2 {
+            if is_scalar_section(name) {
+                text.push_str(&format!("{} 0 {atom}\n", scalar_of(name, atom)));
+            } else {
+                let row = vector_of(name, atom);
+                text.push_str(&format!("{} {} {} 0 {atom}\n", row[0], row[1], row[2]));
+            }
+        }
+    }
+    text
+}
+
+fn assert_frame_literals(frame: &ConFrame, order: &[&str]) {
+    for atom in 0..2 {
+        let got = &frame.atom_data[atom];
+        assert_eq!(
+            got.charge(),
+            Some(scalar_of("charges", atom)),
+            "{order:?} atom {atom}"
+        );
+        assert_eq!(
+            got.spin(),
+            Some(scalar_of("spins", atom)),
+            "{order:?} atom {atom}"
+        );
+        assert_eq!(
+            got.energy(),
+            Some(scalar_of("energies", atom)),
+            "{order:?} atom {atom}"
+        );
+        assert_eq!(
+            got.magmom(),
+            Some(vector_of("magmoms", atom)),
+            "{order:?} atom {atom}"
+        );
+        assert_eq!(
+            got.displacement(),
+            Some(vector_of("displacements", atom)),
+            "{order:?} atom {atom}"
+        );
+        assert_eq!(
+            got.spread(),
+            Some(vector_of("spreads", atom)),
+            "{order:?} atom {atom}"
+        );
+        assert_eq!(
+            got.velocity(),
+            Some(vector_of("velocities", atom)),
+            "{order:?} atom {atom}"
+        );
+        assert_eq!(
+            got.force(),
+            Some(vector_of("forces", atom)),
+            "{order:?} atom {atom}"
+        );
+    }
+    assert_eq!(frame.charges.len(), 2, "{order:?}");
+    assert_eq!(frame.spins.len(), 2, "{order:?}");
+    assert_eq!(frame.atom_energies.len(), 2, "{order:?}");
+    assert_eq!(frame.magmoms.nrows(), 2, "{order:?}");
+    assert_eq!(frame.displacements.nrows(), 2, "{order:?}");
+    assert_eq!(frame.spreads.nrows(), 2, "{order:?}");
+    assert_eq!(frame.velocities.nrows(), 2, "{order:?}");
+    assert_eq!(frame.forces.nrows(), 2, "{order:?}");
+    for atom in 0..2 {
+        assert_eq!(frame.charges.get_f64(atom), scalar_of("charges", atom));
+        assert_eq!(frame.spins.get_f64(atom), scalar_of("spins", atom));
+        assert_eq!(
+            frame.atom_energies.get_f64(atom),
+            scalar_of("energies", atom)
+        );
+        assert_eq!(frame.magmoms.as_f64_row(atom), vector_of("magmoms", atom));
+        assert_eq!(
+            frame.displacements.as_f64_row(atom),
+            vector_of("displacements", atom)
+        );
+        assert_eq!(frame.spreads.as_f64_row(atom), vector_of("spreads", atom));
+        assert_eq!(
+            frame.velocities.as_f64_row(atom),
+            vector_of("velocities", atom)
+        );
+        assert_eq!(frame.forces.as_f64_row(atom), vector_of("forces", atom));
+    }
+}
+
+fn row_pair(name: &str) -> [f64; 6] {
+    let first = vector_of(name, 0);
+    let second = vector_of(name, 1);
+    [
+        first[0], first[1], first[2], second[0], second[1], second[2],
+    ]
+}
+
+fn fill_literals(bytes: &[u8], order: &[&str], threads: Option<(&[usize], usize)>) {
+    let flags = SectionFlags {
+        velocities: true,
+        forces: true,
+        energies: true,
+        charges: true,
+        spins: true,
+        magmoms: true,
+        displacements: true,
+        spreads: true,
+    };
+    let mut positions = vec![MARK; 6];
+    let mut velocities = vec![MARK; 6];
+    let mut forces = vec![MARK; 6];
+    let mut energies = vec![MARK; 2];
+    let mut charges = vec![MARK; 2];
+    let mut spins = vec![MARK; 2];
+    let mut magmoms = vec![MARK; 6];
+    let mut displacements = vec![MARK; 6];
+    let mut spreads = vec![MARK; 6];
+    let slabs = Slabs {
+        positions: &mut positions,
+        velocities: Some(&mut velocities),
+        forces: Some(&mut forces),
+        energies: Some(&mut energies),
+        charges: Some(&mut charges),
+        spins: Some(&mut spins),
+        magmoms: Some(&mut magmoms),
+        displacements: Some(&mut displacements),
+        spreads: Some(&mut spreads),
+    };
+    let filled = match threads {
+        None => fill_bytes(bytes, 1, 2, flags, slabs),
+        Some((offsets, end)) => fill_bytes_threaded(bytes, 1, 2, flags, 4, offsets, end, slabs),
+    };
+    filled.unwrap_or_else(|err| panic!("fill {order:?}: {err:?}"));
+    assert_eq!(
+        charges,
+        [scalar_of("charges", 0), scalar_of("charges", 1)],
+        "{order:?}"
+    );
+    assert_eq!(
+        spins,
+        [scalar_of("spins", 0), scalar_of("spins", 1)],
+        "{order:?}"
+    );
+    assert_eq!(
+        energies,
+        [scalar_of("energies", 0), scalar_of("energies", 1)],
+        "{order:?}"
+    );
+    assert_eq!(velocities, row_pair("velocities"), "{order:?}");
+    assert_eq!(forces, row_pair("forces"), "{order:?}");
+    assert_eq!(magmoms, row_pair("magmoms"), "{order:?}");
+    assert_eq!(displacements, row_pair("displacements"), "{order:?}");
+    assert_eq!(spreads, row_pair("spreads"), "{order:?}");
+    assert_eq!(positions[0], 0.1, "{order:?}");
+    assert_eq!(positions[3], 0.4, "{order:?}");
+}
+
+fn each_section_order(mut visit: impl FnMut(&[&str])) {
+    let mut names = SECTION_ORDER;
+    fn heap(k: usize, names: &mut [&str], visit: &mut impl FnMut(&[&str])) {
+        if k == 1 {
+            visit(names);
+            return;
+        }
+        heap(k - 1, names, visit);
+        for i in 0..k - 1 {
+            if k % 2 == 0 {
+                names.swap(i, k - 1);
+            } else {
+                names.swap(0, k - 1);
+            }
+            heap(k - 1, names, visit);
+        }
+    }
+    heap(names.len(), &mut names, &mut visit);
+}
+
+/// Every order of the eight declared sections keeps the file's values.
+///
+/// A scalar section written before velocities or forces used to come back
+/// as zero: the motion column dropped the atom tail, then the declared
+/// section was packed with `unwrap_or(0.0)`. Atom 1's charge is a real
+/// `0.0`, so a missing section is not what this file stores.
+#[test]
+fn every_declared_section_order_keeps_the_file_value() {
+    let mut seen = std::collections::HashSet::new();
+    let mut count = 0u32;
+    each_section_order(|order| {
+        assert!(seen.insert(pack_order(order)), "duplicate order {order:?}");
+        let bytes = ordered_frame(order).into_bytes();
+        let mut reader = ConFrameIterator::from_bytes(&bytes);
+        let frame = reader
+            .next()
+            .expect("one frame")
+            .unwrap_or_else(|err| panic!("parse {order:?}: {err}"));
+        assert!(reader.next().is_none(), "{order:?}");
+        assert_frame_literals(&frame, order);
+        fill_literals(&bytes, order, None);
+        if count % 4096 == 0 {
+            let layout =
+                layout_bytes(&bytes).unwrap_or_else(|err| panic!("layout {order:?}: {err:?}"));
+            fill_literals(
+                &bytes,
+                order,
+                Some((&layout.frame_offsets, layout.frames_end)),
+            );
+        }
+        count += 1;
+    });
+    assert_eq!(count, 40_320);
+    assert_eq!(seen.len(), 40_320);
+}

@@ -5354,9 +5354,11 @@ fn read_positions(
 /// Rectangular CON columns, painted into slabs.
 ///
 /// `positions` and every section the file carries match `read_con` on a
-/// file whose frames share one atom count and one section shape. A
-/// rectangular zero-atom file is that shape with no atoms, so the slabs
-/// are empty and match `columns()`. Masses are the parsed values
+/// file whose frames share one atom count and one section shape. The
+/// match does not depend on section order. A section the atoms do not
+/// carry stays absent. A rectangular zero-atom file is that shape with
+/// no atoms, so the slabs are empty and match `columns()`. Masses are the
+/// parsed values
 /// `columns()` reports, including a float32 mass of `0.1`. `symbols` is
 /// a list of per-frame lists. `n_threads` below 2 stays on this thread.
 /// A file with no frames raises `ValueError`. A missing path is

@@ -3426,6 +3426,16 @@ impl ConFrame {
         if self.velocities.nrows() != n || n == 0 {
             return;
         }
+        // A column slot replaces the atom tail. Charge, spin, energy,
+        // magmom, displacement, and spread live on that tail, so a later
+        // velocity section must copy into it instead of dropping it.
+        if self.scalar_sections_block_column() {
+            for i in 0..n {
+                let row = self.velocities.as_f64_row(i);
+                self.atom_data[i].set_velocity(Some(row));
+            }
+            return;
+        }
         let Some(ptr) = self.velocities.f64_allocation_ptr() else {
             for i in 0..n {
                 let row = self.velocities.as_f64_row(i);
@@ -3441,6 +3451,13 @@ impl ConFrame {
         if self.forces.nrows() != n || n == 0 {
             return;
         }
+        if self.scalar_sections_block_column() {
+            for i in 0..n {
+                let row = self.forces.as_f64_row(i);
+                self.atom_data[i].set_force(Some(row));
+            }
+            return;
+        }
         let Some(ptr) = self.forces.f64_allocation_ptr() else {
             for i in 0..n {
                 let row = self.forces.as_f64_row(i);
@@ -3449,6 +3466,13 @@ impl ConFrame {
             return;
         };
         self.point_column(true, ptr);
+    }
+
+    /// True when any atom holds a section other than velocity or force.
+    ///
+    /// `point_column` would drop that section.
+    fn scalar_sections_block_column(&self) -> bool {
+        self.atom_data.iter().any(|atom| !atom.holds_only_motion())
     }
 
     fn point_column(&mut self, force: bool, base: *mut f64) {
@@ -3748,28 +3772,40 @@ impl ConFrame {
                     self.forces = store_rows(dt.forces, n, data).into();
                 }
                 SECTION_ENERGIES => {
-                    let data = pack_col(n, |i| self.atom_data[i].energy().unwrap_or(0.0));
+                    let Some(data) = pack_col_if_present(n, |i| self.atom_data[i].energy()) else {
+                        continue;
+                    };
                     self.atom_energies = store_col(dt.energies, n, data).into();
                 }
                 SECTION_CHARGES => {
-                    let data = pack_col(n, |i| self.atom_data[i].charge().unwrap_or(0.0));
+                    let Some(data) = pack_col_if_present(n, |i| self.atom_data[i].charge()) else {
+                        continue;
+                    };
                     self.charges = store_col(dt.energies, n, data).into();
                 }
                 SECTION_SPINS => {
-                    let data = pack_col(n, |i| self.atom_data[i].spin().unwrap_or(0.0));
+                    let Some(data) = pack_col_if_present(n, |i| self.atom_data[i].spin()) else {
+                        continue;
+                    };
                     self.spins = store_col(dt.energies, n, data).into();
                 }
                 SECTION_MAGMOMS => {
-                    let data = pack_rows(n, |i| self.atom_data[i].magmom().unwrap_or([0.0; 3]));
+                    let Some(data) = pack_rows_if_present(n, |i| self.atom_data[i].magmom()) else {
+                        continue;
+                    };
                     self.magmoms = store_rows(dt.forces, n, data).into();
                 }
                 SECTION_DISPLACEMENTS => {
-                    let data =
-                        pack_rows(n, |i| self.atom_data[i].displacement().unwrap_or([0.0; 3]));
+                    let Some(data) = pack_rows_if_present(n, |i| self.atom_data[i].displacement())
+                    else {
+                        continue;
+                    };
                     self.displacements = store_rows(dt.forces, n, data).into();
                 }
                 SECTION_SPREADS => {
-                    let data = pack_rows(n, |i| self.atom_data[i].spread().unwrap_or([0.0; 3]));
+                    let Some(data) = pack_rows_if_present(n, |i| self.atom_data[i].spread()) else {
+                        continue;
+                    };
                     self.spreads = store_rows(dt.forces, n, data).into();
                 }
                 _ => {}
@@ -5978,12 +6014,27 @@ fn pack_rows(n: usize, mut one: impl FnMut(usize) -> [f64; 3]) -> Vec<f64> {
     data
 }
 
-fn pack_col(n: usize, mut one: impl FnMut(usize) -> f64) -> Vec<f64> {
+/// A declared scalar section is stored only when every atom has a value.
+/// A missing value stays absent. Packing `unwrap_or(0.0)` would publish it
+/// as a real zero.
+fn pack_col_if_present(n: usize, mut one: impl FnMut(usize) -> Option<f64>) -> Option<Vec<f64>> {
     let mut data = Vec::with_capacity(n);
     for i in 0..n {
-        data.push(one(i));
+        data.push(one(i)?);
     }
-    data
+    Some(data)
+}
+
+fn pack_rows_if_present(
+    n: usize,
+    mut one: impl FnMut(usize) -> Option<[f64; 3]>,
+) -> Option<Vec<f64>> {
+    let mut data = Vec::with_capacity(n.saturating_mul(3));
+    for i in 0..n {
+        let row = one(i)?;
+        data.extend_from_slice(&row);
+    }
+    Some(data)
 }
 
 /// Value carried by a slot into `column`.
@@ -8054,6 +8105,36 @@ mod tests {
         frame.velocities.set_f64_row(3, [8.0, 8.0, 8.0]);
         assert_eq!(frame.atom_data[3].velocity(), Some([8.0, 8.0, 8.0]));
         assert_eq!(frame.atom_data[0].energy(), Some(-1.0));
+    }
+
+    /// A declared section the atoms do not carry stays empty.
+    ///
+    /// Packing `unwrap_or(0.0)` would store a column of zeros.
+    #[test]
+    fn a_declared_scalar_with_no_atom_value_is_not_packed_as_zero() {
+        let text = uniform_frame_text(1);
+        let mut frame = crate::iterators::ConFrameIterator::new(&text)
+            .next()
+            .expect("frame")
+            .expect("parse");
+        assert!(frame.atom_data[0].charge().is_none());
+        for name in [
+            SECTION_CHARGES,
+            SECTION_SPINS,
+            SECTION_ENERGIES,
+            SECTION_MAGMOMS,
+            SECTION_DISPLACEMENTS,
+            SECTION_SPREADS,
+        ] {
+            frame.header.sections.push(name.to_string());
+        }
+        frame.install_declared_section_soa();
+        assert!(frame.charges.is_empty());
+        assert!(frame.spins.is_empty());
+        assert!(frame.atom_energies.is_empty());
+        assert_eq!(frame.magmoms.nrows(), 0);
+        assert_eq!(frame.displacements.nrows(), 0);
+        assert_eq!(frame.spreads.nrows(), 0);
     }
 
     #[test]
