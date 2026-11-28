@@ -2,7 +2,8 @@
 
 use readcon_core::column_read::{
     SectionFlags, Slabs, fill_bytes, fill_bytes_threaded, fill_path, fill_path_threaded,
-    layout_bytes, layout_indexed, layout_path, paint_stock_reader,
+    fill_union_in_place, layout_bytes, layout_indexed, layout_path, paint_stock_reader,
+    union_section_flags,
 };
 use readcon_core::error::ParseError;
 use readcon_core::iterators::ConFrameIterator;
@@ -2104,6 +2105,7 @@ fn repeated_scalar_tiles_match_the_frame_reader() {
     assert_later_charge_is_not_painted_from_frame_zero();
     assert_fourth_frame_charge_is_not_copied_from_frame_zero();
     assert_middle_copy_charge_is_not_copied_from_frame_zero();
+    assert_omitted_energy_and_spread_rows_stay_zero();
     assert_two_cu_atoms_share_one_symbol();
 }
 
@@ -2382,5 +2384,125 @@ fn assert_middle_copy_charge_is_not_copied_from_frame_zero() {
             reader,
             "frame 2 threads {threads} painted frame 0"
         );
+    }
+}
+
+fn one_atom_section_frame(section: &str) -> String {
+    let meta = if section.is_empty() {
+        "{\"con_spec_version\":2}".to_string()
+    } else {
+        format!("{{\"con_spec_version\":2,\"sections\":[\"{section}\"]}}")
+    };
+    let mut text = format!(
+        "\
+seed
+{meta}
+1.0 1.0 1.0
+90 90 90
+0 0
+0 0 0
+1
+1
+1.0
+H
+Coordinates of Component 1
+0.1 -0.2 0.3 0 0
+"
+    );
+    match section {
+        "energies" => text.push_str("\nH\nEnergies of Component 1\n-3.25 0 0\n"),
+        "spreads" => text.push_str("\nH\nSpreads of Component 1\n0.4 0.5 0.6 0 0\n"),
+        "" => {}
+        other => panic!("section {other}"),
+    }
+    text
+}
+
+/// One of two frames omits energies or spreads. The union still has the
+/// slab, and the omitted row stays at the caller's zero. Writing that
+/// row anyway fails the fill, and the binding then says the sections differ.
+fn assert_omitted_energy_and_spread_rows_stay_zero() {
+    let cases = [
+        ("energies", ""),
+        ("", "energies"),
+        ("spreads", ""),
+        ("", "spreads"),
+    ];
+    for (left, right) in cases {
+        let text = format!(
+            "{}{}",
+            one_atom_section_frame(left),
+            one_atom_section_frame(right)
+        );
+        let bytes = text.into_bytes();
+        let frames: Vec<ConFrame> = ConFrameIterator::from_bytes(&bytes)
+            .map(|item| item.expect("omit frame"))
+            .collect();
+        assert_eq!(frames.len(), 2, "{left}/{right}");
+        let layout = layout_bytes(&bytes).expect("omit layout");
+        assert_eq!(layout.n_frames, 2);
+        assert_eq!(layout.n_atoms, 1);
+        // `layout_bytes` records the first frame only. The binding passes
+        // the union from `union_section_flags`.
+        let sections = union_section_flags(&bytes).expect("union");
+        let name = format!("{left}|{right}");
+        for threads in [1usize, 2, 4] {
+            let n_frames = layout.n_frames;
+            let n_atoms = layout.n_atoms;
+            let n3 = n_frames * n_atoms * 3;
+            let n1 = n_frames * n_atoms;
+            let mut positions = vec![0.0; n3];
+            let mut energies = sections.energies.then(|| vec![0.0; n1]);
+            let mut spreads = sections.spreads.then(|| vec![0.0; n3]);
+            let filled = {
+                let slabs = Slabs {
+                    positions: &mut positions,
+                    velocities: None,
+                    forces: None,
+                    energies: energies.as_deref_mut(),
+                    charges: None,
+                    spins: None,
+                    magmoms: None,
+                    displacements: None,
+                    spreads: spreads.as_deref_mut(),
+                };
+                fill_union_in_place(
+                    &bytes,
+                    n_frames,
+                    n_atoms,
+                    sections,
+                    threads,
+                    &layout.frame_offsets,
+                    layout.frames_end,
+                    slabs,
+                )
+            };
+            filled.unwrap_or_else(|err| panic!("{name} threads {threads}: {err:?}"));
+            if sections.energies {
+                let got = energies.as_ref().expect("energies");
+                for (frame_index, frame) in frames.iter().enumerate() {
+                    match frame.atom_data[0].energy() {
+                        Some(value) => assert_eq!(got[frame_index], value, "{name} {threads}"),
+                        None => {
+                            assert_eq!(got[frame_index], 0.0, "omitted energy {name} {threads}")
+                        }
+                    }
+                }
+            }
+            if sections.spreads {
+                let got = spreads.as_ref().expect("spreads");
+                for (frame_index, frame) in frames.iter().enumerate() {
+                    let row = [
+                        got[frame_index * 3],
+                        got[frame_index * 3 + 1],
+                        got[frame_index * 3 + 2],
+                    ];
+                    match frame.atom_data[0].spread() {
+                        Some(value) => assert_eq!(row, value, "{name} {threads}"),
+                        None => assert_eq!(row, [0.0, 0.0, 0.0], "omitted spread {name} {threads}"),
+                    }
+                }
+            }
+        }
     }
 }

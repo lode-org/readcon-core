@@ -1041,6 +1041,7 @@ def test_repeated_scalar_tiles_match_read_con(tmp_path: Path) -> None:
     _assert_doubled_energy_file(tmp_path)
     _assert_symbol_identity(tmp_path)
     _assert_section_unions(tmp_path)
+    _assert_omitted_energy_and_spread(tmp_path)
 
 
 def _assert_later_charge(tmp_path: Path) -> None:
@@ -1153,6 +1154,25 @@ def _assert_middle_charge(tmp_path: Path) -> None:
         assert charges[2, 0] == -1.25, threads
         assert charges[3, 0] == -0.25, threads
         assert charges[2, 0] == list(frames[2].atoms)[0].charge
+
+
+def _assert_omitted_energy_and_spread(tmp_path: Path) -> None:
+    """One frame omits energies or spreads. That row stays zero."""
+    pairs = (
+        (("energies",), ()),
+        ((), ("energies",)),
+        (("spreads",), ()),
+        ((), ("spreads",)),
+    )
+    for index, (left, right) in enumerate(pairs):
+        path = tmp_path / f"omit-{index}.con"
+        path.write_text(
+            _section_frame(2, left, shape=False)
+            + _section_frame(2, right, shape=False),
+            encoding="ascii",
+        )
+        for threads in (1, 2, 4):
+            _assert_matches_columns(path, threads)
 
 
 def _assert_symbol_identity(tmp_path: Path) -> None:
