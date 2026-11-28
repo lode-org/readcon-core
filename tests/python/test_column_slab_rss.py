@@ -56,7 +56,7 @@ _CHILD = textwrap.dedent(
             hwm = vmhwm()
             copies = readcon.column_fill_staging_copies()
             inplace = readcon.column_plain_inplace_fills()
-            if kind in ("ok", "vel", "energy", "force"):
+            if kind in ("ok", "vel", "energy", "force", "charge", "spread"):
                 positions = np.asarray(got["positions"])
                 assert positions.shape == (n_frames, n_atoms, 3)
                 digest_hash = hashlib.sha256(np.ascontiguousarray(positions).tobytes())
@@ -72,6 +72,14 @@ _CHILD = textwrap.dedent(
                     forces = np.asarray(got["forces"])
                     assert forces.shape == (n_frames, n_atoms, 3)
                     digest_hash.update(np.ascontiguousarray(forces).tobytes())
+                elif kind == "charge":
+                    charges = np.asarray(got["charges"])
+                    assert charges.shape == (n_frames, n_atoms)
+                    digest_hash.update(np.ascontiguousarray(charges).tobytes())
+                elif kind == "spread":
+                    spreads = np.asarray(got["spreads"])
+                    assert spreads.shape == (n_frames, n_atoms, 3)
+                    digest_hash.update(np.ascontiguousarray(spreads).tobytes())
                 digest = digest_hash.hexdigest()
     elif mode == "con":
         try:
@@ -82,7 +90,7 @@ _CHILD = textwrap.dedent(
             exc_message = str(exc)
         else:
             hwm = vmhwm()
-            if kind in ("ok", "vel", "energy", "force"):
+            if kind in ("ok", "vel", "energy", "force", "charge", "spread"):
                 assert len(frames) == n_frames
                 digest_hash = hashlib.sha256()
                 for frame in frames:
@@ -105,6 +113,16 @@ _CHILD = textwrap.dedent(
                             np.asarray(frame.forces_array()), dtype=np.float64
                         )
                         digest_hash.update(force.tobytes())
+                    elif kind == "charge":
+                        charge = np.ascontiguousarray(
+                            [atom.charge for atom in frame.atoms], dtype=np.float64
+                        )
+                        digest_hash.update(charge.tobytes())
+                    elif kind == "spread":
+                        spread = np.ascontiguousarray(
+                            np.asarray(frame.spread), dtype=np.float64
+                        )
+                        digest_hash.update(spread.tobytes())
                 digest = digest_hash.hexdigest()
     else:
         raise SystemExit(mode)
@@ -154,7 +172,7 @@ def _write_declared_section(
     opener: str = "",
     bad_row: bool = False,
 ) -> None:
-    """One frame whose metadata names energies, forces, or velocities.
+    """One frame whose metadata names one stock section.
 
     `opener` is the section blank before the newline. `bad_row` makes the
     first section row the token `bad`.
@@ -163,6 +181,8 @@ def _write_declared_section(
         "energies": "Energies",
         "forces": "Forces",
         "velocities": "Velocities",
+        "charges": "Charges",
+        "spreads": "Spreads",
     }[section]
     header = (
         "large\n"
@@ -185,8 +205,10 @@ def _write_declared_section(
         for atom in range(n_atoms):
             if bad_row and atom == 0:
                 handle.write("bad\n")
-            elif section == "energies":
+            elif section in ("energies", "charges"):
                 handle.write(f"{atom * 1e-4:.6f} 0 {atom}\n")
+            elif section == "spreads":
+                handle.write(f"0.010000 0.020000 0.030000 0 {atom}\n")
             else:
                 handle.write(f"0.010000 -0.020000 0.030000 0 {atom}\n")
 
@@ -285,7 +307,7 @@ def _pair(
     con_hwm, con_hash, _, con_type, con_message, _ = _measure(
         path, "con", threads, n_frames, n_atoms, kind
     )
-    if kind in ("ok", "vel", "energy", "force"):
+    if kind in ("ok", "vel", "energy", "force", "charge", "spread"):
         assert slab_hash == con_hash, (threads, path.name)
         assert copies == 0, (threads, copies, path.name)
         assert slab_type == "" and con_type == ""
@@ -406,3 +428,27 @@ def test_column_slab_rss_stays_within_read_con(tmp_path: Path) -> None:
     for count in (1, 4):
         _pair(bad_energy, count, 1, 120_000, kind="err", margin_kb=0)
         _pair(bad_force, count, 1, 120_000, kind="err", margin_kb=0)
+    # A trailing VT, NBSP, or NEL after a finished frame is whitespace to
+    # read_con. Treating it as a hard tail keeps the decoded text.
+    for name, tail in (("vt", "\x0b"), ("nbsp", "\u00a0"), ("nel", "\u0085")):
+        path = tmp_path / f"trail-{name}.con"
+        _write_velocities(path, 120_000)
+        path.write_bytes(path.read_bytes() + tail.encode("utf-8") + b"\n")
+        gzip_tail = tmp_path / f"trail-{name}.con.gz"
+        gzip_tail.write_bytes(gzip.compress(path.read_bytes(), mtime=0))
+        for count in (1, 4):
+            _pair(path, count, 1, 120_000, kind="vel", margin_kb=0)
+            _pair(gzip_tail, count, 1, 120_000, kind="vel", margin_kb=0)
+    charges = tmp_path / "wide-charges.con"
+    _write_declared_section(charges, 1_000_000, "charges")
+    charges_gz = tmp_path / "wide-charges.con.gz"
+    charges_gz.write_bytes(gzip.compress(charges.read_bytes(), mtime=0))
+    spreads = tmp_path / "wide-spreads.con"
+    _write_declared_section(spreads, 1_000_000, "spreads")
+    spreads_gz = tmp_path / "wide-spreads.con.gz"
+    spreads_gz.write_bytes(gzip.compress(spreads.read_bytes(), mtime=0))
+    for count in (1, 4):
+        _pair(charges, count, 1, 1_000_000, kind="charge", margin_kb=0)
+        _pair(charges_gz, count, 1, 1_000_000, kind="charge", margin_kb=0)
+        _pair(spreads, count, 1, 1_000_000, kind="spread", margin_kb=0)
+        _pair(spreads_gz, count, 1, 1_000_000, kind="spread", margin_kb=0)

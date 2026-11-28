@@ -809,15 +809,10 @@ pub fn paint_stock_reader<R: Read>(
     slabs: &mut Slabs<'_>,
     budget: Option<u64>,
 ) -> Result<Columns, ()> {
-    // Charges and the other scalar sections stay on the frame reader.
-    // Energies and forces are streamed with the coordinates. Buffering
+    // Spins, magmoms, and displacements stay on the frame reader.
+    // Charges and spreads are streamed with the coordinates. Buffering
     // those files holds the text beside the slabs.
-    if sections.charges
-        || sections.spins
-        || sections.magmoms
-        || sections.displacements
-        || sections.spreads
-    {
+    if sections.spins || sections.magmoms || sections.displacements {
         return Err(());
     }
     paint_stock_lines(src, n_frames, n_atoms, sections, slabs, budget)
@@ -1379,6 +1374,34 @@ impl<R: Read> LineIn<R> {
         Some((unread / crate::parser::MIN_COORD_ROW_BYTES as u64) as usize)
     }
 
+    /// Bytes still unread are ASCII whitespace, or the reader is done.
+    ///
+    /// The line just returned is already off this buffer. `read_con`
+    /// accepts that tail, including when the line was VT, NBSP, or NEL.
+    /// A later frame is not ASCII whitespace, so this stays false and the
+    /// caller keeps the old tail error.
+    fn rest_is_ascii_whitespace(&mut self) -> Result<bool, ()> {
+        if !self.buf[self.pos..]
+            .iter()
+            .all(|byte| byte.is_ascii_whitespace())
+        {
+            return Ok(false);
+        }
+        let mut chunk = [0u8; READ_CHUNK];
+        loop {
+            match self.src.read(&mut chunk) {
+                Ok(0) => return Ok(true),
+                Ok(n) => {
+                    self.filled = self.filled.saturating_add(n as u64);
+                    if !chunk[..n].iter().all(|byte| byte.is_ascii_whitespace()) {
+                        return Ok(false);
+                    }
+                }
+                Err(_) => return Err(()),
+            }
+        }
+    }
+
     fn note_eof(&mut self) {
         if !self.eof_counted {
             self.eof_counted = true;
@@ -1828,22 +1851,19 @@ fn scan_stock_lines<R: Read>(src: R, budget: Option<u64>) -> Result<LineScan, Li
             Err(()) => return Ok(LineScan::NotStock),
         };
         match line_kind(&scratch) {
-            // A line of only space, tab, CR, or form feed is a frame
-            // comment when more text follows. The iterator then rejects
-            // the real comment as a number. A file of only those lines,
-            // or the same lines after the last frame, has no further frame.
-            LineKind::Soft => match soft_rest(&mut lines, &mut scratch) {
+            // A trim-empty line is not another frame when the rest is ASCII
+            // whitespace. That is a trailing VT, NBSP, or NEL as well as a
+            // soft blank. Anything after it is still the old tail: the
+            // caller asks the iterator and does not keep this as stock.
+            LineKind::Soft | LineKind::Hard => match lines.rest_is_ascii_whitespace() {
                 Ok(true) => break,
+                Ok(false) if matches!(line_kind(&scratch), LineKind::Hard) && frames > 0 => {
+                    return Err(LineFail::Tail {
+                        prefix_len: lines.emitted,
+                    });
+                }
                 Ok(false) | Err(()) => return Ok(LineScan::NotStock),
             },
-            LineKind::Hard => {
-                if frames == 0 {
-                    return Ok(LineScan::NotStock);
-                }
-                return Err(LineFail::Tail {
-                    prefix_len: lines.emitted,
-                });
-            }
             LineKind::Text => {
                 let seed = scratch.clone();
                 let _ = raw;
@@ -1913,13 +1933,13 @@ fn paint_stock_lines<R: Read>(
             Ok(None) => break,
             Err(()) => return Err(()),
         }
-        if matches!(line_kind(&scratch), LineKind::Soft) {
-            match soft_rest(&mut lines, &mut scratch) {
+        if matches!(line_kind(&scratch), LineKind::Soft | LineKind::Hard) {
+            match lines.rest_is_ascii_whitespace() {
                 Ok(true) => break,
                 Ok(false) | Err(()) => return Err(()),
             }
         }
-        if matches!(line_kind(&scratch), LineKind::Hard) || seen >= n_frames {
+        if seen >= n_frames {
             return Err(());
         }
         let seed = scratch.clone();
@@ -1977,8 +1997,8 @@ fn stock_metadata(line: &[u8]) -> bool {
 ///
 /// `Some([])` is a coordinate file. A legacy velocity block may follow.
 /// `Some([Energies])` is `{"con_spec_version":2,"sections":["energies"]}`
-/// and the same shape for forces and velocities. Any other key, including
-/// `validate` or a charge section, is the frame reader.
+/// and the same shape for forces, velocities, charges, and spreads. Any
+/// other key, including `validate` or a spin section, is the frame reader.
 fn stock_plan(line: &[u8]) -> Option<Vec<Declared>> {
     const STOCK_V2: &[u8] = b"{\"con_spec_version\":2}";
     const STOCK_V3: &[u8] =
@@ -2002,6 +2022,8 @@ fn stock_plan(line: &[u8]) -> Option<Vec<Declared>> {
             "energies" => Declared::Energies,
             "forces" => Declared::Forces,
             "velocities" => Declared::Velocities,
+            "charges" => Declared::Charges,
+            "spreads" => Declared::Spreads,
             _ => return None,
         });
     }
@@ -2013,6 +2035,8 @@ enum Declared {
     Energies,
     Forces,
     Velocities,
+    Charges,
+    Spreads,
 }
 
 fn section_row_err(error: crate::error::ParseError, section: &str) -> FrameErr {
@@ -2024,7 +2048,7 @@ fn section_row_err(error: crate::error::ParseError, section: &str) -> FrameErr {
     }
 }
 
-/// One declared energies, forces, or velocities block, written into `dest`.
+/// One declared section block, written into `dest`.
 ///
 /// The block is a blank line, a symbol, the component label, and one row
 /// per atom. A bad row is that parse error. The caller does not read the
@@ -2044,6 +2068,8 @@ fn read_declared_sections<R: Read>(
             Declared::Energies => saw.energies = true,
             Declared::Forces => saw.forces = true,
             Declared::Velocities => saw.velocities = true,
+            Declared::Charges => saw.charges = true,
+            Declared::Spreads => saw.spreads = true,
         }
     }
     Ok(saw)
@@ -2061,6 +2087,8 @@ fn read_declared_section<R: Read>(
         Declared::Energies => ("Energies", "energies", false),
         Declared::Forces => ("Forces", "forces", true),
         Declared::Velocities => ("Velocities", "velocities", true),
+        Declared::Charges => ("Charges", "charges", false),
+        Declared::Spreads => ("Spreads", "spreads", true),
     };
     match lines.next_line(scratch) {
         Ok(Some(_)) if !matches!(line_kind(scratch), LineKind::Text) => {}
@@ -2098,11 +2126,15 @@ fn read_declared_section<R: Read>(
                     Ok(((xyz, _, _), _)) => xyz,
                     Err(error) => return Err(section_row_err(error, section)),
                 };
+                if matches!(kind, Declared::Spreads) && !crate::types::spread_row_ok(xyz) {
+                    return Err(FrameErr::Bad(crate::types::invalid_spread(section_atom)));
+                }
                 if let Some(dest) = dest {
                     let ptr = match kind {
                         Declared::Forces => dest.forces,
                         Declared::Velocities => dest.velocities,
-                        Declared::Energies => None,
+                        Declared::Spreads => dest.spreads,
+                        Declared::Energies | Declared::Charges => None,
                     }
                     .ok_or(FrameErr::NotStock)?;
                     write_xyz(ptr, section_atom, xyz);
@@ -2114,7 +2146,12 @@ fn read_declared_section<R: Read>(
                     Err(error) => return Err(FrameErr::Bad(error)),
                 };
                 if let Some(dest) = dest {
-                    let ptr = dest.energies.ok_or(FrameErr::NotStock)?;
+                    let ptr = match kind {
+                        Declared::Energies => dest.energies,
+                        Declared::Charges => dest.charges,
+                        Declared::Forces | Declared::Velocities | Declared::Spreads => None,
+                    }
+                    .ok_or(FrameErr::NotStock)?;
                     write_scalar(ptr, section_atom, value);
                 }
             }

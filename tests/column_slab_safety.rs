@@ -386,7 +386,7 @@ fn short_slabs_and_extra_frames_do_not_write() {
     // second open after a probe recorded a shorter count, plain and gzip.
     assert_short_stock_count_writes_nothing(&bytes);
     assert_wrapping_count_writes_nothing();
-    assert_a_spreads_flag_writes_nothing();
+    assert_a_displacements_flag_writes_nothing();
 }
 
 fn assert_short_stock_count_writes_nothing(bytes: &[u8]) {
@@ -437,18 +437,18 @@ fn assert_short_stock_count_writes_nothing(bytes: &[u8]) {
     );
 }
 
-/// A lone spreads flag is not this path. `&&` would let that flag through
-/// and paint the coordinates before the section check refused them.
-fn assert_a_spreads_flag_writes_nothing() {
+/// A lone displacements flag is not this path. `&&` would let that flag
+/// through and paint the coordinates before the section check refused them.
+fn assert_a_displacements_flag_writes_nothing() {
     let bytes = stock_frame("Coordinates of Component 1", None).into_bytes();
     let mut positions = vec![MARK; 3];
-    let mut spreads = vec![MARK; 3];
+    let mut displacements = vec![MARK; 3];
     let sections = SectionFlags {
-        spreads: true,
+        displacements: true,
         ..SectionFlags::default()
     };
     let mut slabs = bare(&mut positions);
-    slabs.spreads = Some(&mut spreads);
+    slabs.displacements = Some(&mut displacements);
     assert!(
         paint_stock_reader(
             std::io::Cursor::new(bytes),
@@ -462,9 +462,9 @@ fn assert_a_spreads_flag_writes_nothing() {
     );
     assert!(
         positions.iter().all(|value| *value == MARK),
-        "a spreads flag painted coordinates"
+        "a displacements flag painted coordinates"
     );
-    assert!(spreads.iter().all(|value| *value == MARK));
+    assert!(displacements.iter().all(|value| *value == MARK));
 }
 
 /// `usize::MAX + 5` wraps to 4. Five good rows would write past a 4-atom slab.

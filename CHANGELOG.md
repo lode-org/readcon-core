@@ -1059,6 +1059,12 @@ All notable changes to this project will be documented in this file. See [conven
 - A velocity blank of VT, NBSP, or NEL is streamed with the other blanks.
   Those lines used to miss the stock reader, and the decoded file stayed
   beside the slabs.
+- The same three characters after a finished velocity frame are a tail,
+  not another frame. The stock reader stops there. It does not read the
+  decoded file again to paint the slabs.
+- A declared charges or spreads file is streamed into the slabs. A
+  negative spread is the same `ValidationError` the frame reader raises,
+  and the rest of the file is not held beside the slabs.
 - Positions stored in a dtype other than float64 are converted from the rows
   that were read. The reader does not allocate the declared atom count before
   the first row.
