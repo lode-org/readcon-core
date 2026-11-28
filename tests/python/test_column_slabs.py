@@ -660,7 +660,7 @@ def _section_file(
     return text.encode()
 
 
-def _assert_error_parity(path: Path, cls: type, message: str) -> None:
+def _assert_error_parity(path: Path, cls: type, message: str, frame: int) -> None:
     """Slabs match `read_con` at threads 1, 2, 4, and 8."""
     import readcon
 
@@ -669,13 +669,13 @@ def _assert_error_parity(path: Path, cls: type, message: str) -> None:
         with pytest.raises(cls) as reader:
             readcon.read_con(name, n_threads=threads)
         assert str(reader.value) == message
-        assert reader.value.frame_index == 0
+        assert reader.value.frame_index == frame
         with pytest.raises(cls) as slabs:
             readcon.read_column_slabs(name, n_threads=threads)
         assert type(slabs.value) is type(reader.value)
         assert str(slabs.value) == message
         assert slabs.value.line == reader.value.line
-        assert slabs.value.frame_index == 0
+        assert slabs.value.frame_index == frame
 
 
 def _assert_section_error_parity(tmp_path: Path) -> None:
@@ -753,10 +753,87 @@ def _assert_section_error_parity(tmp_path: Path) -> None:
     for name, (payload, cls, message) in cases.items():
         path = tmp_path / name
         path.write_bytes(payload)
-        _assert_error_parity(path, cls, message)
+        _assert_error_parity(path, cls, message, 0)
         gzip_path = tmp_path / f"{name}.gz"
         gzip_path.write_bytes(gzip.compress(payload, mtime=0))
-        _assert_error_parity(gzip_path, cls, message)
+        _assert_error_parity(gzip_path, cls, message, 0)
+
+
+def _complete_section(section: str | None) -> list[str]:
+    if section == "forces":
+        return ["Cu", "Forces of Component 1", "0.010000 0.020000 0.030000 0 0"]
+    if section == "energies":
+        return ["Cu", "Energies of Component 1", "0.010000 0 0"]
+    return ["Cu", "Velocities of Component 1", "0.010000 0.020000 0.030000 0 0"]
+
+
+def _framed_section(
+    section: str | None,
+    tail: list[str],
+    frame: int,
+    *,
+    final_newline: bool = True,
+) -> bytes:
+    """Frame 0 is the bad section. Frame 1 puts a finished frame in front of it."""
+    bad = _section_file(section, 1, tail, final_newline=final_newline)
+    if frame == 0:
+        return bad
+    return _section_file(section, 1, _complete_section(section)) + bad
+
+
+# Empty force row, empty velocity row, and a declared section that ends on
+# its label. Each one is built at frame 0 and frame 1. The old reader
+# reported IncompleteSection for the empty row and the previous line for
+# the short section.
+_SECTION_ERROR_CASES = (
+    (
+        "forces",
+        ["Cu", "Forces of Component 1", ""],
+        "InvalidVectorLength",
+        "expected 5 values on line, found 0",
+    ),
+    (
+        None,
+        ["Cu", "Velocities of Component 1", ""],
+        "InvalidVectorLength",
+        "expected 5 values on line, found 0",
+    ),
+    (
+        "energies",
+        ["Cu", "Energies of Component 1"],
+        "IncompleteSection",
+        "file ended unexpectedly while reading energies section",
+    ),
+)
+
+
+@pytest.mark.parametrize("frame", [0, 1])
+@pytest.mark.parametrize(
+    ("section", "tail", "exc_name", "message"),
+    _SECTION_ERROR_CASES,
+)
+def test_section_errors_match_read_con(
+    tmp_path: Path,
+    section: str | None,
+    tail: list[str],
+    exc_name: str,
+    message: str,
+    frame: int,
+) -> None:
+    """Empty vector rows and a short declared section match `read_con`."""
+    import gzip
+
+    import readcon
+
+    cls = getattr(readcon, exc_name)
+    label = section or "legacy-vel"
+    payload = _framed_section(section, tail, frame)
+    path = tmp_path / f"{label}-f{frame}.con"
+    path.write_bytes(payload)
+    _assert_error_parity(path, cls, message, frame)
+    gzip_path = tmp_path / f"{label}-f{frame}.con.gz"
+    gzip_path.write_bytes(gzip.compress(payload, mtime=0))
+    _assert_error_parity(gzip_path, cls, message, frame)
 
 
 def _assert_coord_error(path: Path, cls: type, message: str, line: int) -> None:

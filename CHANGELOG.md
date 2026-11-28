@@ -1068,7 +1068,7 @@ All notable changes to this project will be documented in this file. See [conven
 - An empty force or velocity row is `InvalidVectorLength` (expected 5,
   found 0), the same error as an empty coordinate row. A declared
   section that ends at EOF reports the missing line, not the last line
-  that was present.
+  that was present. Both hold on a later frame as well as the first.
 - Positions stored in a dtype other than float64 are converted from the rows
   that were read. The reader does not allocate the declared atom count before
   the first row.
