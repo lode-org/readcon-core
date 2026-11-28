@@ -772,9 +772,10 @@ pub fn paint_stock_reader<R: Read>(
     slabs: &mut Slabs<'_>,
     budget: Option<u64>,
 ) -> Result<Columns, ()> {
-    if sections.forces
-        || sections.energies
-        || sections.charges
+    // Charges and the other scalar sections stay on the frame reader.
+    // Energies and forces are streamed with the coordinates. Buffering
+    // those files holds the text beside the slabs.
+    if sections.charges
         || sections.spins
         || sections.magmoms
         || sections.displacements
@@ -1479,9 +1480,9 @@ fn read_stock_frame<R: Read>(
     pull(lines, scratch)?;
     let meta = scratch.clone();
     append_line(&mut prefix, &mut header_text, &meta, true);
-    if !stock_metadata(&meta) {
+    let Some(plan) = stock_plan(&meta) else {
         return Err(FrameErr::NotStock);
-    }
+    };
     let spec = spec_of(&meta).map_err(|_| FrameErr::NotStock)?;
     for _ in 0..4 {
         pull(lines, scratch)?;
@@ -1600,10 +1601,14 @@ fn read_stock_frame<R: Read>(
     if header_of(header_text.as_bytes()).is_err() {
         return Err(FrameErr::NotStock);
     }
-    let velocities = read_velocity_section(lines, scratch, &counts, spec, dest.as_ref())?;
-    let sections = SectionFlags {
-        velocities,
-        ..SectionFlags::default()
+    let sections = if plan.is_empty() {
+        let velocities = read_velocity_section(lines, scratch, &counts, spec, dest.as_ref())?;
+        SectionFlags {
+            velocities,
+            ..SectionFlags::default()
+        }
+    } else {
+        read_declared_sections(lines, scratch, &counts, spec, &plan, dest.as_ref())?
     };
     Ok(StockFrame {
         n_atoms,
@@ -1725,7 +1730,9 @@ fn read_velocity_section<R: Read>(
             }
             let xyz = match crate::parser::parse_vector_row_at(scratch, 0, spec) {
                 Ok(((xyz, _, _), _)) => xyz,
-                Err(_) => return Err(FrameErr::NotStock),
+                // NotStock would drop the line and the caller would read
+                // the rest of the file into one buffer before reporting it.
+                Err(error) => return Err(section_row_err(error, "velocities")),
             };
             if let Some(dest) = dest {
                 let ptr = dest.velocities.ok_or(FrameErr::NotStock)?;
@@ -1914,14 +1921,161 @@ fn section_label(found: &str, kind: &str, component: usize) -> bool {
 }
 
 fn stock_metadata(line: &[u8]) -> bool {
+    stock_plan(line).is_some()
+}
+
+/// Sections this path can stream, in file order.
+///
+/// `Some([])` is a coordinate file. A legacy velocity block may follow.
+/// `Some([Energies])` is `{"con_spec_version":2,"sections":["energies"]}`
+/// and the same shape for forces and velocities. Any other key, including
+/// `validate` or a charge section, is the frame reader.
+fn stock_plan(line: &[u8]) -> Option<Vec<Declared>> {
     const STOCK_V2: &[u8] = b"{\"con_spec_version\":2}";
     const STOCK_V3: &[u8] =
         b"{\"con_spec_version\":3,\"con_spec_minor\":1,\"units\":{\"length\":\"angstrom\",\"energy\":\"eV\"}}";
     let line = trim_ascii(line);
-    if !line.starts_with(b"{") {
-        return true;
+    if !line.starts_with(b"{") || line == STOCK_V2 || line == STOCK_V3 {
+        return Some(Vec::new());
     }
-    line == STOCK_V2 || line == STOCK_V3
+    let value: serde_json::Value = serde_json::from_slice(line).ok()?;
+    let obj = value.as_object()?;
+    if obj.len() != 2 || obj.get("con_spec_version")?.as_u64()? != 2 {
+        return None;
+    }
+    let listed = obj.get("sections")?.as_array()?;
+    if listed.is_empty() {
+        return None;
+    }
+    let mut plan = Vec::with_capacity(listed.len());
+    for item in listed {
+        plan.push(match item.as_str()? {
+            "energies" => Declared::Energies,
+            "forces" => Declared::Forces,
+            "velocities" => Declared::Velocities,
+            _ => return None,
+        });
+    }
+    Some(plan)
+}
+
+#[derive(Clone, Copy)]
+enum Declared {
+    Energies,
+    Forces,
+    Velocities,
+}
+
+fn section_row_err(error: crate::error::ParseError, section: &str) -> FrameErr {
+    match error {
+        crate::error::ParseError::IncompleteFrame => {
+            FrameErr::Bad(crate::error::ParseError::IncompleteSection(section.into()))
+        }
+        other => FrameErr::Bad(other),
+    }
+}
+
+/// One declared energies, forces, or velocities block, written into `dest`.
+///
+/// The block is a blank line, a symbol, the component label, and one row
+/// per atom. A bad row is that parse error. The caller does not read the
+/// rest of the file to rediscover it.
+fn read_declared_sections<R: Read>(
+    lines: &mut LineIn<R>,
+    scratch: &mut Vec<u8>,
+    counts: &[usize],
+    spec: u32,
+    plan: &[Declared],
+    dest: Option<&FrameDest>,
+) -> Result<SectionFlags, FrameErr> {
+    let mut saw = SectionFlags::default();
+    for kind in plan {
+        read_declared_section(lines, scratch, counts, spec, *kind, dest)?;
+        match kind {
+            Declared::Energies => saw.energies = true,
+            Declared::Forces => saw.forces = true,
+            Declared::Velocities => saw.velocities = true,
+        }
+    }
+    Ok(saw)
+}
+
+fn read_declared_section<R: Read>(
+    lines: &mut LineIn<R>,
+    scratch: &mut Vec<u8>,
+    counts: &[usize],
+    spec: u32,
+    kind: Declared,
+    dest: Option<&FrameDest>,
+) -> Result<(), FrameErr> {
+    let (label, section, vector) = match kind {
+        Declared::Energies => ("Energies", "energies", false),
+        Declared::Forces => ("Forces", "forces", true),
+        Declared::Velocities => ("Velocities", "velocities", true),
+    };
+    match lines.next_line(scratch) {
+        Ok(Some(_)) if matches!(line_kind(scratch), LineKind::Soft) => {}
+        _ => return Err(FrameErr::NotStock),
+    }
+    let Some(total) = counted_atoms(counts) else {
+        return Err(FrameErr::NotStock);
+    };
+    let mut section_atom = 0usize;
+    for (component, count) in counts.iter().enumerate() {
+        let missing = FrameErr::Bad(crate::error::ParseError::IncompleteSection(section.into()));
+        if !matches!(lines.next_line(scratch), Ok(Some(_))) {
+            return Err(missing);
+        }
+        if !matches!(lines.next_line(scratch), Ok(Some(_))) {
+            return Err(FrameErr::Bad(crate::error::ParseError::IncompleteSection(
+                section.into(),
+            )));
+        }
+        let found = line_str(scratch).map_err(|_| FrameErr::NotStock)?;
+        if !section_label(found, label, component) {
+            return Err(FrameErr::NotStock);
+        }
+        if !rows_fit(section_atom, *count, total) {
+            return Err(FrameErr::NotStock);
+        }
+        for _ in 0..*count {
+            if !matches!(lines.next_line(scratch), Ok(Some(_))) {
+                return Err(FrameErr::Bad(crate::error::ParseError::IncompleteSection(
+                    section.into(),
+                )));
+            }
+            if vector {
+                let xyz = match crate::parser::parse_vector_row_at(scratch, 0, spec) {
+                    Ok(((xyz, _, _), _)) => xyz,
+                    Err(error) => return Err(section_row_err(error, section)),
+                };
+                if let Some(dest) = dest {
+                    let ptr = match kind {
+                        Declared::Forces => dest.forces,
+                        Declared::Velocities => dest.velocities,
+                        Declared::Energies => None,
+                    }
+                    .ok_or(FrameErr::NotStock)?;
+                    write_xyz(ptr, section_atom, xyz);
+                }
+            } else {
+                let text = line_str(scratch).map_err(|_| FrameErr::NotStock)?;
+                let value = match crate::parser::parse_scalar_section_row(text, spec) {
+                    Ok((value, _, _)) => value,
+                    Err(error) => return Err(FrameErr::Bad(error)),
+                };
+                if let Some(dest) = dest {
+                    let ptr = dest.energies.ok_or(FrameErr::NotStock)?;
+                    write_scalar(ptr, section_atom, value);
+                }
+            }
+            section_atom += 1;
+        }
+    }
+    if section_atom != total {
+        return Err(FrameErr::NotStock);
+    }
+    Ok(())
 }
 
 /// Parse one standard frame straight into `dest`.

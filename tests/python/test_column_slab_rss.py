@@ -54,7 +54,7 @@ _CHILD = textwrap.dedent(
         else:
             hwm = vmhwm()
             copies = readcon.column_fill_staging_copies()
-            if kind in ("ok", "vel"):
+            if kind in ("ok", "vel", "energy", "force"):
                 positions = np.asarray(got["positions"])
                 assert positions.shape == (n_frames, n_atoms, 3)
                 digest_hash = hashlib.sha256(np.ascontiguousarray(positions).tobytes())
@@ -62,6 +62,14 @@ _CHILD = textwrap.dedent(
                     velocities = np.asarray(got["velocities"])
                     assert velocities.shape == (n_frames, n_atoms, 3)
                     digest_hash.update(np.ascontiguousarray(velocities).tobytes())
+                elif kind == "energy":
+                    energies = np.asarray(got["energies"])
+                    assert energies.shape == (n_frames, n_atoms)
+                    digest_hash.update(np.ascontiguousarray(energies).tobytes())
+                elif kind == "force":
+                    forces = np.asarray(got["forces"])
+                    assert forces.shape == (n_frames, n_atoms, 3)
+                    digest_hash.update(np.ascontiguousarray(forces).tobytes())
                 digest = digest_hash.hexdigest()
     elif mode == "con":
         try:
@@ -72,7 +80,7 @@ _CHILD = textwrap.dedent(
             exc_message = str(exc)
         else:
             hwm = vmhwm()
-            if kind in ("ok", "vel"):
+            if kind in ("ok", "vel", "energy", "force"):
                 assert len(frames) == n_frames
                 digest_hash = hashlib.sha256()
                 for frame in frames:
@@ -85,6 +93,16 @@ _CHILD = textwrap.dedent(
                             np.asarray(frame.vel), dtype=np.float64
                         )
                         digest_hash.update(vel.tobytes())
+                    elif kind == "energy":
+                        energy = np.ascontiguousarray(
+                            np.asarray(frame.energies_array()), dtype=np.float64
+                        )
+                        digest_hash.update(energy.tobytes())
+                    elif kind == "force":
+                        force = np.ascontiguousarray(
+                            np.asarray(frame.forces_array()), dtype=np.float64
+                        )
+                        digest_hash.update(force.tobytes())
                 digest = digest_hash.hexdigest()
     else:
         raise SystemExit(mode)
@@ -118,6 +136,58 @@ def _write_velocities(path: Path, n_atoms: int) -> None:
             handle.write(f"{atom * 1e-5:.6f} 0.500000 -0.250000 0 {atom}\n")
         handle.write("\nCu\nVelocities of Component 1\n")
         for atom in range(n_atoms):
+            handle.write(f"0.010000 -0.020000 0.030000 0 {atom}\n")
+
+
+def _write_declared_section(path: Path, n_atoms: int, section: str) -> None:
+    """One frame whose metadata names `energies` or `forces`."""
+    label = "Energies" if section == "energies" else "Forces"
+    header = (
+        "large\n"
+        f'{{"con_spec_version":2,"sections":["{section}"]}}\n'
+        "40.0 40.0 40.0\n"
+        "90.0 90.0 90.0\n"
+        "0 0\n"
+        "0 0 0\n"
+        "1\n"
+        f"{n_atoms}\n"
+        "63.546\n"
+        "Cu\n"
+        "Coordinates of Component 1\n"
+    )
+    with path.open("w", encoding="ascii", newline="\n") as handle:
+        handle.write(header)
+        for atom in range(n_atoms):
+            handle.write(f"{atom * 1e-5:.6f} 0.500000 -0.250000 0 {atom}\n")
+        handle.write(f"\nCu\n{label} of Component 1\n")
+        for atom in range(n_atoms):
+            if section == "energies":
+                handle.write(f"{atom * 1e-4:.6f} 0 {atom}\n")
+            else:
+                handle.write(f"0.010000 -0.020000 0.030000 0 {atom}\n")
+
+
+def _write_bad_velocity(path: Path, n_atoms: int) -> None:
+    """One wide velocity frame. The first velocity row does not parse."""
+    header = (
+        "large\n"
+        '{"con_spec_version":2}\n'
+        "40.0 40.0 40.0\n"
+        "90.0 90.0 90.0\n"
+        "0 0\n"
+        "0 0 0\n"
+        "1\n"
+        f"{n_atoms}\n"
+        "63.546\n"
+        "Cu\n"
+        "Coordinates of Component 1\n"
+    )
+    with path.open("w", encoding="ascii", newline="\n") as handle:
+        handle.write(header)
+        for atom in range(n_atoms):
+            handle.write(f"{atom * 1e-5:.6f} 0.500000 -0.250000 0 {atom}\n")
+        handle.write("\nCu\nVelocities of Component 1\nbad\n")
+        for atom in range(1, n_atoms):
             handle.write(f"0.010000 -0.020000 0.030000 0 {atom}\n")
 
 
@@ -189,7 +259,7 @@ def _pair(
     con_hwm, con_hash, _, con_type, con_message = _measure(
         path, "con", threads, n_frames, n_atoms, kind
     )
-    if kind in ("ok", "vel"):
+    if kind in ("ok", "vel", "energy", "force"):
         assert slab_hash == con_hash, (threads, path.name)
         assert copies == 0, (threads, copies, path.name)
         assert slab_type == "" and con_type == ""
@@ -234,3 +304,16 @@ def test_column_slab_rss_stays_within_read_con(tmp_path: Path) -> None:
     for count in (1, 4):
         _pair(vel, count, 1, 1_000_000, kind="vel", margin_kb=0)
         _pair(vel_gz, count, 1, 1_000_000, kind="vel", margin_kb=0)
+    energy = tmp_path / "wide-energy.con"
+    _write_declared_section(energy, 1_000_000, "energies")
+    energy_gz = tmp_path / "wide-energy.con.gz"
+    energy_gz.write_bytes(gzip.compress(energy.read_bytes(), mtime=0))
+    forces = tmp_path / "wide-forces.con"
+    _write_declared_section(forces, 1_000_000, "forces")
+    bad_vel = tmp_path / "wide-vel-bad.con"
+    _write_bad_velocity(bad_vel, 1_000_000)
+    for count in (1, 4):
+        _pair(energy, count, 1, 1_000_000, kind="energy", margin_kb=0)
+        _pair(energy_gz, count, 1, 1_000_000, kind="energy", margin_kb=0)
+        _pair(forces, count, 1, 1_000_000, kind="force", margin_kb=0)
+        _pair(bad_vel, count, 1, 1_000_000, kind="err", margin_kb=0)

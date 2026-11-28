@@ -1053,6 +1053,9 @@ All notable changes to this project will be documented in this file. See [conven
   later count used to wrap, and a caller that passed the wrapped total
   wrote past the allocation. `read_con` still reports the parse error for
   that row.
+- A declared energies or forces file is streamed into the slabs. The
+  text is not kept beside them. A velocity row that does not parse is
+  that parse error, and the rest of the file is not read into one buffer.
 - Positions stored in a dtype other than float64 are converted from the rows
   that were read. The reader does not allocate the declared atom count before
   the first row.
