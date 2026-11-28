@@ -1077,6 +1077,10 @@ All notable changes to this project will be documented in this file. See [conven
 - A single coordinate frame under 700 KiB is filled from the frame
   reader's row parser. The column scanner is not entered, so a frame of
   a few thousand atoms stays at or under `read_con`.
+- An Energies block after coordinates, with no `sections` list, is
+  `IncompleteSection` on the label line. The rows after that label are
+  not read. Reading them used to keep about 26 MB over `read_con` at
+  1_000_000 atoms.
 - Positions stored in a dtype other than float64 are converted from the rows
   that were read. The reader does not allocate the declared atom count before
   the first row.

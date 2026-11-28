@@ -41,17 +41,24 @@ _CHILD = textwrap.dedent(
         raise SystemExit("VmHWM missing")
 
     digest = ""
-    exc_type = ""
-    exc_message = ""
     copies = 0
     inplace = 0
+    caught = {"type": "", "message": "", "line": "", "frame": ""}
+
+    def note_exc(err) -> None:
+        caught["type"] = type(err).__name__
+        caught["message"] = str(err)
+        line = getattr(err, "line", None)
+        frame = getattr(err, "frame_index", None)
+        caught["line"] = "" if line is None else str(line)
+        caught["frame"] = "" if frame is None else str(frame)
+
     if mode == "slabs":
         try:
             got = readcon.read_column_slabs(path, n_threads=threads)
         except Exception as exc:
             hwm = vmhwm()
-            exc_type = type(exc).__name__
-            exc_message = str(exc)
+            note_exc(exc)
         else:
             hwm = vmhwm()
             copies = readcon.column_fill_staging_copies()
@@ -86,8 +93,7 @@ _CHILD = textwrap.dedent(
             frames = readcon.read_con(path, n_threads=threads)
         except Exception as exc:
             hwm = vmhwm()
-            exc_type = type(exc).__name__
-            exc_message = str(exc)
+            note_exc(exc)
         else:
             hwm = vmhwm()
             if kind in ("ok", "vel", "energy", "force", "charge", "spread"):
@@ -129,9 +135,11 @@ _CHILD = textwrap.dedent(
     print(hwm)
     print(digest)
     print(copies)
-    print(exc_type)
-    print(exc_message)
+    print(caught["type"])
+    print(caught["message"])
     print(inplace)
+    print(caught["line"])
+    print(caught["frame"])
     """
 )
 
@@ -266,6 +274,35 @@ def _write_coords(
                     )
 
 
+def _write_undeclared_energies(path: Path, n_atoms: int) -> None:
+    """Coordinates, then an Energies block, with no sections list.
+
+    The metadata is ``{"con_spec_version":2}``. The frame reader reports
+    `IncompleteSection` on the Energies label and does not read the rows.
+    Buffering the file reads those rows.
+    """
+    header = (
+        "large\n"
+        '{"con_spec_version":2}\n'
+        "40.0 40.0 40.0\n"
+        "90.0 90.0 90.0\n"
+        "0 0\n"
+        "0 0 0\n"
+        "1\n"
+        f"{n_atoms}\n"
+        "63.546\n"
+        "Cu\n"
+        "Coordinates of Component 1\n"
+    )
+    with path.open("w", encoding="ascii", newline="\n") as handle:
+        handle.write(header)
+        for atom in range(n_atoms):
+            handle.write(f"{atom * 1e-5:.6f} 0.500000 -0.250000 0 {atom}\n")
+        handle.write("\nCu\nEnergies of Component 1\n")
+        for atom in range(n_atoms):
+            handle.write(f"{atom * 1e-4:.6f} 0 {atom}\n")
+
+
 def _measure(
     path: Path, mode: str, threads: int, n_frames: int, n_atoms: int, kind: str
 ) -> tuple[int, str, int, str, str]:
@@ -287,8 +324,17 @@ def _measure(
     )
     assert proc.returncode == 0, proc.stderr
     lines = proc.stdout.splitlines()
-    hwm, digest, copies, exc_type, exc_message, inplace = lines
-    return int(hwm), digest, int(copies), exc_type, exc_message, int(inplace)
+    hwm, digest, copies, exc_type, exc_message, inplace, exc_line, exc_frame = lines
+    return (
+        int(hwm),
+        digest,
+        int(copies),
+        exc_type,
+        exc_message,
+        int(inplace),
+        exc_line,
+        exc_frame,
+    )
 
 
 def _pair(
@@ -300,11 +346,20 @@ def _pair(
     kind: str,
     margin_kb: int,
     expect_inplace: bool | None = None,
+    expect_line: int | None = None,
+    expect_frame: int | None = None,
 ) -> None:
-    slab_hwm, slab_hash, copies, slab_type, slab_message, inplace = _measure(
-        path, "slabs", threads, n_frames, n_atoms, kind
-    )
-    con_hwm, con_hash, _, con_type, con_message, _ = _measure(
+    (
+        slab_hwm,
+        slab_hash,
+        copies,
+        slab_type,
+        slab_message,
+        inplace,
+        slab_line,
+        slab_frame,
+    ) = _measure(path, "slabs", threads, n_frames, n_atoms, kind)
+    con_hwm, con_hash, _, con_type, con_message, _, con_line, con_frame = _measure(
         path, "con", threads, n_frames, n_atoms, kind
     )
     if kind in ("ok", "vel", "energy", "force", "charge", "spread"):
@@ -317,6 +372,16 @@ def _pair(
         assert slab_type == con_type, (slab_type, con_type, threads, path.name)
         assert slab_message == con_message
         assert slab_type != ""
+        assert slab_line == con_line, (slab_line, con_line, threads, path.name)
+        assert slab_frame == con_frame, (slab_frame, con_frame, threads, path.name)
+        if expect_line is not None:
+            assert slab_line == str(expect_line), (slab_line, expect_line, path.name)
+        if expect_frame is not None:
+            assert slab_frame == str(expect_frame), (
+                slab_frame,
+                expect_frame,
+                path.name,
+            )
     assert slab_hwm + margin_kb <= con_hwm, (
         threads,
         slab_hwm,
@@ -505,3 +570,22 @@ def test_column_slab_rss_stays_within_read_con(tmp_path: Path) -> None:
         _pair(charges_gz, count, 1, 1_000_000, kind="charge", margin_kb=0)
         _pair(spreads, count, 1, 1_000_000, kind="spread", margin_kb=0)
         _pair(spreads_gz, count, 1, 1_000_000, kind="spread", margin_kb=0)
+    # No sections list, then an Energies block. The label is not
+    # velocities. Reading the energy rows after that label keeps the
+    # file beside the parse. The error is the label line.
+    undeclared = tmp_path / "undeclared-energy.con"
+    _write_undeclared_energies(undeclared, 1_000_000)
+    undeclared_gz = tmp_path / "undeclared-energy.con.gz"
+    undeclared_gz.write_bytes(gzip.compress(undeclared.read_bytes(), mtime=0))
+    for count in (1, 4):
+        for path in (undeclared, undeclared_gz):
+            _pair(
+                path,
+                count,
+                1,
+                1_000_000,
+                kind="err",
+                margin_kb=0,
+                expect_line=1_000_014,
+                expect_frame=0,
+            )

@@ -1835,6 +1835,14 @@ fn read_velocity_section<R: Read>(
         }
         let label = line_str(scratch).map_err(|_| FrameErr::NotStock)?;
         if !section_label(label, "Velocities", component) {
+            // A component label that is not velocities is the same
+            // `IncompleteSection` the frame reader reports. `NotStock`
+            // would read every following row into one buffer first.
+            if crate::parser::line_has_component_label(label) {
+                return Err(FrameErr::Bad(crate::error::ParseError::IncompleteSection(
+                    "velocities".into(),
+                )));
+            }
             return Err(FrameErr::NotStock);
         }
         if !rows_fit(section_atom, *count, total) {
