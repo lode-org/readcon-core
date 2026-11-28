@@ -245,6 +245,145 @@ def test_an_empty_file_names_the_path(tmp_path: Path) -> None:
         readcon.read_column_slabs(str(path))
 
 
+def _assert_same_reader_error(
+    path: Path,
+    exc_type: type,
+    message: str,
+    line: int,
+    frame: int,
+) -> None:
+    import readcon
+
+    name = str(path)
+    with pytest.raises(exc_type) as reader:
+        readcon.read_con(name)
+    assert str(reader.value) == message
+    assert reader.value.line == line
+    assert reader.value.frame_index == frame
+    for threads in (1, 4):
+        with pytest.raises(exc_type) as slabs:
+            readcon.read_column_slabs(name, n_threads=threads)
+        assert type(slabs.value) is type(reader.value)
+        assert str(slabs.value) == message
+        assert slabs.value.line == line
+        assert slabs.value.frame_index == frame
+
+
+def test_missing_column_slab_path_is_oserror(tmp_path: Path) -> None:
+    import readcon
+
+    path = tmp_path / "missing" / "no-such.con"
+    with pytest.raises(OSError) as reader:
+        readcon.read_con(str(path))
+    assert not isinstance(reader.value, readcon.ConError)
+    assert str(reader.value) == "No such file or directory (os error 2)"
+    for threads in (1, 4):
+        with pytest.raises(OSError) as slabs:
+            readcon.read_column_slabs(str(path), n_threads=threads)
+        assert type(slabs.value) is type(reader.value)
+        assert str(slabs.value) == str(reader.value)
+        assert not isinstance(slabs.value, readcon.ConError)
+
+
+def test_vertical_tab_tail_keeps_incomplete_header(tmp_path: Path) -> None:
+    import readcon
+
+    frame = (
+        "seed\n"
+        '{"con_spec_version":2}\n'
+        "1.0 1.0 1.0\n"
+        "90 90 90\n"
+        "0 0\n"
+        "0 0 0\n"
+        "1\n"
+        "1\n"
+        "1.0\n"
+        "H\n"
+        "Coordinates of Component 1\n"
+        "0.1 -0.2 0.3 0 0\n"
+    ).encode()
+    assert len(frame) == 113
+    raw = frame + b"\n\x0b"
+    assert len(raw) == 115
+    assert raw.endswith(b"\x0a\x0b")
+    path = tmp_path / "tail.con"
+    path.write_bytes(raw)
+    _assert_same_reader_error(
+        path,
+        readcon.IncompleteHeader,
+        "file ended unexpectedly while parsing frame header",
+        15,
+        1,
+    )
+
+
+def _zero_atom_tail(line_8: bytes, line_9: bytes) -> bytes:
+    raw = (VALID / "zero_atom.con").read_bytes()
+    suffix = b"\n0\n\n\n"
+    assert raw.endswith(suffix)
+    return raw[: -len(suffix)] + b"\n0\n" + line_8 + b"\n" + line_9 + b"\n"
+
+
+def test_zero_atom_tail_keeps_invalid_count(tmp_path: Path) -> None:
+    import readcon
+
+    message = "invalid count: a zero-atom frame requires whitespace-only lines 8 and 9"
+    cases = (
+        (b"TOKEN", b"", 8),
+        (b"", b"TOKEN", 9),
+    )
+    for line_8, line_9, line in cases:
+        path = tmp_path / f"zero-{line}.con"
+        path.write_bytes(_zero_atom_tail(line_8, line_9))
+        _assert_same_reader_error(path, readcon.InvalidCount, message, line, 0)
+
+
+def _persistent_frame(atom_id: int) -> str:
+    return (
+        "seed\n"
+        '{"con_spec_version":4,"units":{"length":"angstrom","energy":"eV"},'
+        '"sections":[],"ids_persistent":true}\n'
+        "1.0 1.0 1.0\n"
+        "90 90 90\n"
+        "0 0\n"
+        "0 0 0\n"
+        "1\n"
+        "1\n"
+        "1.0\n"
+        "H\n"
+        "Coordinates of Component 1\n"
+        f"0.0 0.0 0.0 0 {atom_id}\n"
+    )
+
+
+def test_persistent_id_mismatch_keeps_validation_error(tmp_path: Path) -> None:
+    import readcon
+
+    path = tmp_path / "persist.con"
+    path.write_text(_persistent_frame(1) + _persistent_frame(2), encoding="utf-8")
+    _assert_same_reader_error(
+        path,
+        readcon.ValidationError,
+        "CON validation failed: ids_persistent requires the same ids in every frame",
+        24,
+        1,
+    )
+
+
+def test_non_utf8_column_slab_keeps_validation_error(tmp_path: Path) -> None:
+    import readcon
+
+    path = tmp_path / "bad.con"
+    path.write_bytes(b"\xff" * (64 * 1024))
+    _assert_same_reader_error(
+        path,
+        readcon.ValidationError,
+        "CON validation failed: invalid UTF-8",
+        1,
+        0,
+    )
+
+
 def test_repeated_frames_match_full_frames(tmp_path: Path) -> None:
     text = (CORPUS / "tiny_cuh2.con").read_text(encoding="utf-8")
     path = tmp_path / "four.con"

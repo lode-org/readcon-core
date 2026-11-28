@@ -5359,7 +5359,9 @@ fn read_positions(
 /// are empty and match `columns()`. Masses are the parsed values
 /// `columns()` reports, including a float32 mass of `0.1`. `symbols` is
 /// a list of per-frame lists. `n_threads` below 2 stays on this thread.
-/// A file with no frames raises `ValueError`.
+/// A file with no frames raises `ValueError`. A missing path is
+/// `OSError`, the same error `read_con` raises. A parse error keeps
+/// that reader's class, message, line, and frame.
 #[pyfunction]
 #[pyo3(signature = (path, n_threads=None))]
 fn read_column_slabs(py: Python<'_>, path: &str, n_threads: Option<usize>) -> PyResult<Py<PyDict>> {
@@ -5367,7 +5369,7 @@ fn read_column_slabs(py: Python<'_>, path: &str, n_threads: Option<usize>) -> Py
     let threads = n_threads.unwrap_or(1);
     let packed = py
         .detach(move || column_slabs_from_path(Path::new(&path_owned), threads))
-        .map_err(PyValueError::new_err)?;
+        .map_err(slab_fail_to_py)?;
     let dict = PyDict::new(py);
     dict.set_item("n_frames", packed.n_frames)?;
     dict.set_item("n_atoms", packed.n_atoms)?;
@@ -5466,21 +5468,73 @@ struct ColumnSlabPack {
     symbols: Vec<String>,
 }
 
-fn column_slabs_from_path(path: &Path, threads: usize) -> Result<ColumnSlabPack, String> {
-    let mut src = crate::compression::open_decoded(path)
-        .map_err(|_| format!("column layout failed for {}", path.display()))?;
+/// A column-slab failure at the Python boundary.
+///
+/// Opening the path uses the same split as `read_con`: an I/O error is
+/// `OSError`, and a located parse error keeps its class. A layout or
+/// fill that one serial frame iterator also rejects uses that error.
+/// A file the iterator accepts stays a `ValueError`.
+enum SlabFail {
+    Reader(CountFail),
+    Message(String),
+}
+
+fn slab_fail_to_py(err: SlabFail) -> PyErr {
+    match err {
+        SlabFail::Reader(fail) => count_fail_to_py(fail),
+        SlabFail::Message(message) => PyValueError::new_err(message),
+    }
+}
+
+fn boxed_reader_fail(err: Box<dyn std::error::Error>) -> SlabFail {
+    SlabFail::Reader(box_to_count_fail(err))
+}
+
+/// The first error one serial `ConFrameIterator` reports for `bytes`.
+///
+/// `read_con` stores this line and frame for the same buffer. A file
+/// the iterator accepts has no such error.
+fn first_located_error(bytes: &[u8]) -> Option<crate::error::LocatedParseError> {
+    let mut iter = crate::iterators::ConFrameIterator::from_bytes(bytes);
+    while let Some(item) = iter.next() {
+        if let Err(error) = item {
+            let line = iter.error_line(&error);
+            return Some(crate::error::LocatedParseError::new(
+                error,
+                line,
+                iter.frame_index(),
+            ));
+        }
+    }
+    None
+}
+
+fn reader_or_message(bytes: &[u8], message: String) -> SlabFail {
+    match first_located_error(bytes) {
+        Some(located) => SlabFail::Reader(count_fail_located(&located)),
+        None => SlabFail::Message(message),
+    }
+}
+
+fn column_slabs_from_path(path: &Path, threads: usize) -> Result<ColumnSlabPack, SlabFail> {
+    let shown = path.display().to_string();
+    let mut src = crate::compression::open_decoded(path).map_err(boxed_reader_fail)?;
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut src, &mut bytes)
-        .map_err(|_| format!("column layout failed for {}", path.display()))?;
+        .map_err(|err| boxed_reader_fail(Box::new(err)))?;
     if bytes.is_empty() {
-        return Err(format!("column slabs: {} has no frames", path.display()));
+        return Err(SlabFail::Message(format!(
+            "column slabs: {shown} has no frames"
+        )));
     }
     let layout = crate::column_read::layout_bytes(&bytes)
-        .map_err(|_| format!("column layout failed for {}", path.display()))?;
+        .map_err(|_| reader_or_message(&bytes, format!("column layout failed for {shown}")))?;
     // A zero-atom frame is rectangular. `columns()` returns empty slabs
     // for it. Only a file that yielded no frames is empty.
     if layout.n_frames == 0 {
-        return Err(format!("column slabs: {} has no frames", path.display()));
+        return Err(SlabFail::Message(format!(
+            "column slabs: {shown} has no frames"
+        )));
     }
     let n3 = layout
         .n_frames
@@ -5527,7 +5581,7 @@ fn column_slabs_from_path(path: &Path, threads: usize) -> Result<ColumnSlabPack,
             slabs,
         )
     }
-    .map_err(|_| format!("column fill failed for {}", path.display()))?;
+    .map_err(|_| reader_or_message(&bytes, format!("column fill failed for {shown}")))?;
     let mut masses = Vec::with_capacity(layout.n_frames * layout.n_atoms);
     let mut cell = Vec::with_capacity(layout.n_frames * 6);
     let mut fixed = Vec::with_capacity(layout.n_frames * layout.n_atoms * 3);
@@ -5538,7 +5592,7 @@ fn column_slabs_from_path(path: &Path, threads: usize) -> Result<ColumnSlabPack,
         let header = &columns.headers[columns.header_index[frame] as usize];
         let mut frame_masses = Vec::with_capacity(layout.n_atoms);
         if header.natms_per_type.len() != header.masses_per_type.len() {
-            return Err(format!("column fill failed for {}", path.display()));
+            return Err(SlabFail::Message(format!("column fill failed for {shown}")));
         }
         for (&count, &mass) in header
             .natms_per_type
@@ -5548,7 +5602,7 @@ fn column_slabs_from_path(path: &Path, threads: usize) -> Result<ColumnSlabPack,
             frame_masses.extend(std::iter::repeat_n(mass, count));
         }
         if frame_masses.len() != layout.n_atoms {
-            return Err(format!("column fill failed for {}", path.display()));
+            return Err(SlabFail::Message(format!("column fill failed for {shown}")));
         }
         masses.extend(frame_masses);
         cell.extend_from_slice(&header.boxl);
