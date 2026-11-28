@@ -1069,6 +1069,11 @@ All notable changes to this project will be documented in this file. See [conven
   found 0), the same error as an empty coordinate row. A declared
   section that ends at EOF reports the missing line, not the last line
   that was present. Both hold on a later frame as well as the first.
+- One plain coordinate frame is streamed, and its ids and fixed flags are
+  written into the output columns. Holding the text and a parsed frame, or
+  a separate id column, sat about 30 MB over `read_con` at 40_000 atoms and
+  about 45 MB at 99_999, and a few MB over at 100_000 and 120_000. A file
+  of more than one frame under 100_000 atoms still fills in place.
 - Positions stored in a dtype other than float64 are converted from the rows
   that were read. The reader does not allocate the declared atom count before
   the first row.

@@ -5363,8 +5363,9 @@ fn column_fill_staging_copies() -> usize {
 
 /// Plain in-place stock fills made by the last `read_column_slabs` call.
 ///
-/// A plain stock file under 100_000 atoms reports 1. A compressed file
-/// and a larger frame report 0.
+/// A plain stock file of more than one frame under 100_000 atoms reports
+/// 1. A single frame is streamed, and a compressed file or a larger frame
+/// reports 0.
 #[pyfunction]
 fn column_plain_inplace_fills() -> usize {
     crate::column_read::column_plain_inplace_fills()
@@ -5376,6 +5377,16 @@ fn column_plain_inplace_fills() -> usize {
 #[pyfunction]
 fn column_slab_threads() -> usize {
     crate::column_read::column_slab_threads()
+}
+
+fn cap_for<T>(count: usize) -> usize {
+    crate::column_read::singleton_count(count, std::mem::size_of::<T>())
+}
+
+fn sized_column<T: Clone>(count: usize, zero: T) -> Vec<T> {
+    let mut values = Vec::with_capacity(cap_for::<T>(count));
+    values.resize(count, zero);
+    values
 }
 
 /// Rectangular CON columns, painted into slabs.
@@ -5481,6 +5492,20 @@ fn read_column_slabs(py: Python<'_>, path: &str, n_threads: Option<usize>) -> Py
         .map(|symbol| PyString::intern(py, symbol).into_any().unbind())
         .collect();
     let symbols = PyList::empty(py);
+    if packed.n_frames == 1 && !packed.runs.is_empty() {
+        let row = PyList::empty(py);
+        for &(index, count) in &packed.runs {
+            let symbol = interned.get(index as usize).ok_or_else(|| {
+                PyValueError::new_err("column slabs: symbol index is out of range")
+            })?;
+            for _ in 0..count {
+                row.append(symbol.clone_ref(py))?;
+            }
+        }
+        symbols.append(row)?;
+        dict.set_item("symbols", symbols)?;
+        return Ok(dict.unbind());
+    }
     let row_of = |start: usize| -> PyResult<Bound<'_, PyList>> {
         let row = PyList::empty(py);
         let end = start + packed.n_atoms;
@@ -5531,6 +5556,8 @@ struct ColumnSlabPack {
     /// One entry per atom. Length `n_atoms` when `symbols_shared`.
     symbol_index: Vec<u32>,
     symbols_shared: bool,
+    /// Component runs `(symbol index, count)` when `symbol_index` is empty.
+    runs: Vec<(u32, usize)>,
 }
 
 /// A column-slab failure at the Python boundary.
@@ -5602,6 +5629,7 @@ fn empty_slab_pack() -> ColumnSlabPack {
         symbols: Vec::new(),
         symbol_index: Vec::new(),
         symbols_shared: true,
+        runs: Vec::new(),
     }
 }
 
@@ -5775,14 +5803,16 @@ fn buffered_compressed(
     }
 }
 
-/// Plain files at the RSS size go through [`fill_bytes_in_place`].
+/// Several plain frames under the atom cutoff go through [`fill_bytes_in_place`].
 ///
-/// A million-atom frame does not: its text is larger than the margin under
-/// `read_con`. Gzip is streamed so the decoded bytes are not one buffer.
-/// `100_000` is between the 40_000-atom plain file and the 1_000_000-atom
-/// frame.
-fn plain_inplace_stock(path: &Path, n_atoms: usize) -> bool {
-    n_atoms < 100_000 && matches!(path_is_compressed(path), Ok(false))
+/// A single frame does not. Holding its text and a parsed frame costs about
+/// 30 MB over `read_con` at 40_000 atoms and about 45 MB at 99_999. The
+/// streaming reader stays at or under `read_con` for that one frame. A
+/// million-atom frame is streamed too. Gzip is streamed so the decoded
+/// bytes are not one buffer. `100_000` is between the 40_000-atom plain
+/// file and the 1_000_000-atom frame.
+fn plain_inplace_stock(path: &Path, n_atoms: usize, n_frames: usize) -> bool {
+    n_frames > 1 && n_atoms < 100_000 && matches!(path_is_compressed(path), Ok(false))
 }
 
 fn paint_plain_inplace(
@@ -5881,8 +5911,11 @@ fn paint_compressed_stock(
     sections: crate::column_read::SectionFlags,
     budget: Option<u64>,
 ) -> Result<ColumnSlabPack, SlabFail> {
-    if plain_inplace_stock(path, n_atoms) {
+    if plain_inplace_stock(path, n_atoms, n_frames) {
         return paint_plain_inplace(path, threads, shown, n_frames, n_atoms, sections);
+    }
+    if n_frames == 1 && coordinate_only(sections) {
+        return paint_one_coordinate(path, shown, n_atoms, sections, budget);
     }
     let n3 = n_frames.saturating_mul(n_atoms).saturating_mul(3);
     let n1 = n_frames.saturating_mul(n_atoms);
@@ -5938,6 +5971,134 @@ fn paint_compressed_stock(
         },
         shown,
     )
+}
+
+fn coordinate_only(sections: crate::column_read::SectionFlags) -> bool {
+    !sections.velocities
+        && !sections.forces
+        && !sections.energies
+        && !sections.charges
+        && !sections.spins
+        && !sections.magmoms
+        && !sections.displacements
+        && !sections.spreads
+}
+
+/// One coordinate frame, written into the slabs the caller keeps.
+///
+/// A separate flags column, id column, and symbol index each fall in the
+/// size mimalloc keeps on a 4 MiB page. Touching that page faults a
+/// transparent huge page, and a 40_000-atom frame then sits a few MB over
+/// `read_con`. The ids and fixed values go straight into the output, and
+/// the symbol list is the type runs.
+fn paint_one_coordinate(
+    path: &Path,
+    shown: &str,
+    n_atoms: usize,
+    sections: crate::column_read::SectionFlags,
+    budget: Option<u64>,
+) -> Result<ColumnSlabPack, SlabFail> {
+    let n3 = n_atoms.saturating_mul(3);
+    let mut positions = vec![0.0; n3];
+    let mut fixed = sized_column(n3, 0.0);
+    let mut ids = sized_column(n_atoms, 0u64);
+    let mut masses = Vec::with_capacity(cap_for::<f64>(n_atoms));
+    let mut atomic_numbers = Vec::with_capacity(cap_for::<u64>(n_atoms));
+    let mismatch = || {
+        SlabFail::Message(format!(
+            "column fill failed for {shown}: stock paint did not match the scan"
+        ))
+    };
+    let identity = {
+        let mut src = open_slab_reader(path)?;
+        let mut slabs = crate::column_read::Slabs {
+            positions: &mut positions,
+            velocities: None,
+            forces: None,
+            energies: None,
+            charges: None,
+            spins: None,
+            magmoms: None,
+            displacements: None,
+            spreads: None,
+        };
+        let identity = crate::column_read::paint_direct_frame(
+            &mut src, n_atoms, sections, &mut slabs, &mut ids, &mut fixed, budget,
+        )
+        .map_err(|_| mismatch())?;
+        drop(src);
+        identity
+    };
+    if identity.header.natms_per_type.len() != identity.header.masses_per_type.len() {
+        return Err(SlabFail::Message(format!(
+            "column fill failed for {shown}: header type counts do not match masses"
+        )));
+    }
+    for (&count, &mass) in identity
+        .header
+        .natms_per_type
+        .iter()
+        .zip(identity.header.masses_per_type.iter())
+    {
+        masses.extend(std::iter::repeat_n(mass, count));
+    }
+    if masses.len() != n_atoms {
+        return Err(SlabFail::Message(format!(
+            "column fill failed for {shown}: masses do not match the atom count"
+        )));
+    }
+    let mut written = 0usize;
+    for &(index, count) in &identity.runs {
+        let symbol = identity.symbols.get(index as usize).ok_or_else(|| {
+            SlabFail::Message(format!(
+                "column fill failed for {shown}: symbol index is out of range"
+            ))
+        })?;
+        let number = crate::helpers::symbol_to_atomic_number(symbol.as_ref());
+        let end = written.saturating_add(count);
+        if end > n_atoms {
+            return Err(SlabFail::Message(format!(
+                "column fill failed for {shown}: symbol runs exceed the atom count"
+            )));
+        }
+        atomic_numbers.extend(std::iter::repeat_n(number, count));
+        written = end;
+    }
+    if written != n_atoms {
+        return Err(SlabFail::Message(format!(
+            "column fill failed for {shown}: symbol runs do not match the atom count"
+        )));
+    }
+    let mut cell = Vec::with_capacity(6);
+    cell.extend_from_slice(&identity.header.boxl);
+    cell.extend_from_slice(&identity.header.angles);
+    let symbols = identity
+        .symbols
+        .iter()
+        .map(|symbol| symbol.as_ref().to_string())
+        .collect();
+    Ok(ColumnSlabPack {
+        n_frames: 1,
+        n_atoms,
+        positions,
+        velocities: None,
+        forces: None,
+        energies: None,
+        charges: None,
+        spins: None,
+        magmoms: None,
+        displacements: None,
+        spreads: None,
+        masses,
+        fixed,
+        cell,
+        ids,
+        atomic_numbers,
+        symbols,
+        symbol_index: Vec::new(),
+        symbols_shared: true,
+        runs: identity.runs,
+    })
 }
 
 type SectionColumns = (
@@ -6074,11 +6235,11 @@ fn finish_pack(painted: PaintedPack, shown: &str) -> Result<ColumnSlabPack, Slab
     }
     let n3 = n_frames.saturating_mul(n_atoms).saturating_mul(3);
     let n1 = n_frames.saturating_mul(n_atoms);
-    let mut masses = Vec::with_capacity(n1);
+    let mut masses = Vec::with_capacity(cap_for::<f64>(n1));
     let mut cell = Vec::with_capacity(n_frames.saturating_mul(6));
-    let mut fixed = Vec::with_capacity(n3);
-    let mut ids = Vec::with_capacity(n1);
-    let mut atomic_numbers = Vec::with_capacity(n1);
+    let mut fixed = Vec::with_capacity(cap_for::<f64>(n3));
+    let mut ids = Vec::with_capacity(cap_for::<u64>(n1));
+    let mut atomic_numbers = Vec::with_capacity(cap_for::<u64>(n1));
     for frame in 0..n_frames {
         let header_at = columns.header_index[frame] as usize;
         let (boxl, angles, frame_masses) = {
@@ -6092,7 +6253,7 @@ fn finish_pack(painted: PaintedPack, shown: &str) -> Result<ColumnSlabPack, Slab
                     "column fill failed for {shown}: header type counts do not match masses"
                 )));
             }
-            let mut frame_masses = Vec::with_capacity(n_atoms);
+            let mut frame_masses = Vec::with_capacity(cap_for::<f64>(n_atoms));
             for (&count, &mass) in header
                 .natms_per_type
                 .iter()
@@ -6145,6 +6306,7 @@ fn finish_pack(painted: PaintedPack, shown: &str) -> Result<ColumnSlabPack, Slab
         symbols,
         symbol_index: columns.sym_index,
         symbols_shared,
+        runs: Vec::new(),
     })
 }
 

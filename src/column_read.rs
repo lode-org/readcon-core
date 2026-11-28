@@ -63,9 +63,9 @@ pub fn reset_column_fill_staging_copies() {
 
 /// Plain in-place stock fills since the last reset.
 ///
-/// `read_column_slabs` resets this on entry. A plain stock file under
-/// 100_000 atoms increments it once. A compressed file and a larger
-/// frame leave it at zero.
+/// `read_column_slabs` resets this on entry. A plain stock file of more
+/// than one frame under 100_000 atoms increments it once. A single frame
+/// is streamed. A compressed file and a larger frame leave it at zero.
 static COLUMN_PLAIN_INPLACE_FILLS: AtomicUsize = AtomicUsize::new(0);
 
 /// How many times the plain in-place stock fill has run since the reset.
@@ -1498,6 +1498,9 @@ struct StockFrame {
     ids: Vec<u64>,
     sym_index: Vec<u32>,
     symbols: Vec<Arc<str>>,
+    /// One `(symbol index, count)` per component when ids are written
+    /// straight into the caller's buffer.
+    runs: Vec<(u32, usize)>,
     header_text: String,
     sections: SectionFlags,
 }
@@ -1527,6 +1530,7 @@ fn read_stock_frame<R: Read>(
     scratch: &mut Vec<u8>,
     expected: Option<usize>,
     dest: Option<FrameDest>,
+    mut direct: Option<(&mut [u64], &mut [f64])>,
 ) -> Result<StockFrame, FrameErr> {
     let mut prefix = Vec::new();
     let mut header_text = String::new();
@@ -1597,9 +1601,20 @@ fn read_stock_frame<R: Read>(
     let mut flags = Vec::new();
     let mut ids = Vec::new();
     let mut sym_index = Vec::new();
-    let _ = flags.try_reserve_exact(reserve);
-    let _ = ids.try_reserve_exact(reserve);
-    let _ = sym_index.try_reserve_exact(reserve);
+    let mut runs = Vec::new();
+    // The scan passes no destination. Keeping an identity column there
+    // and again while painting fragments the allocator, and a single
+    // frame then sits a few MB over `read_con`. The direct path writes
+    // the ids and fixed values into the caller's buffers instead.
+    let remember = dest.is_some() && direct.is_none();
+    if remember {
+        // A capacity in (16 KiB, 512 KiB] lands on a mimalloc medium or
+        // large page. A large page is 4 MiB and faults a huge page of its
+        // own. Ask for just over 512 KiB so the column is a singleton.
+        let _ = flags.try_reserve_exact(singleton_count(reserve, 1));
+        let _ = ids.try_reserve_exact(singleton_count(reserve, 8));
+        let _ = sym_index.try_reserve_exact(singleton_count(reserve, 4));
+    }
     let mut atom = 0usize;
     let mut default_id = 0u64;
     for (component, count) in counts.iter().enumerate() {
@@ -1613,6 +1628,9 @@ fn read_stock_frame<R: Read>(
             return Err(FrameErr::NotStock);
         }
         let index = intern(&mut symbols, &mut symbol_map, &symbol);
+        if direct.is_some() {
+            runs.push((index, *count));
+        }
         if !rows_fit(atom, *count, n_atoms) {
             return Err(FrameErr::NotStock);
         }
@@ -1646,9 +1664,20 @@ fn read_stock_frame<R: Read>(
             if let Some(dest) = dest.as_ref() {
                 write_xyz(dest.positions, atom, xyz);
             }
-            flags.push(flag_bits(fixed));
-            ids.push(atom_id);
-            sym_index.push(index);
+            if let Some((ids_out, fixed_out)) = direct.as_mut() {
+                let at = atom.saturating_mul(3);
+                if atom >= ids_out.len() || at.saturating_add(2) >= fixed_out.len() {
+                    return Err(FrameErr::NotStock);
+                }
+                ids_out[atom] = atom_id;
+                fixed_out[at] = f64::from(u8::from(fixed[0]));
+                fixed_out[at + 1] = f64::from(u8::from(fixed[1]));
+                fixed_out[at + 2] = f64::from(u8::from(fixed[2]));
+            } else if remember {
+                flags.push(flag_bits(fixed));
+                ids.push(atom_id);
+                sym_index.push(index);
+            }
             atom += 1;
             default_id = default_id.saturating_add(1);
         }
@@ -1677,6 +1706,7 @@ fn read_stock_frame<R: Read>(
         ids,
         sym_index,
         symbols,
+        runs,
         header_text,
         sections,
     })
@@ -1719,6 +1749,21 @@ fn checked_atom_total(counts: &[usize]) -> Option<usize> {
         return None;
     }
     Some(total)
+}
+
+/// Element count whose byte size is not a mimalloc medium or large page.
+///
+/// `(16 KiB, 512 KiB]` is that range on mimalloc v3: medium pages are 512
+/// KiB and large pages are 4 MiB. One column in that range faults a
+/// transparent huge page. A request just past 512 KiB is a singleton.
+pub(crate) fn singleton_count(count: usize, elem: usize) -> usize {
+    let elem = elem.max(1);
+    let bytes = count.saturating_mul(elem);
+    if bytes > 16 * 1024 && bytes <= 512 * 1024 {
+        (512 * 1024 + 4096_usize).div_ceil(elem).max(count)
+    } else {
+        count
+    }
 }
 
 /// Capacity to reserve before the rows are read.
@@ -1877,6 +1922,7 @@ fn scan_stock_lines<R: Read>(src: R, budget: Option<u64>) -> Result<LineScan, Li
                     &mut scratch,
                     (frames > 0).then_some(n_atoms),
                     None,
+                    None,
                 ) {
                     Ok(frame) => {
                         if frames == 0 {
@@ -1950,8 +1996,15 @@ fn paint_stock_lines<R: Read>(
         let dest = frame_dest(raw, seen, n_atoms);
         // Frame 0 included. `None` used to write every atom of the file
         // into a slab sized for the caller's count, then compare.
-        let frame = read_stock_frame(&mut lines, &seed, &mut scratch, Some(n_atoms), Some(dest))
-            .map_err(|_| ())?;
+        let frame = read_stock_frame(
+            &mut lines,
+            &seed,
+            &mut scratch,
+            Some(n_atoms),
+            Some(dest),
+            None,
+        )
+        .map_err(|_| ())?;
         if frame.n_atoms != n_atoms || frame.sections != sections {
             return Err(());
         }
@@ -1980,6 +2033,76 @@ fn paint_stock_lines<R: Read>(
         identity_shared: true,
         headers: vec![header],
         header_index: vec![0; n_frames],
+    })
+}
+
+/// Identity of one coordinate frame whose ids and fixed values were written
+/// into the caller's buffers.
+pub struct DirectIdentity {
+    pub symbols: Vec<Arc<str>>,
+    pub runs: Vec<(u32, usize)>,
+    pub header: FrameHeader,
+}
+
+/// Paint one stock coordinate frame, writing ids and fixed in place.
+///
+/// `ids` has one entry per atom and `fixed` has three. A second frame, a
+/// section shape that is not `sections`, or a row that does not parse is
+/// an error. The caller then reads the file with the frame iterator.
+pub fn paint_direct_frame<R: Read>(
+    src: R,
+    n_atoms: usize,
+    sections: SectionFlags,
+    slabs: &mut Slabs<'_>,
+    ids: &mut [u64],
+    fixed: &mut [f64],
+    budget: Option<u64>,
+) -> Result<DirectIdentity, ()> {
+    if ids.len() < n_atoms || fixed.len() < n_atoms.saturating_mul(3) {
+        return Err(());
+    }
+    slabs_cover(slabs, 1, n_atoms, sections)?;
+    let raw = raw_slabs(slabs);
+    let mut lines = LineIn::new(src, budget);
+    let mut scratch = Vec::with_capacity(128);
+    let mut kept = None;
+    loop {
+        match lines.next_line(&mut scratch) {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(()) => return Err(()),
+        }
+        if matches!(line_kind(&scratch), LineKind::Soft | LineKind::Hard) {
+            match lines.rest_is_ascii_whitespace() {
+                Ok(true) => break,
+                Ok(false) | Err(()) => return Err(()),
+            }
+        }
+        if kept.is_some() {
+            return Err(());
+        }
+        let seed = scratch.clone();
+        let dest = frame_dest(raw, 0, n_atoms);
+        let frame = read_stock_frame(
+            &mut lines,
+            &seed,
+            &mut scratch,
+            Some(n_atoms),
+            Some(dest),
+            Some((ids, fixed)),
+        )
+        .map_err(|_| ())?;
+        if frame.n_atoms != n_atoms || frame.sections != sections {
+            return Err(());
+        }
+        kept = Some(frame);
+    }
+    let frame = kept.ok_or(())?;
+    let header = header_of(frame.header_text.as_bytes())?;
+    Ok(DirectIdentity {
+        symbols: frame.symbols,
+        runs: frame.runs,
+        header,
     })
 }
 
