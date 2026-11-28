@@ -469,6 +469,74 @@ def _assert_stock_scanner_matches_read_con(tmp_path: Path) -> None:
     _assert_reader_pair(huge, 1)
     after = _vm_peak()
     assert after - before < 100_000, (before, after)
+    # The plain file above has a known length, so it never takes the
+    # unknown-length reserve. Gzip and zstd do. Each thread is its own
+    # process: VmPeak only rises, and a later call would hide a reserve.
+    for suffix, payload in (
+        ("gz", gzip.compress(huge.read_bytes(), mtime=0)),
+        ("zst", _zstd_level1(huge.read_bytes())),
+    ):
+        path = tmp_path / f"huge-200m.con.{suffix}"
+        path.write_bytes(payload)
+        _assert_compressed_huge_header(path)
+
+
+def _zstd_level1(raw: bytes) -> bytes:
+    """Deterministic zstd. The shared helper stays at the CLI default."""
+    import subprocess
+
+    proc = subprocess.run(
+        ["zstd", "-c", "-q", "-1", "--single-thread"],
+        input=raw,
+        capture_output=True,
+        check=True,
+    )
+    return proc.stdout
+
+
+def _assert_compressed_huge_header(path: Path) -> None:
+    """A 200M-atom header reserves nothing and matches `read_con`."""
+    import subprocess
+    import sys
+
+    script = """
+import sys
+import readcon
+
+path, threads = sys.argv[1], int(sys.argv[2])
+
+def peak():
+    with open("/proc/self/status", encoding="ascii") as handle:
+        for line in handle:
+            if line.startswith("VmPeak:"):
+                return int(line.split()[1])
+    raise SystemExit("VmPeak missing")
+
+def load(read):
+    try:
+        read()
+    except readcon.IncompleteFrame as err:
+        return err
+    raise SystemExit("header was accepted")
+
+before = peak()
+reader = load(lambda: readcon.read_con(path, n_threads=1))
+slabs = load(lambda: readcon.read_column_slabs(path, n_threads=threads))
+if type(slabs) is not type(reader) or str(slabs) != str(reader):
+    raise SystemExit("error text differs")
+if slabs.line != reader.line or slabs.frame_index != reader.frame_index:
+    raise SystemExit("line or frame differs")
+after = peak()
+if after - before >= 100_000:
+    raise SystemExit(f"VmPeak {before} -> {after}")
+"""
+    for threads in (1, 4):
+        proc = subprocess.run(
+            [sys.executable, "-c", script, str(path), str(threads)],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, (path.name, threads, proc.stdout, proc.stderr)
 
 
 def _vm_peak() -> int:
