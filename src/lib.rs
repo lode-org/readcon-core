@@ -151,7 +151,7 @@ pub const RKR_ABI_LAYOUT_REVISION: u32 = 0;
 
 pub use correspondence::{
     CorrespondenceError, IdentityCheck, atom_id_permutation, check_atom_id_consistency,
-    minimum_image_delta, minimum_image_displacements, reorder_like,
+    minimum_image_delta, minimum_image_displacements, reorder_like, subframe,
 };
 
 #[cfg(test)]

@@ -286,6 +286,12 @@ class ConFrame {
     /// `other` stored in this frame's atom order.
     ConFrame reorder_like(const ConFrame &other, bool strict = true) const;
 
+    /// The atoms at `indices`, in that order, as a frame of their own.
+    /// Each keeps its position, symbol, mass, fixed flags, id and its row
+    /// of every per-atom section; the cell and the metadata are this
+    /// frame's.
+    ConFrame subframe(const std::vector<size_t> &indices) const;
+
     /// Minimum-image displacement of each atom toward the same id in
     /// `other`. The cell is this frame's. An open axis is not wrapped
     /// through the full 3D inverse.
@@ -1708,6 +1714,16 @@ inline ConFrame ConFrame::reorder_like(const ConFrame &other, bool strict) const
         frame_handle_.get(), other.frame_handle_.get(), strict ? 1 : 0);
     if (!raw) {
         throw Error::from_last("ConFrame::reorder_like");
+    }
+    return ConFrame(raw);
+}
+
+inline ConFrame ConFrame::subframe(const std::vector<size_t> &indices) const {
+    std::vector<uint64_t> rows(indices.begin(), indices.end());
+    RKRConFrame *raw =
+        rkr_frame_subframe(frame_handle_.get(), rows.data(), rows.size());
+    if (!raw) {
+        throw Error::from_last("ConFrame::subframe");
     }
     return ConFrame(raw);
 }

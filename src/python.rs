@@ -8233,6 +8233,20 @@ fn reorder_like(
     PyConFrame::from_owned(py, frame)
 }
 
+/// Return the atoms of `frame` at `indices`, in that order, as a new frame.
+///
+/// Each atom keeps its position, symbol, mass, fixed flags, `atom_id` and
+/// its row of every per-atom section. The cell, the header lines and the
+/// metadata are those of `frame`. A bond is kept when both of its atoms
+/// are selected. An index outside the frame or given twice raises
+/// `ValidationError`.
+#[pyfunction]
+fn subframe(py: Python<'_>, frame: &PyConFrame, indices: Vec<usize>) -> PyResult<PyConFrame> {
+    let frame = frame.to_con_frame(py)?;
+    let part = crate::correspondence::subframe(&frame, &indices).map_err(correspondence_to_py)?;
+    PyConFrame::from_owned(py, part)
+}
+
 /// Check that every frame names the same atoms as `frames[0]`.
 ///
 /// The error is the first frame that disagrees, and the atom. A single
@@ -8830,6 +8844,7 @@ fn readcon(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(atomic_number_to_symbol, m)?)?;
     m.add_function(wrap_pyfunction!(atom_id_permutation, m)?)?;
     m.add_function(wrap_pyfunction!(reorder_like, m)?)?;
+    m.add_function(wrap_pyfunction!(subframe, m)?)?;
     m.add_function(wrap_pyfunction!(check_atom_id_consistency, m)?)?;
     m.add_function(wrap_pyfunction!(minimum_image_displacements, m)?)?;
     Ok(())

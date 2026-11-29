@@ -526,6 +526,22 @@ struct RKRConFrame *rkr_frame_reorder_like(const struct RKRConFrame *frame_a,
                                            uint8_t strict);
 
 /**
+ * The atoms of `frame` at `indices[0..n_indices]`, in that order, as a
+ * frame of their own. Each atom keeps its position, symbol, mass, fixed
+ * flags, id and its row of every per-atom section; the cell and the
+ * metadata are the frame's. The caller owns the handle and frees it with
+ * `free_rkr_frame`. NULL on error; the detail is
+ * `rkr_last_error_message`.
+ *
+ * # Safety
+ * `frame` is valid or null. `indices` points to `n_indices` values, or is
+ * null when `n_indices` is zero.
+ */
+struct RKRConFrame *rkr_frame_subframe(const struct RKRConFrame *frame,
+                                       const uint64_t *indices,
+                                       uintptr_t n_indices);
+
+/**
  * Compare each frame after the first with `frames[0]`. On failure the
  * out pointers, when non-null, receive the first offending frame index
  * and atom id. On success those outputs are `UINT64_MAX`.

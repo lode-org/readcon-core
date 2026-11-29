@@ -7,8 +7,8 @@ use readcon_core::correspondence::IdentityCheck;
 #[cfg(feature = "capi")]
 use readcon_core::ffi::{
     RKRConFrame, RKRStatus, free_rkr_frame, rkr_frame_atom_id_permutation,
-    rkr_frame_minimum_image_displacements, rkr_frame_reorder_like, rkr_frames_check_atom_ids,
-    rkr_last_error_message,
+    rkr_frame_minimum_image_displacements, rkr_frame_reorder_like, rkr_frame_subframe,
+    rkr_frames_check_atom_ids, rkr_last_error_message,
 };
 use readcon_core::iterators::ConFrameIterator;
 use readcon_core::storage_dtype::{FloatArray1, FloatArray2};
@@ -16,7 +16,7 @@ use readcon_core::types::{Bond, ConFrame, ConFrameBuilder};
 use readcon_core::writer::write_frames_to_string;
 use readcon_core::{
     CorrespondenceError, atom_id_permutation, check_atom_id_consistency, minimum_image_delta,
-    minimum_image_displacements, reorder_like,
+    minimum_image_displacements, reorder_like, subframe,
 };
 #[cfg(feature = "capi")]
 use std::ffi::CStr;
@@ -803,4 +803,164 @@ fn a_column_shift_is_the_displacement() {
             ..
         }
     ));
+}
+
+#[test]
+fn a_subframe_keeps_each_selected_atom_whole() {
+    let mol = claisen();
+    let mut reactant = build(
+        &mol.reactant,
+        Some((5, [0.2, -0.1, 0.05])),
+        Some((2, [0.4, 0.0, -0.2])),
+    );
+    let (c1, c2, c5, oxygen) = (
+        by_id(&reactant, 0),
+        by_id(&reactant, 1),
+        by_id(&reactant, 5),
+        by_id(&reactant, 2),
+    );
+    reactant.header.set_bonds(&[
+        Bond::new(oxygen as u32, c2 as u32).with_order(2),
+        Bond::new(c1 as u32, c2 as u32),
+    ]);
+    reactant
+        .header
+        .metadata
+        .insert("note".into(), serde_json::json!("allyl vinyl ether"));
+
+    // Oxygen first, then two carbons: an order of the caller's choosing.
+    let part = subframe(&reactant, &[oxygen, c5, c2]).unwrap();
+    assert_eq!(part.atom_data.len(), 3);
+    assert_eq!(
+        part.atom_data.iter().map(|a| a.atom_id).collect::<Vec<_>>(),
+        vec![2, 5, 1]
+    );
+    for (slot, &source) in [oxygen, c5, c2].iter().enumerate() {
+        assert_eq!(pos(&part, slot), pos(&reactant, source));
+        assert_eq!(
+            part.atom_data[slot].symbol,
+            reactant.atom_data[source].symbol
+        );
+        assert_eq!(
+            part.atom_data[slot].fixed(),
+            reactant.atom_data[source].fixed()
+        );
+        assert_eq!(part.masses.get_f64(slot), reactant.masses.get_f64(source));
+    }
+    // Per-atom sections move with their atom.
+    assert_eq!(part.atom_data[1].velocity(), Some([0.2, -0.1, 0.05]));
+    assert_eq!(part.atom_data[0].force(), Some([0.4, 0.0, -0.2]));
+    // The cell and the metadata are the frame's.
+    assert_eq!(part.header.boxl, reactant.header.boxl);
+    assert_eq!(
+        part.header.metadata.get("note"),
+        Some(&serde_json::json!("allyl vinyl ether"))
+    );
+    // The O=C2 bond has both ends selected and is renumbered. C1-C2 has one
+    // end outside and is dropped.
+    let bonds = part.bonds();
+    assert_eq!(bonds.len(), 1);
+    assert_eq!((bonds[0].i, bonds[0].j, bonds[0].order), (0, 2, Some(2)));
+    // One oxygen, then two carbons.
+    assert_eq!(part.header.natms_per_type, vec![1, 2]);
+    assert_eq!(part.header.natm_types, 2);
+
+    let text = write_frames_to_string(&[part.clone()]).unwrap();
+    let back = ConFrameIterator::from_bytes(text.as_bytes())
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(back.atom_data.len(), 3);
+    assert_eq!(
+        back.atom_data.iter().map(|a| a.atom_id).collect::<Vec<_>>(),
+        vec![2, 5, 1]
+    );
+    for slot in 0..3 {
+        for axis in 0..3 {
+            assert_eq!(pos(&back, slot)[axis], pos(&part, slot)[axis]);
+        }
+    }
+    assert_eq!(
+        back.header.metadata.get("note"),
+        Some(&serde_json::json!("allyl vinyl ether"))
+    );
+}
+
+#[test]
+fn a_subframe_of_everything_in_order_is_the_frame() {
+    let reference = cu_h();
+    let all: Vec<usize> = (0..reference.atom_data.len()).collect();
+    let part = subframe(&reference, &all).unwrap();
+    assert_eq!(
+        write_frames_to_string(&[part]).unwrap(),
+        write_frames_to_string(&[reference.clone()]).unwrap()
+    );
+    let none = subframe(&reference, &[]).unwrap();
+    assert!(none.atom_data.is_empty());
+    assert_eq!(none.header.natm_types, 0);
+}
+
+#[test]
+fn a_subframe_refuses_an_index_it_cannot_take() {
+    let reference = cu_h();
+    let err = subframe(&reference, &[0, 7]).unwrap_err();
+    assert!(matches!(
+        err,
+        CorrespondenceError::AtomIndex { index: 7, atoms: 2 }
+    ));
+    assert!(err.to_string().contains("atom index 7"));
+    assert_eq!(err.frame_index(), None);
+    assert_eq!(err.atom_id(), None);
+    assert_eq!(err.atom_index(), None);
+
+    let err = subframe(&reference, &[1, 0, 1]).unwrap_err();
+    assert!(matches!(
+        err,
+        CorrespondenceError::RepeatedIndex {
+            index: 1,
+            first_position: 0,
+            position: 2
+        }
+    ));
+    assert!(err.to_string().contains("selected twice"));
+
+    let mut short = reference.clone();
+    short.velocities = FloatArray2::zeros(short.velocities.kind(), 1, 3).into();
+    let err = subframe(&short, &[0]).unwrap_err();
+    assert!(matches!(
+        err,
+        CorrespondenceError::SectionLength {
+            section: "velocities",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn c_abi_takes_a_subframe_and_names_a_bad_index() {
+    let reference = cu_h();
+    let handle = &reference as *const ConFrame as *const RKRConFrame;
+    let rows = [1u64];
+    let part = unsafe { rkr_frame_subframe(handle, rows.as_ptr(), rows.len()) };
+    assert!(!part.is_null());
+    let frame = unsafe { &*(part as *const ConFrame) };
+    assert_eq!(frame.atom_data.len(), 1);
+    assert_eq!(frame.atom_data[0].atom_id, 11);
+    assert_eq!(frame.atom_data[0].symbol.as_ref(), "H");
+    unsafe { free_rkr_frame(part) };
+
+    let empty = unsafe { rkr_frame_subframe(handle, std::ptr::null(), 0) };
+    assert!(!empty.is_null());
+    assert!(unsafe { &*(empty as *const ConFrame) }.atom_data.is_empty());
+    unsafe { free_rkr_frame(empty) };
+
+    let past = [0u64, 9];
+    let refused = unsafe { rkr_frame_subframe(handle, past.as_ptr(), past.len()) };
+    assert!(refused.is_null());
+    let message = unsafe { CStr::from_ptr(rkr_last_error_message()) }
+        .to_string_lossy()
+        .into_owned();
+    assert!(message.contains("atom index 9"), "{message}");
+    assert!(unsafe { rkr_frame_subframe(std::ptr::null(), past.as_ptr(), 2) }.is_null());
+    assert!(unsafe { rkr_frame_subframe(handle, std::ptr::null(), 2) }.is_null());
 }

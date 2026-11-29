@@ -48,6 +48,24 @@ int main(int argc, char **argv) {
     }
     free_rkr_frame(ordered);
 
+    // The second atom of frame A as a frame of its own.
+    const uint64_t rows[1] = {1};
+    RKRConFrame *part = rkr_frame_subframe(frame_a, rows, 1);
+    if (part == nullptr) {
+        std::cerr << "subframe failed: " << rkr_last_error_message() << "\n";
+        return 1;
+    }
+    if (rkr_frame_atom_count(part) != 1) {
+        std::cerr << "subframe kept the wrong number of atoms\n";
+        return 1;
+    }
+    free_rkr_frame(part);
+    const uint64_t past[1] = {99};
+    if (rkr_frame_subframe(frame_a, past, 1) != nullptr) {
+        std::cerr << "subframe took an index outside the frame\n";
+        return 1;
+    }
+
     const RKRConFrame *band[] = {frame_a, frame_b};
     uint64_t frame_index = 0;
     uint64_t atom_id = 0;
@@ -80,6 +98,12 @@ int main(int argc, char **argv) {
     readcon::ConFrame cpp_ordered = reactant.reorder_like(product, true);
     if (cpp_ordered.atoms().at(0).atom_id != 1 || cpp_ordered.atoms().at(1).atom_id != 2) {
         std::cerr << "C++ reorder_like did not restore reactant order\n";
+        return 1;
+    }
+    readcon::ConFrame cpp_part = reactant.subframe({1});
+    if (cpp_part.atoms().size() != 1 ||
+        cpp_part.atoms().at(0).atom_id != reactant.atoms().at(1).atom_id) {
+        std::cerr << "C++ subframe did not keep the atom it was asked for\n";
         return 1;
     }
     readcon::check_atom_id_consistency({&reactant, &product}, true);

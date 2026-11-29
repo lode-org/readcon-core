@@ -305,3 +305,47 @@ def test_strict_mass_and_fixed_mask_are_optional():
         readcon.atom_id_permutation(reference, renamed, strict=False)
     assert caught.value.frame_index == 1
     assert caught.value.atom_id == 1
+
+
+def test_a_subframe_keeps_each_selected_atom_whole():
+    reactant_rows, _product_rows, _unwrapped, _c5, _c5_true = _claisen()
+    reactant = _frame(
+        reactant_rows, velocity=(5, (0.2, -0.1, 0.05)), force=(2, (0.4, 0.0, -0.2))
+    )
+    index = {atom.atom_id: i for i, atom in enumerate(reactant.atoms)}
+    rows = [index[2], index[5], index[1]]
+    part = readcon.subframe(reactant, rows)
+    assert [atom.atom_id for atom in part.atoms] == [2, 5, 1]
+    assert [atom.symbol for atom in part.atoms] == ["O", "C", "C"]
+    for slot, source in enumerate(rows):
+        assert np.array_equal(part.xyz[slot], reactant.xyz[source])
+        assert part.atoms[slot].mass == reactant.atoms[source].mass
+        assert list(part.atoms[slot].fixed) == list(reactant.atoms[source].fixed)
+    assert part.atoms[1].vx == pytest.approx(0.2)
+    assert part.atoms[0].fx == pytest.approx(0.4)
+    assert list(part.cell) == list(reactant.cell)
+    # The frame writes, and reads back as the same three atoms.
+    back = readcon.read_con_string(readcon.write_con_string([part]))[0]
+    assert [atom.atom_id for atom in back.atoms] == [2, 5, 1]
+    assert np.array_equal(np.asarray(back.xyz), np.asarray(part.xyz))
+
+
+def test_a_subframe_carries_the_metadata_of_its_frame():
+    reactant_rows, *_rest = _claisen()
+    reactant = _frame(reactant_rows)
+    reactant.set_string_metadata("note", "allyl vinyl ether")
+    part = readcon.subframe(reactant, [0])
+    assert part.metadata["note"] == "allyl vinyl ether"
+    back = readcon.read_con_string(readcon.write_con_string([part]))[0]
+    assert back.metadata["note"] == "allyl vinyl ether"
+
+
+def test_a_subframe_refuses_an_index_it_cannot_take():
+    reactant_rows, *_rest = _claisen()
+    reactant = _frame(reactant_rows)
+    with pytest.raises(readcon.ValidationError, match="atom index 99"):
+        readcon.subframe(reactant, [0, 99])
+    with pytest.raises(readcon.ValidationError, match="selected twice"):
+        readcon.subframe(reactant, [3, 1, 3])
+    assert len(readcon.subframe(reactant, []).atoms) == 0
+

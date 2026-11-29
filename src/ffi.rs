@@ -170,6 +170,46 @@ pub unsafe extern "C" fn rkr_frame_reorder_like(
     }
 }
 
+/// The atoms of `frame` at `indices[0..n_indices]`, in that order, as a
+/// frame of their own. Each atom keeps its position, symbol, mass, fixed
+/// flags, id and its row of every per-atom section; the cell and the
+/// metadata are the frame's. The caller owns the handle and frees it with
+/// `free_rkr_frame`. NULL on error; the detail is
+/// `rkr_last_error_message`.
+///
+/// # Safety
+/// `frame` is valid or null. `indices` points to `n_indices` values, or is
+/// null when `n_indices` is zero.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rkr_frame_subframe(
+    frame: *const RKRConFrame,
+    indices: *const u64,
+    n_indices: usize,
+) -> *mut RKRConFrame {
+    let Some(source) = frame_ref(frame) else {
+        return null_err(RKRStatus::RKR_STATUS_NULL_POINTER);
+    };
+    if indices.is_null() && n_indices != 0 {
+        return null_err(RKRStatus::RKR_STATUS_NULL_POINTER);
+    }
+    let rows: Vec<usize> = if n_indices == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: the caller guarantees `n_indices` readable values.
+        unsafe { std::slice::from_raw_parts(indices, n_indices) }
+            .iter()
+            .map(|&row| usize::try_from(row).unwrap_or(usize::MAX))
+            .collect()
+    };
+    match correspondence::subframe(source, &rows) {
+        Ok(part) => Box::into_raw(Box::new(part)) as *mut RKRConFrame,
+        Err(err) => {
+            correspondence_fail(&err);
+            ptr::null_mut()
+        }
+    }
+}
+
 /// Compare `frames[1..]` with `frames[0]`. On failure writes the first
 /// offending frame index and atom id when the out pointers are non-null,
 /// and returns `RKR_STATUS_VALIDATION_ERROR`. On success those outputs

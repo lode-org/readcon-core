@@ -18,13 +18,14 @@ a band image whose rows were renumbered, then reports a displacement for
 the wrong atom.
 
 The CPC paper treats that stable id as what makes atom correspondence
-possible. These four calls are that correspondence. =reference= is frame A.
+possible. These calls are that correspondence. =reference= is frame A.
 =other= is frame B. Errors name the frame index and the =atom_id=.
 
 | Call | Result |
 |------+--------|
 | =atom_id_permutation= | =perm[i]= is the index in B of the atom with A's id at index =i= |
 | =reorder_like= | B in A's order. Positions, velocities, forces, and the other per-atom sections move with the atom. Bond endpoints are remapped |
+| =subframe= | The atoms of one frame at the given =atom_data= indices, in that order, as a frame of their own. Each keeps its position, symbol, mass, fixed flags, =atom_id= and its row of every per-atom section; the cell, the header lines and the metadata are the frame's. A bond is kept when both of its atoms are selected |
 | =check_atom_id_consistency= | The first frame in a trajectory or NEB band that disagrees with frame 0, and the atom |
 | =minimum_image_displacements= | Wrapped =r_B - r_A= for each matched pair, shape =(N, 3)= in A's order |
 
@@ -96,7 +97,9 @@ rkr_frame_minimum_image_displacements(frame_a, frame_b, 1, disp, 3 * n);
 =strict= is =0= for the lenient mass and mask check. On failure the detail
 is =rkr_last_error_message=. The consistency call writes =UINT64_MAX= to
 both outputs when the band agrees. =rkr_frame_reorder_like= returns a
-handle the caller frees with =free_rkr_frame=.
+handle the caller frees with =free_rkr_frame=, and so does
+=rkr_frame_subframe(frame, indices, n_indices)=. In C++ it is
+=ConFrame::subframe(indices)=; in Python, =readcon.subframe(frame, indices)=.
 
 The C++ wrappers are =ConFrame::atom_id_permutation=,
 =ConFrame::reorder_like=, =ConFrame::minimum_image_displacements=, and

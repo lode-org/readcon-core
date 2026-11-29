@@ -124,6 +124,19 @@ pub enum CorrespondenceError {
         index: u32,
         atoms: usize,
     },
+    /// A selected atom index is outside the frame.
+    AtomIndex {
+        index: usize,
+        atoms: usize,
+    },
+    /// The same atom index was selected twice.
+    RepeatedIndex {
+        index: usize,
+        /// Position in the selection of the first occurrence.
+        first_position: usize,
+        /// Position in the selection of the second occurrence.
+        position: usize,
+    },
 }
 
 impl CorrespondenceError {
@@ -138,7 +151,10 @@ impl CorrespondenceError {
             | Self::Mass { frame_index, .. }
             | Self::Fixed { frame_index, .. }
             | Self::NonFiniteCoordinate { frame_index, .. } => Some(*frame_index),
-            Self::SectionLength { .. } | Self::BondEndpoint { .. } => None,
+            Self::SectionLength { .. }
+            | Self::BondEndpoint { .. }
+            | Self::AtomIndex { .. }
+            | Self::RepeatedIndex { .. } => None,
         }
     }
 
@@ -267,6 +283,17 @@ impl std::fmt::Display for CorrespondenceError {
                     "bond endpoint {index} is outside the atom list ({atoms} atoms)"
                 )
             }
+            Self::AtomIndex { index, atoms } => {
+                write!(f, "atom index {index} is outside the frame ({atoms} atoms)")
+            }
+            Self::RepeatedIndex {
+                index,
+                first_position,
+                position,
+            } => write!(
+                f,
+                "atom index {index} is selected twice (positions {first_position} and {position})"
+            ),
         }
     }
 }
@@ -643,6 +670,137 @@ fn remap_bonds(frame: &mut ConFrame, perm: &[usize]) -> Result<(), Correspondenc
     }
     frame.header.set_bonds(&mapped);
     Ok(())
+}
+
+/// The atoms of `frame` at `indices`, in that order, as a frame of their own.
+///
+/// `indices` are `atom_data` indices. Each selected atom keeps its
+/// position, symbol, mass, fixed flags and `atom_id`, and its row of every
+/// per-atom section the frame carries: velocities, forces, energies,
+/// charges, spins, magnetic moments, displacements and spreads. The cell,
+/// the header lines, the metadata and the per-frame scalars are those of
+/// `frame`. A bond is kept, with its endpoints renumbered, when both of
+/// its atoms are selected, and dropped otherwise. Type counts are rebuilt
+/// from the new order, so the result writes as CON when that order is
+/// type-grouped.
+///
+/// The ids are what ties the sub-frame back to its source: an atom of the
+/// result is the atom of `frame` with the same `atom_id`.
+///
+/// # Errors
+///
+/// [`CorrespondenceError::AtomIndex`] for an index outside the frame,
+/// [`CorrespondenceError::RepeatedIndex`] for an index given twice, and
+/// [`CorrespondenceError::SectionLength`] for a per-atom section whose
+/// length is neither zero nor the atom count.
+pub fn subframe(frame: &ConFrame, indices: &[usize]) -> Result<ConFrame, CorrespondenceError> {
+    let n = frame.atom_data.len();
+    let mut position_of_index: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::with_capacity(indices.len());
+    for (position, &index) in indices.iter().enumerate() {
+        if index >= n {
+            return Err(CorrespondenceError::AtomIndex { index, atoms: n });
+        }
+        if let Some(&first_position) = position_of_index.get(&index) {
+            return Err(CorrespondenceError::RepeatedIndex {
+                index,
+                first_position,
+                position,
+            });
+        }
+        position_of_index.insert(index, position);
+    }
+    let mut out = frame.clone();
+    let mut atoms = Vec::with_capacity(indices.len());
+    for &j in indices {
+        let mut atom = frame.atom_data[j].clone();
+        let p = position_of(frame, j)?;
+        atom.set_x(p[0]);
+        atom.set_y(p[1]);
+        atom.set_z(p[2]);
+        overlay_sections(&mut atom, frame, j)?;
+        atoms.push(atom);
+    }
+    out.atom_data = atoms;
+    out.positions = select_rows(&frame.positions, indices, n, "positions")?;
+    out.velocities = select_rows(&frame.velocities, indices, n, "velocities")?.into();
+    out.forces = select_rows(&frame.forces, indices, n, "forces")?.into();
+    out.magmoms = select_rows(&frame.magmoms, indices, n, "magmoms")?.into();
+    out.displacements = select_rows(&frame.displacements, indices, n, "displacements")?.into();
+    out.spreads = select_rows(&frame.spreads, indices, n, "spreads")?.into();
+    out.atom_energies = select_col(&frame.atom_energies, indices, n, "energies")?.into();
+    out.charges = select_col(&frame.charges, indices, n, "charges")?.into();
+    out.spins = select_col(&frame.spins, indices, n, "spins")?.into();
+    out.masses = select_col(&frame.masses, indices, n, "masses")?;
+    let ids: Vec<u64> = indices
+        .iter()
+        .map(|&j| frame.atom_data[j].atom_id)
+        .collect();
+    out.atom_ids = ndarray::Array1::from_vec(ids).into_shared();
+    refresh_type_runs(&mut out);
+    let kept: Vec<Bond> = frame
+        .bonds()
+        .into_iter()
+        .filter_map(|bond| {
+            let i = position_of_index.get(&(bond.i as usize))?;
+            let j = position_of_index.get(&(bond.j as usize))?;
+            Some(Bond {
+                i: *i as u32,
+                j: *j as u32,
+                order: bond.order,
+            })
+        })
+        .collect();
+    if !frame.bonds().is_empty() {
+        out.header.set_bonds(&kept);
+    }
+    Ok(out)
+}
+
+fn select_rows(
+    src: &FloatArray2,
+    indices: &[usize],
+    atoms: usize,
+    section: &'static str,
+) -> Result<FloatArray2, CorrespondenceError> {
+    if src.nrows() == 0 {
+        return Ok(FloatArray2::zeros(src.kind(), 0, 3));
+    }
+    if src.nrows() != atoms {
+        return Err(CorrespondenceError::SectionLength {
+            section,
+            rows: src.nrows(),
+            atoms,
+        });
+    }
+    let mut out = FloatArray2::zeros(src.kind(), indices.len(), src.ncols().max(3));
+    for (i, &j) in indices.iter().enumerate() {
+        out.set_f64_row(i, src.as_f64_row(j));
+    }
+    Ok(out)
+}
+
+fn select_col(
+    src: &FloatArray1,
+    indices: &[usize],
+    atoms: usize,
+    section: &'static str,
+) -> Result<FloatArray1, CorrespondenceError> {
+    if src.is_empty() {
+        return Ok(FloatArray1::zeros(src.kind(), 0));
+    }
+    if src.len() != atoms {
+        return Err(CorrespondenceError::SectionLength {
+            section,
+            rows: src.len(),
+            atoms,
+        });
+    }
+    let mut out = FloatArray1::zeros(src.kind(), indices.len());
+    for (i, &j) in indices.iter().enumerate() {
+        out.set_f64(i, src.get_f64(j));
+    }
+    Ok(out)
 }
 
 /// Walk `frames` in order. Frame 0 is the reference.
