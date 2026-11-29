@@ -714,10 +714,6 @@ pub fn subframe(frame: &ConFrame, indices: &[usize]) -> Result<ConFrame, Corresp
     let mut atoms = Vec::with_capacity(indices.len());
     for &j in indices {
         let mut atom = frame.atom_data[j].clone();
-        let p = position_of(frame, j)?;
-        atom.set_x(p[0]);
-        atom.set_y(p[1]);
-        atom.set_z(p[2]);
         overlay_sections(&mut atom, frame, j)?;
         atoms.push(atom);
     }
