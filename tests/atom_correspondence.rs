@@ -936,6 +936,7 @@ fn a_subframe_refuses_an_index_it_cannot_take() {
     ));
 }
 
+#[cfg(feature = "capi")]
 #[test]
 fn c_abi_takes_a_subframe_and_names_a_bad_index() {
     let reference = cu_h();
