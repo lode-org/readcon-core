@@ -2,7 +2,7 @@
 directory = readcon-core-cxx-0.24.0
 source_url = https://github.com/lode-org/readcon-core/releases/download/v0.24.0/readcon-core-cxx-0.24.0.tar.gz
 source_filename = readcon-core-cxx-0.24.0.tar.gz
-source_hash = ee9e4e46c5764a7e560db93392d615f4e46c3a90bd9f03e59d275d9c12328ae4
+source_hash = ab047cba453c0455b5cddadf046722ea70bba97b90f13285d1634162090190d9
 
 [provide]
 dependency_names = readcon-core
