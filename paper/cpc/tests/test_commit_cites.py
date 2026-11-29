@@ -64,3 +64,8 @@ def test_reachable_passes_unreachable_and_nonexistent_fail(tmp_path: Path) -> No
     assert module.violations(repo, base) == []
     (repo / rel).write_text(ahead + "\n")
     assert module.violations(repo, base) == [f"{rel}:1: {ahead}"]
+
+
+def test_tracked_paper_files_cite_only_ancestors() -> None:
+    module = _load()
+    assert module.violations(ROOT) == []
