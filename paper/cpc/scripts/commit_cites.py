@@ -56,29 +56,48 @@ def on_base(repo: Path, token: str, base: str) -> bool:
     return _git(repo, "merge-base", "--is-ancestor", token, base).returncode == 0
 
 
-def _index(repo: Path) -> tuple[list[str], dict[str, str]]:
-    done = _git(repo, "cat-file", "--batch-check", "--batch-all-objects", "--unordered")
-    rows = []
-    for line in done.stdout.splitlines():
+def _ancestors(repo: Path, base: str) -> set[str]:
+    done = _git(repo, "rev-list", "--end-of-options", base)
+    return set(done.stdout.split()) if done.returncode == 0 else set()
+
+
+def _off(repo: Path, ancestors: set[str]) -> list[str]:
+    """Commits streamed from ``git cat-file`` that ``ancestors`` omits."""
+    proc = subprocess.Popen(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "cat-file",
+            "--batch-check",
+            "--batch-all-objects",
+            "--unordered",
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    found = []
+    for line in proc.stdout:
         parts = line.split()
-        if len(parts) >= 2:
-            rows.append((parts[0], parts[1]))
-    rows.sort()
-    return [sha for sha, _ in rows], dict(rows)
+        if len(parts) >= 2 and parts[1] == "commit" and parts[0] not in ancestors:
+            found.append(parts[0])
+    proc.wait()
+    found.sort()
+    return found
 
 
-def _commit(shas: list[str], types: dict[str, str], token: str) -> str | None:
-    """Full name when ``token`` is exactly one commit, else None."""
+def _commit(repo: Path, shas: list[str], token: str) -> str | None:
+    """Full name when ``token`` is exactly one of ``shas``, else None."""
     token = token.lower()
-    if len(token) == 40:
-        return token if types.get(token) == "commit" else None
     start = bisect.bisect_left(shas, token)
     if start >= len(shas) or not shas[start].startswith(token):
         return None
     end = start + 1
     while end < len(shas) and shas[end].startswith(token):
         end += 1
-    if end - start != 1 or types[shas[start]] != "commit":
+    if end - start != 1:
+        return None
+    if len(token) != 40 and object_type(repo, token) != "commit":
         return None
     return shas[start]
 
@@ -92,8 +111,8 @@ def violations(repo: Path, base: str | None = None) -> list[str]:
             raise RuntimeError(found.stderr.strip() or f"no such base {name}")
         base = found.stdout.strip()
     listed = _git(repo, "ls-files", "-z", "--", *ROOTS)
-    shas, types = _index(repo)
-    known: dict[str, bool] = {}
+    ancestors = _ancestors(repo, base)
+    shas = _off(repo, ancestors)
     bad: list[str] = []
     for rel in listed.stdout.split("\0"):
         if not rel or fnmatch.fnmatch(rel, SHAMAP):
@@ -104,13 +123,10 @@ def violations(repo: Path, base: str | None = None) -> list[str]:
         text = path.read_text(encoding="utf-8", errors="replace")
         for number, line in enumerate(text.splitlines(), 1):
             for match in TOKEN.finditer(line):
-                sha = _commit(shas, types, match.group(1))
+                sha = _commit(repo, shas, match.group(1))
                 if sha is None:
                     continue
-                if sha not in known:
-                    known[sha] = on_base(repo, sha, base)
-                if not known[sha]:
-                    bad.append(f"{rel}:{number}: {match.group(1).lower()}")
+                bad.append(f"{rel}:{number}: {match.group(1).lower()}")
     return bad
 
 

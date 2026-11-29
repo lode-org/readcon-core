@@ -69,3 +69,65 @@ def test_reachable_passes_unreachable_and_nonexistent_fail(tmp_path: Path) -> No
 def test_tracked_paper_files_cite_only_ancestors() -> None:
     module = _load()
     assert module.violations(ROOT) == []
+
+
+def _commit(path: Path, *args: str) -> None:
+    _git(
+        path,
+        "-c",
+        "user.email=cite@test.invalid",
+        "-c",
+        "user.name=cite test",
+        "-c",
+        "commit.gpgsign=false",
+        *args,
+    )
+
+
+def _history(path: Path) -> tuple[str, str]:
+    path.mkdir()
+    _git(path, "init", "-q")
+    note = path / "paper/cpc/data/note.txt"
+    note.parent.mkdir(parents=True)
+    made = []
+    for word in ("base", "ahead"):
+        note.write_text(word + "\n")
+        _git(path, "add", "paper/cpc/data/note.txt")
+        _commit(path, "commit", "-q", "-m", word)
+        made.append(_git(path, "rev-parse", "HEAD"))
+    return made[0], made[1]
+
+
+def _cite(repo: Path, ahead: str) -> list[str]:
+    note = repo / "paper/cpc/data/note.txt"
+    note.parent.mkdir(parents=True, exist_ok=True)
+    note.write_text(f"{ahead}\n{ahead[:12]}\n")
+    _git(repo, "add", "paper/cpc/data/note.txt")
+    _commit(repo, "commit", "-q", "-m", "cite")
+    return [
+        f"paper/cpc/data/note.txt:1: {ahead}",
+        f"paper/cpc/data/note.txt:2: {ahead[:12]}",
+    ]
+
+
+def test_linked_worktree_reports_an_unlanded_sha(tmp_path: Path) -> None:
+    module = _load()
+    repo, wt = tmp_path / "repo", tmp_path / "wt"
+    base, ahead = _history(repo)
+    _git(repo, "worktree", "add", "-q", "--detach", str(wt), base)
+    assert _cite(wt, ahead) == module.violations(wt, base)
+
+
+def test_alternates_file_reports_an_unlanded_sha(tmp_path: Path, monkeypatch) -> None:
+    module = _load()
+    src, scan = tmp_path / "src", tmp_path / "scan"
+    base, ahead = _history(src)
+    _git(tmp_path, "init", "-q", str(scan))
+    alt = scan / ".git/objects/info/alternates"
+    alt.parent.mkdir(exist_ok=True)
+    alt.write_text(f"{src / '.git/objects'}\n")
+    cited = _cite(scan, ahead)
+    assert module.violations(scan, base) == cited
+    alt.unlink()
+    monkeypatch.setenv("GIT_ALTERNATE_OBJECT_DIRECTORIES", f"{src / '.git/objects'}")
+    assert module.violations(scan, base) == cited
