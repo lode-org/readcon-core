@@ -181,6 +181,7 @@ rkr_frame_spreads_dlpack
 rkr_frame_spreads_dlpack_ex
 rkr_frame_spreads_f64
 rkr_frame_spreads_view
+rkr_frame_subframe
 rkr_frame_time
 rkr_frame_timestep
 rkr_frame_to_c_frame
