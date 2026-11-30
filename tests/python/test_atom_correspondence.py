@@ -348,4 +348,3 @@ def test_a_subframe_refuses_an_index_it_cannot_take():
     with pytest.raises(readcon.ValidationError, match="selected twice"):
         readcon.subframe(reactant, [3, 1, 3])
     assert len(readcon.subframe(reactant, []).atoms) == 0
-
