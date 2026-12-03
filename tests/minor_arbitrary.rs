@@ -617,7 +617,7 @@ fn differential_base_oracle_from_committed_9aff911e_snapshot() {
     let tracked = oracle["tracked_corpus"].as_object().unwrap();
     assert_eq!(tracked.len(), 70);
     for (rel, expected) in tracked {
-        if rel == "paper/cpc/src/figures/generated/survey_frame.con" {
+        if rel == "tests/fixtures/survey_frame.con" {
             let path = root.join(rel);
             let frames = read_all_frames(&path).unwrap();
             assert_eq!(frames.len(), 1, "{}", path.display());
@@ -675,8 +675,10 @@ fn differential_base_oracle_from_committed_9aff911e_snapshot() {
             // Line 2 is the header this writer stamps. Every other line is
             // the file body at the oracle's base commit.
             let base = oracle["provenance"]["base_commit"].as_str().unwrap();
+            // The base commit stored this frame in the manuscript tree.
+            let historical = "paper/cpc/src/figures/generated/survey_frame.con";
             let shown = Command::new("git")
-                .args(["show", &format!("{base}:{rel}")])
+                .args(["show", &format!("{base}:{historical}")])
                 .current_dir(&root)
                 .output()
                 .unwrap();
@@ -846,7 +848,7 @@ fn differential_base_oracle_from_committed_9aff911e_snapshot() {
         let c31_dir = tempfile::tempdir().unwrap();
         let status = Command::new(&py)
             .args([
-                root.join("paper/cpc/scripts/make_corpus31.py")
+                root.join("tests/corpus31/make_corpus31.py")
                     .to_str()
                     .unwrap(),
                 "--out",

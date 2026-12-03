@@ -12,8 +12,8 @@ neb_band_3.con
   are the reactant, the saddle, and the descending image.
 
 pt100_slab.con
-  Pt(100) 2x2x2 plus a hollow adatom, the geometry of
-  paper/cpc/scripts/failure_matrix.py fixture(), without velocities.
+  Pt(100) 2x2x2 plus a hollow adatom, without velocities.
+  The paper lives in a separate repository.
   The bottom four atoms are fixed on every axis. The adatom is fixed
   in z only. Ids are 17, 3, 11, 5, 23, 2, 13, 7, 41. Positions include
   that fixture's seed-20261014 perturbation of 1e-3 angstrom.

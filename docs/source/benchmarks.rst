@@ -175,7 +175,8 @@ Cite only JSON that records a host, a UTC date, a commit, and Cargo features.
 The host field is the CPU model when the run stored one, and ``unrecorded``
 when it did not.
 ``benches/results/multiformat_traj.json``, ``ase_traj_vs_con.json``, and
-``h5md_vs_con.json`` are the paper-facing artifacts. A number without those
+``h5md_vs_con.json`` are the comparison artifacts. The paper lives in a
+separate repository. A number without those
 fields is a local plot, not a table.
 
 Chemfiles ingress vs native CON is an equal-geometry wall comparison:
@@ -230,7 +231,7 @@ the code, not a promise about every host):
   (``PARALLEL_BYTES_THRESHOLD`` in ``src/iterators.rs``). Sequential vs
   pinned workers: ``examples/wall_scale_harness.rs`` writes
   ``benches/results/wall_scale.json`` (host, date, commit). That JSON is
-  Table io in ``paper/cpc/main.tex``. Do not mix it with the Python
+  the wall-time table. Do not mix it with the Python
   ``readcon.read_con`` wall table.
 
 - Weak scaling grows the frame count with the worker count:
@@ -346,7 +347,7 @@ Head to head
 ``benchmarks/workflow/Snakefile`` target ``h2h`` runs one rule per reader.
 Each rule calls an asv class under ``bench/h2h/asv/``.
 The class sets ``timeout = 600`` and defines ``time_*`` and ``track_*`` methods.
-Paper numbers come from those rules.
+Measured numbers come from those rules.
 The same-file table reads one con file: readcon from C, Fortran, and Python, the upstream eon client, eon Python, and the Atomic Simulation Environment (ASE) with the eon format.
 The nearest-native table reads different files that carry the same atoms and the same cell.
 NumPy reads an npy coordinate array, which has no cell.
@@ -357,7 +358,6 @@ MDAnalysis reads a PDB file with a CRYST1 record.
 ``scripts/check_version_sot.sh`` scans the tree for the package version string.
 It allows that string only in a fixed list of packaging files and in ``docs/source`` rst pages.
 A file outside that list fails the scan.
-The paper directory is outside the list, so a full ``cargo test`` reports those paths.
 The 207 library tests do not run that scan.
 A row passes only when the atom count, the cell, and the coordinates match.
 NumPy has no cell, so that row fails the cell check.

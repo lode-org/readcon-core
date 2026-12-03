@@ -11,9 +11,10 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from paper_root import paper_cpc
+
 BENCH = Path(__file__).resolve().parent
 ROOT = BENCH.parents[1]
-CPC = ROOT / "paper" / "cpc"
 
 SAVED_RECORD_PREFIXES = (
     "bench/h2h/scaling",
@@ -22,11 +23,13 @@ SAVED_RECORD_PREFIXES = (
     "bench/h2h/results",
     "bench/h2h/logs",
     "bench/fidelity/results",
-    "paper/cpc/bench/results/r0174",
-    "paper/cpc/bench/results/v0.23.3",
-    "paper/cpc/data",
-    "paper/cpc/logs",
     "benches/results",
+)
+PAPER_SAVED_PREFIXES = (
+    "bench/results/r0174",
+    "bench/results/v0.23.3",
+    "data",
+    "logs",
 )
 
 
@@ -61,7 +64,25 @@ def require_clean_and_remote() -> str:
 
 
 def refuse_saved_output(path_str: str) -> None:
-    resolved = Path(ROOT, path_str).resolve()
+    resolved = Path(path_str)
+    if not resolved.is_absolute():
+        resolved = (ROOT / path_str).resolve()
+    else:
+        resolved = resolved.resolve()
+    raw_root = os.environ.get("READCON_PAPER_ROOT", "").strip()
+    if raw_root:
+        cpc = Path(raw_root).expanduser().resolve() / "cpc"
+        try:
+            rel_cpc = resolved.relative_to(cpc).as_posix()
+        except ValueError:
+            rel_cpc = ""
+        if rel_cpc:
+            for prefix in PAPER_SAVED_PREFIXES:
+                if rel_cpc == prefix or rel_cpc.startswith(prefix + "/"):
+                    raise SystemExit(
+                        f"refusing to write a saved record directory: {resolved}"
+                    )
+            return
     try:
         rel = resolved.relative_to(ROOT.resolve()).as_posix()
     except ValueError as exc:
@@ -74,7 +95,7 @@ def refuse_saved_output(path_str: str) -> None:
 def run_dlpack_cost(cpc_out: Path, repeats: int) -> None:
     if repeats < 6:
         raise SystemExit("repeats must be at least 6")
-    manifest = CPC / "bench" / "dlpack_cost" / "Cargo.toml"
+    manifest = paper_cpc() / "bench" / "dlpack_cost" / "Cargo.toml"
     subprocess.run(
         ["cargo", "build", "--release", "--manifest-path", str(manifest)],
         cwd=ROOT,
@@ -82,7 +103,7 @@ def run_dlpack_cost(cpc_out: Path, repeats: int) -> None:
     )
     from sample_protocol import core_list, serial_cpu
 
-    binary = CPC / "bench" / "dlpack_cost" / "target" / "release" / "dlpack_cost"
+    binary = paper_cpc() / "bench" / "dlpack_cost" / "target" / "release" / "dlpack_cost"
     pin = serial_cpu()
     proc = subprocess.run(
         ["taskset", "-c", pin, str(binary)],
@@ -94,7 +115,7 @@ def run_dlpack_cost(cpc_out: Path, repeats: int) -> None:
     body = proc.stdout if proc.stdout.endswith("\n") else proc.stdout + "\n"
     when = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     header = (
-        f"date_utc={when}\ncommand={binary.relative_to(ROOT)}\n"
+        f"date_utc={when}\ncommand={binary}\n"
         f"cpus={core_list()}\npinned={pin}\n"
     )
     data_dir = cpc_out / "data"
@@ -108,7 +129,7 @@ def run_dlpack_cost(cpc_out: Path, repeats: int) -> None:
         header + body + "exit=0\n", encoding="utf-8"
     )
 
-    sys.path.insert(0, str(CPC / "scripts"))
+    sys.path.insert(0, str(paper_cpc() / "scripts"))
     import bench_dlpack
 
     bench_dlpack.OUT = gen_dir
@@ -129,7 +150,7 @@ def run_mpi_v2(cpc_out: Path, repeats: int) -> None:
     results_dir = cpc_out / "results" / "v2"
     logs_dir.mkdir(parents=True, exist_ok=True)
     results_dir.mkdir(parents=True, exist_ok=True)
-    sys.path.insert(0, str(CPC / "bench"))
+    sys.path.insert(0, str(paper_cpc() / "bench"))
     import run_mpi_v2
 
     run_mpi_v2.OUT = results_dir
@@ -141,7 +162,7 @@ def run_mpi_v2(cpc_out: Path, repeats: int) -> None:
 def run_mpi_fallback(cpc_out: Path) -> None:
     logs_dir = cpc_out / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
-    sys.path.insert(0, str(CPC / "scripts"))
+    sys.path.insert(0, str(paper_cpc() / "scripts"))
     import mpi_fallback
 
     mpi_fallback.LOG = logs_dir / "mpi-fallback.log"
@@ -155,7 +176,7 @@ def run_reader_exchange_cpc(cpc_out: Path, repeats: int) -> None:
         raise SystemExit("repeats must be at least 6")
     logs_dir = cpc_out / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
-    sys.path.insert(0, str(CPC / "scripts"))
+    sys.path.insert(0, str(paper_cpc() / "scripts"))
     import bench_readers
 
     bench_readers.LOG = logs_dir / "reader-exchange.log"
@@ -173,7 +194,7 @@ def run_db_appendix(cpc_out: Path, repeats: int) -> None:
     env = os.environ.copy()
     env["READCON_DB_REPEATS"] = str(max(12, repeats))
     subprocess.run(
-        [sys.executable, str(CPC / "scripts" / "make_db_traces.py")],
+        [sys.executable, str(paper_cpc() / "scripts" / "make_db_traces.py")],
         cwd=ROOT,
         env=env,
         check=True,
@@ -181,7 +202,7 @@ def run_db_appendix(cpc_out: Path, repeats: int) -> None:
     subprocess.run(
         [
             sys.executable,
-            str(CPC / "scripts" / "measure_db.py"),
+            str(paper_cpc() / "scripts" / "measure_db.py"),
             "--out",
             str(db_out),
         ],
@@ -197,7 +218,7 @@ def run_novel_fidelity(cpc_out: Path) -> None:
     subprocess.run(
         [
             sys.executable,
-            str(CPC / "scripts" / "measure_novel.py"),
+            str(paper_cpc() / "scripts" / "measure_novel.py"),
             "--out",
             str(novel_out),
         ],
@@ -248,7 +269,7 @@ def require_scaling_threadfix(scaling_out: Path) -> None:
 def write_threadfix_table(scaling_out: Path, cpc_out: Path) -> None:
     """Write the paper table, refusing an after-only threadfix record."""
     sys.path.insert(0, str(BENCH))
-    sys.path.insert(0, str(CPC / "scripts"))
+    sys.path.insert(0, str(paper_cpc() / "scripts"))
     import threadfix_tables
 
     payload = threadfix_tables.load(scaling_out / "threadfix-before-after.json")
@@ -266,21 +287,25 @@ def write_superseded_markers(
     cpc_out: Path,
 ) -> None:
     require_scaling_threadfix(scaling_out)
+    cpc = paper_cpc()
     replacements = {
         ROOT / "bench/h2h/scaling/rel1": scaling_out,
         ROOT / "bench/h2h/scaling/v0.23.3/mpi-pwrite": scaling_out / "camp24",
         ROOT / "bench/h2h/formats/v0.23.3": formats_out,
         ROOT / "bench/h2h/million/v0.23.3": million_out,
-        ROOT / "paper/cpc/bench/results/v0.23.3/million": million_results_out,
-        ROOT / "paper/cpc/data/db": cpc_out / "data" / "db",
-        ROOT / "paper/cpc/data/novel": cpc_out / "data" / "novel",
-        ROOT / "paper/cpc/data/mpi": cpc_out / "results" / "v2",
-        ROOT / "paper/cpc/logs": cpc_out / "logs",
+        cpc / "bench/results/v0.23.3/million": million_results_out,
+        cpc / "data/db": cpc_out / "data" / "db",
+        cpc / "data/novel": cpc_out / "data" / "novel",
+        cpc / "data/mpi": cpc_out / "results" / "v2",
+        cpc / "logs": cpc_out / "logs",
     }
     for old_dir, new_dir in replacements.items():
         if not old_dir.is_dir():
             continue
-        rel_new = new_dir.resolve().relative_to(ROOT.resolve()).as_posix()
+        try:
+            rel_new = new_dir.resolve().relative_to(ROOT.resolve()).as_posix()
+        except ValueError:
+            rel_new = new_dir.resolve().as_posix()
         (old_dir / "SUPERSEDED.md").write_text(
             f"Superseded by {rel_new}.\nTip: {tip}.\n",
             encoding="utf-8",
@@ -309,19 +334,19 @@ def finalize_paper(
     env["MILLION_RESULTS_DIR"] = str(million_results_out.resolve())
 
     subprocess.run(
-        [sys.executable, str(CPC / "scripts" / "clause_coverage.py")],
+        [sys.executable, str(paper_cpc() / "scripts" / "clause_coverage.py")],
         cwd=ROOT,
         env=env,
         check=True,
     )
     subprocess.run(
-        [sys.executable, str(CPC / "scripts" / "regen_paper.py")],
+        [sys.executable, str(paper_cpc() / "scripts" / "regen_paper.py")],
         cwd=ROOT,
         env=env,
         check=True,
     )
     subprocess.run(
-        [sys.executable, str(CPC / "scripts" / "trace_numbers.py"), "--check"],
+        [sys.executable, str(paper_cpc() / "scripts" / "trace_numbers.py"), "--check"],
         cwd=ROOT,
         env=env,
         check=True,

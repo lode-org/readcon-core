@@ -2,8 +2,8 @@
 
 The Claisen construction is the one in
 ``tests/python/test_atom_correspondence.py``. The slab is the Pt(100)
-fixture in ``paper/cpc/scripts/failure_matrix.py`` without that
-function's velocities.
+fixture with one hollow adatom and no velocities. The paper lives in a
+separate repository.
 """
 
 from __future__ import annotations

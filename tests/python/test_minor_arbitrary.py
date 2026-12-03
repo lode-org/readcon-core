@@ -599,7 +599,7 @@ def test_differential_against_committed_base_oracle_in_python():
     assert len(tracked) == 70
     for rel, expected in tracked.items():
         p = str(REPO_ROOT / rel)
-        if rel == "paper/cpc/src/figures/generated/survey_frame.con":
+        if rel == "tests/fixtures/survey_frame.con":
             frames = readcon.read_con(p)
             assert len(frames) == 1, rel
             frame = frames[0]
@@ -613,8 +613,10 @@ def test_differential_against_committed_base_oracle_in_python():
             # Line 2 is the header this writer stamps. Every other line is
             # the file body at the oracle's base commit.
             base = oracle["provenance"]["base_commit"]
+            # The base commit stored this frame in the manuscript tree.
+            historical = "paper/cpc/src/figures/generated/survey_frame.con"
             shown = subprocess.run(
-                ["git", "-C", str(REPO_ROOT), "show", f"{base}:{rel}"],
+                ["git", "-C", str(REPO_ROOT), "show", f"{base}:{historical}"],
                 check=True,
                 capture_output=True,
                 text=True,
@@ -770,7 +772,7 @@ def test_corpus31_differential_against_base_oracle_in_python(tmp_path):
     subprocess.run(
         [
             sys.executable,
-            str(REPO_ROOT / "paper/cpc/scripts/make_corpus31.py"),
+            str(REPO_ROOT / "tests/corpus31/make_corpus31.py"),
             "--out",
             str(corpus_dir),
         ],

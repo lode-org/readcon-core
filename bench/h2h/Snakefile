@@ -156,16 +156,6 @@ RERUN_SCALING = _canonical_repo_path(
 RERUN_FORMATS = _canonical_repo_path(
     str(config.get("formats_out", f"bench/h2h/formats/{RERUN_TAG}")).rstrip("/")
 )
-RERUN_MILLION_RESULTS = _canonical_repo_path(
-    str(
-        config.get(
-            "million_results_out", f"paper/cpc/bench/results/{RERUN_TAG}/million"
-        )
-    ).rstrip("/")
-)
-RERUN_CPC = _canonical_repo_path(
-    str(config.get("cpc_out", f"paper/cpc/campaign/{RERUN_TAG}")).rstrip("/")
-)
 _RERUN_RULES = {
     "rerun_release",
     "rerun_paper",
@@ -190,6 +180,55 @@ _RERUN_RULES = {
     "rerun_parse_limiter",
 }
 _REQUESTED_CLI = _cli_targets()
+_PAPER_MISSING = (
+    "READCON_PAPER_ROOT is unset. Set it to a checkout of "
+    "HaoZeke/readcon_paper. The CPC manuscript and its campaign "
+    "scripts live in that checkout under cpc/."
+)
+
+
+def _output_path(raw):
+    # A paper campaign may write into the external checkout. Every other
+    # destination stays inside this repository.
+    text = str(raw).rstrip("/")
+    path = Path(text)
+    if path.is_absolute():
+        resolved = path.resolve()
+        raw_root = os.environ.get("READCON_PAPER_ROOT", "").strip()
+        if raw_root:
+            root = Path(raw_root).expanduser().resolve()
+            if resolved == root or root in resolved.parents:
+                return resolved.as_posix()
+        raise SystemExit("refusing to write a saved record")
+    return _canonical_repo_path(text)
+
+
+def _paper_cpc_dir(requested):
+    needs_paper = any(target in _RERUN_RULES for target in requested)
+    raw_root = os.environ.get("READCON_PAPER_ROOT", "").strip()
+    if not raw_root:
+        # Output overrides do not name a paper checkout. A campaign target
+        # stops here, before any default or configured path is planned.
+        if needs_paper:
+            raise SystemExit(_PAPER_MISSING)
+        return Path("build", "cpc-campaign-unset")
+    root = Path(raw_root).expanduser().resolve()
+    if not root.is_dir():
+        raise SystemExit(f"READCON_PAPER_ROOT is not a directory: {root}")
+    return root / "cpc"
+
+
+_PAPER_CPC = _paper_cpc_dir(_REQUESTED_CLI)
+RERUN_MILLION_RESULTS = _output_path(
+    config.get(
+        "million_results_out",
+        _PAPER_CPC / "bench" / "results" / RERUN_TAG / "million",
+    )
+)
+RERUN_CPC = _output_path(
+    config.get("cpc_out", _PAPER_CPC / "campaign" / RERUN_TAG)
+)
+_MILLION_RELEASE_SCRIPT = str(_PAPER_CPC / "bench" / "write_million_release.py")
 _IS_RERUN = any(
     t in _RERUN_RULES
     or t.startswith((RERUN_FORMATS + "/", RERUN_CPC + "/", RERUN_MILLION_RESULTS + "/"))
@@ -731,7 +770,7 @@ def _refuse_million_target(targets):
 
 
 def _refuse_release_saved_path(path):
-    normalized = _canonical_repo_path(path)
+    normalized = _output_path(path)
     saved_prefixes = (
         "bench/h2h/scaling",
         "bench/h2h/formats/v0.23.3",
@@ -739,12 +778,26 @@ def _refuse_release_saved_path(path):
         "bench/h2h/results",
         "bench/h2h/logs",
         "bench/fidelity/results",
-        "paper/cpc/bench/results/r0174",
-        "paper/cpc/bench/results/v0.23.3",
-        "paper/cpc/data",
-        "paper/cpc/logs",
         "benches/results",
     )
+    paper_saved = (
+        "bench/results/r0174",
+        "bench/results/v0.23.3",
+        "data",
+        "logs",
+    )
+    raw_root = os.environ.get("READCON_PAPER_ROOT", "").strip()
+    if raw_root:
+        cpc = Path(raw_root).expanduser().resolve() / "cpc"
+        try:
+            rel_cpc = Path(normalized).resolve().relative_to(cpc).as_posix()
+        except ValueError:
+            rel_cpc = ""
+        for prefix in paper_saved:
+            if rel_cpc == prefix or rel_cpc.startswith(prefix + "/"):
+                raise SystemExit(f"refusing to write a saved record: {normalized}")
+        if rel_cpc:
+            return
     for prefix in saved_prefixes:
         canon = _canonical_repo_path(prefix)
         if normalized == canon or normalized.startswith(canon + "/"):
@@ -1220,12 +1273,13 @@ rule rerun_million_summary:
         f"{RERUN_MILLION_RESULTS}/million_hold.json",
         f"{RERUN_MILLION_RESULTS}/peers_n1e6.json",
     params:
+        script=_MILLION_RELEASE_SCRIPT,
         log=f"{MILLION}/cross-format.log",
         hold=f"{RERUN_MILLION_RESULTS}/million_hold.json",
         peers=f"{RERUN_MILLION_RESULTS}/peers_n1e6.json",
     threads: 999
     shell:
-        "python3 paper/cpc/bench/write_million_release.py {params.log} --hold {params.hold} --peers {params.peers}"
+        "python3 {params.script} {params.log} --hold {params.hold} --peers {params.peers}"
 
 
 rule rerun_mpi_cost:

@@ -4,9 +4,9 @@
 ``plot_restored.py`` divides 10000 by the one-thread and eight-thread
 medians of ``readcon``, ``readcon_fields`` and ``readcon_coords``. Those
 cells are timed here, on this commit, from one CON trajectory of
-``resources/test/cuh2.con``. The trajectory is the seeded Langevin run
-``paper/cpc/bench/make_payloads.py`` uses (seed 20261030, ASE EMT, 300 K,
-1 fs). The SHA-256 of ``traj.con`` is stored beside the cells so a later
+``resources/test/cuh2.con``. The trajectory is a seeded Langevin run
+(seed 20261030, ASE EMT, 300 K, 1 fs). The SHA-256 of ``traj.con`` is
+stored beside the cells so a later
 run can see it read the same file.
 
 Each cell is a fresh process. The child pins itself, reads the warm file
@@ -31,8 +31,15 @@ from campaign_protocol import head_sha, stamp_file
 from sample_protocol import core_list, pin_cores
 
 ROOT = Path(__file__).resolve().parents[2]
-BENCH = ROOT / "paper" / "cpc" / "bench"
-sys.path.insert(0, str(BENCH))
+
+
+def _paper_bench() -> Path:
+    from paper_root import paper_cpc
+
+    bench = paper_cpc() / "bench"
+    if str(bench) not in sys.path:
+        sys.path.insert(0, str(bench))
+    return bench
 
 CELLS = (
     ("readcon", 1),
@@ -57,6 +64,7 @@ def payload_dir(frames: int) -> Path:
 
 def ensure_payload(frames: int) -> tuple[Path, str]:
     """Write the pinned CON files. Reuse them when ``traj.con`` still matches."""
+    _paper_bench()
     import make_payloads as mp
 
     work = payload_dir(frames)
@@ -92,7 +100,7 @@ def one_cell(work: Path, reader: str, threads: int) -> dict:
     env["RC_PAYLOADS"] = str(work)
     env.pop("PYTHONPATH", None)
     proc = subprocess.Popen(
-        [sys.executable, str(BENCH / "bench_child.py"), reader, str(threads)],
+        [sys.executable, str(_paper_bench() / "bench_child.py"), reader, str(threads)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

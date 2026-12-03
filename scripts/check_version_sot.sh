@@ -195,106 +195,18 @@ allow_exact = {
     "include/readcon-core-version.h",
     "packaging/wrapdb/readcon-core.wrap",
     "README.md",
-    # Cargo writes the path dependency's version into these lockfiles.
+    # Cargo writes the path dependency's version into this lockfile.
     # A lockfile that omits it is not a lockfile cargo will keep.
-    "paper/cpc/bench/mpi_cost/Cargo.lock",
-    "paper/cpc/bench/dlpack_cost/Cargo.lock",
-    "paper/cpc/bench/readcon-bench/Cargo.lock",
     "tests/minimage-link/Cargo.lock",
     # The release-guard fixtures name the current package version on purpose.
     "tests/python/test_check_release_artifacts.py",
-    # The one macro the paper reads. scripts/cargo_version_tex.py writes
-    # it from Cargo.toml, and the Snakemake rule cargo_version runs that.
-    "paper/cpc/src/cargo_version.tex",
 }
-# gen_spec_supp.py records a measured release-preparation tree in a
-# version-named file. An unmeasured release is pending, not a reason to
-# manufacture a placeholder record.
-spec_measurement = f"paper/cpc/data/spec/spec-measurement-{version}.json"
-if (root / spec_measurement).is_file():
-    allow_exact.add(spec_measurement)
-else:
-    print(f"PENDING: {spec_measurement} has not been measured")
-# The measured file is the rerun of gen_spec_supp.py --measure. It names
-# the stored record in supersedes. The stored file stays byte-identical.
-spec_measured = f"paper/cpc/data/spec/spec-measurement-{version}-measured.json"
-if (root / spec_measured).is_file():
-    allow_exact.add(spec_measured)
-else:
-    print(f"PENDING: {spec_measured} has not been measured")
-# A later rerun writes -measured-<n>.json and supersedes the newest file.
-for later in sorted((root / "paper/cpc/data/spec").glob(f"spec-measurement-{version}-measured-*.json")):
-    allow_exact.add(later.relative_to(root).as_posix())
-for extra in sorted(
-    (root / "paper/cpc/data/spec").glob(f"spec-measurement-{version}-*.json")
-):
-    allow_exact.add(extra.relative_to(root).as_posix())
-clause_coverage = f"paper/cpc/data/spec/clause_coverage-{version}.json"
-if (root / clause_coverage).is_file():
-    allow_exact.add(clause_coverage)
-else:
-    print(f"PENDING: {clause_coverage} has not been measured")
-clause_recount = f"paper/cpc/data/spec/clause_coverage-{version}-recount.json"
-if (root / clause_recount).is_file():
-    allow_exact.add(clause_recount)
-else:
-    print(f"PENDING: {clause_recount} has not been measured")
-# The sources file is the count clause_coverage.py writes. The recount stays
-# byte-identical because it embeds the hand-entered REASONS text.
-clause_sources = f"paper/cpc/data/spec/clause_coverage-{version}-sources.json"
-if (root / clause_sources).is_file():
-    allow_exact.add(clause_sources)
-else:
-    print(f"PENDING: {clause_sources} has not been measured")
-for later in sorted((root / "paper/cpc/data/spec").glob(f"clause_coverage-{version}-sources-*.json")):
-    allow_exact.add(later.relative_to(root).as_posix())
-for extra in sorted(
-    (root / "paper/cpc/data/spec").glob(f"clause_coverage-{version}-*.json")
-):
-    allow_exact.add(extra.relative_to(root).as_posix())
-# The like-for-like rows, samples and summary name the build they measured.
-# A later release must not rewrite those fields.
-allow_exact.update({
-    "paper/cpc/bench-like-for-like/results/rows.csv",
-    "paper/cpc/bench-like-for-like/results/samples.csv",
-    "paper/cpc/bench-like-for-like/results/summary.csv",
-})
-for extra in sorted((root / "paper/cpc/data").glob("referee_probes-*.json")):
-    allow_exact.add(extra.relative_to(root).as_posix())
 # Measured campaigns keep the package version they were timed with.
 # A later release must not rewrite that field to VERSION.
 recorded_results = {
     "bench/fidelity/results/fidelity.json",
     "bench/fidelity/results/timing.json",
     "bench/h2h/versions.json",
-    "paper/cpc/data/claisen/readcon-build.json",
-    "paper/cpc/data/spec/version_drift.json",
-    "paper/cpc/data/spec/corpus_recount.json",
-    "paper/cpc/data/spec/corpus_recount-2.json",
-    *(
-        later.relative_to(root).as_posix()
-        for later in sorted((root / "paper/cpc/data/spec").glob("corpus_recount-*.json"))
-    ),
-    # Append-only remeasurements. The unversioned 0.17.4 files stay put and
-    # do not name this package version.
-    *(
-        later.relative_to(root).as_posix()
-        for later in sorted((root / "paper/cpc/data").glob("survey_frame-*.json"))
-    ),
-    *(
-        later.relative_to(root).as_posix()
-        for later in sorted(
-            (root / "paper/cpc/data/failure").glob("version_safety-*.json")
-        )
-    ),
-    *(
-        later.relative_to(root).as_posix()
-        for later in sorted((root / "paper/cpc/data").glob("test_run-*.json"))
-    ),
-    *(
-        later.relative_to(root).as_posix()
-        for later in sorted((root / "paper/cpc/data/failure").glob("matrix-*.json"))
-    ),
 }
 skip_dirs = {
     ".git",
@@ -318,17 +230,10 @@ skip_dirs = {
 # only reached by a stray walk, and this prefix drops it too.
 skip_prefixes = (
     "bench/",
-    "paper/cpc/bench/results/r0174/million/SUPERSEDED.md",
-    # version_map.tex names the library that wrote it. That is a measurement.
-    "paper/cpc/src/figures/generated/version_map.tex",
 )
-# The Claisen campaign records this package's version beside the Baker
-# geometry source_commit. That commit is not a readcon-core commit, so
-# the campaign file cannot itself satisfy the recorded-result walk. The
-# append-only build record names the commit that stored the campaign,
-# and the walk below requires the campaign's readcon version to be the
-# VERSION of that commit. Exempting the campaign without that check
-# would let the embedded version drift.
+# A recorded result may name another file in ``record``. That file keeps
+# the measured readcon version, and the source commit must be the one
+# that stored those bytes.
 measured_campaigns = set()
 for rel in sorted(recorded_results):
     build_path = root / rel

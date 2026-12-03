@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""Rerun the paper's reader-exchange campaign on this commit.
+"""Rerun the reader-exchange campaign on this commit.
 
-The workload is the one in ``paper/cpc/scripts/bench_readers.py``: one
-trajectory of 32 copper atoms, fresh process per sample, VmHWM after the
-read minus VmHWM after the import. The paper's log used 100000 frames
-and six repeats. This run is serial. Each sample is pinned to one
-physical core, because none of these arms ask for a thread pool. One
-untimed round, then the timed rounds. An arm whose warm IQR/median is
-still over 10% is repeated at n=12. The raw log keeps every sample.
-``reader-exchange.json`` is what ``paper/cpc/scripts/plot_union_extra.py``
-reads for the timing, ratio and memory figures.
+The workload is one trajectory of 32 copper atoms, fresh process per
+sample, VmHWM after the read minus VmHWM after the import. The recorded
+log used 100000 frames and six repeats. This run is serial. Each sample
+is pinned to one physical core, because none of these arms ask for a
+thread pool. One untimed round, then the timed rounds. An arm whose warm
+IQR/median is still over 10% is repeated at n=12. The raw log keeps every
+sample. ``reader-exchange.json`` stores the timing, ratio and memory
+figures. The paper lives in a separate repository.
 """
 
 from __future__ import annotations
@@ -33,8 +32,37 @@ import numpy as np
 from campaign_protocol import head_sha, stamp_file
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "paper" / "cpc" / "scripts"))
-import bench_readers as br  # noqa: E402
+
+
+class _PaperReaders:
+    """Import ``bench_readers`` from the paper checkout on first use."""
+
+    def __init__(self) -> None:
+        self._mod = None
+
+    def _load(self):
+        if self._mod is None:
+            from paper_root import paper_cpc
+
+            scripts = paper_cpc() / "scripts"
+            if str(scripts) not in sys.path:
+                sys.path.insert(0, str(scripts))
+            import bench_readers
+
+            self._mod = bench_readers
+        return self._mod
+
+    def __getattr__(self, name):
+        return getattr(self._load(), name)
+
+    def __setattr__(self, name, value):
+        if name == "_mod":
+            object.__setattr__(self, name, value)
+            return
+        setattr(self._load(), name, value)
+
+
+br = _PaperReaders()
 
 WORK = ROOT / "bench" / "h2h" / "work" / "reader-exchange"
 

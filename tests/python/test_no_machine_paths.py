@@ -44,7 +44,6 @@ ROOTS = (
     "benchmarks/",
     "benches/",
     "fuzz/",
-    "paper/",
     ".github/",
     "cmake/",
     "packaging/",
@@ -181,7 +180,6 @@ def allowlist() -> dict[str, list[tuple[str, str]]]:
     """Exact lines, each with the reason it may contain a prefix."""
     system_temp = PATHS[0]
     alternate_temp = PATHS[1]
-    home = PATHS[2][:-1]
     agent = PATHS[3]
     listed = "PATHS = (" + ", ".join('"' + item + '"' for item in PATHS) + ")"
     manifest_lookup = (
@@ -234,42 +232,6 @@ def allowlist() -> dict[str, list[tuple[str, str]]]:
             ('self.assertNotIn("' + system_temp + '", text)', rejects),
             ('self.assertNotIn("' + agent + '", text)', rejects),
         ],
-        "paper/cpc/scripts/check_names.py": [
-            (
-                "'for token in (\""
-                + agent
-                + '", "'
-                + system_temp
-                + '", "'
-                + home
-                + '", "/cursor", "~/", "_home_")\',',
-                "names the path-drop line, which is not a destination",
-            ),
-        ],
-        "paper/cpc/scripts/logged_cmd.py": [
-            (
-                'for token in ("'
-                + agent
-                + '", "'
-                + system_temp
-                + '", "'
-                + home
-                + '", "/cursor", "~/", "_home_")',
-                "drops a log line that still contains a machine path",
-            ),
-        ],
-        "paper/cpc/scripts/eon_build_log.py": [
-            (
-                'for token in ("'
-                + agent
-                + '", "'
-                + system_temp
-                + '", "'
-                + home
-                + '", "/cursor", "~/", "_home_")',
-                "drops a log line that still contains a machine path",
-            ),
-        ],
         "build.rs": [
             (
                 'let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());',
@@ -298,8 +260,8 @@ def _has_machine_path(line: str) -> bool:
 
 
 def _result_scope(path: str) -> bool:
-    """Benchmarks, paper scripts, and examples must not use the system scratch APIs."""
-    if path.startswith(("benchmarks/", "benches/", "paper/", "examples/")):
+    """Benchmarks and examples must not use the system scratch APIs."""
+    if path.startswith(("benchmarks/", "benches/", "examples/")):
         return True
     return path.startswith("bench/") and scanned(path)
 
@@ -527,7 +489,7 @@ def superseded_paths() -> set[str]:
     The stored file stays byte-identical; the scanner follows the link.
     """
     found: set[str] = set()
-    for base in (ROOT / "paper" / "cpc" / "data", ROOT / "data"):
+    for base in (ROOT / "data",):
         if not base.is_dir():
             continue
         for path in base.rglob("*"):
@@ -555,7 +517,6 @@ def superseded_paths() -> set[str]:
 def test_tracked_sources_have_no_machine_paths() -> None:
     found: list[str] = []
     stale = superseded_paths()
-    assert "paper/cpc/data/claisen/PROVENANCE" in stale
     for path in tracked_sources():
         if path in stale:
             continue

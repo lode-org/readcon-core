@@ -4166,7 +4166,7 @@
       ],
       "status": "ok"
     },
-    "paper/cpc/data/v31_large_ids.con": {
+    "tests/fixtures/v31_large_ids.con": {
       "canonical_line2": "{\"con_spec_minor\":1,\"con_spec_version\":3,\"units\":{\"energy\":\"eV\",\"length\":\"angstrom\",\"mass\":\"amu\",\"time\":\"fs\"}}",
       "frames": [
         {
@@ -4180,7 +4180,7 @@
       ],
       "status": "ok"
     },
-    "paper/cpc/src/figures/generated/survey_frame.con": {
+    "tests/fixtures/survey_frame.con": {
       "canonical_line2": "{\"con_spec_minor\":1,\"con_spec_version\":3,\"pbc\":[true,true,false],\"sections\":[\"velocities\"],\"units\":{\"energy\":\"eV\",\"length\":\"angstrom\",\"mass\":\"amu\",\"time\":\"(amu*angstrom^2/eV)^0.5\"}}",
       "frames": [
         {
