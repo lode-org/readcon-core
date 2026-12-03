@@ -4,6 +4,53 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// `--offline` keeps a warm cache off the network. A default-feature
+/// job has not fetched the python crates, so a download error retries
+/// once without `--offline`.
+fn python_cdylib(root: &Path, target_dir: &Path) -> std::process::ExitStatus {
+    let invoke = |offline: bool| {
+        let mut cmd = Command::new("cargo");
+        cmd.arg("rustc").arg("--locked");
+        if offline {
+            cmd.arg("--offline");
+        }
+        cmd.args([
+            "--release",
+            "--lib",
+            "--features",
+            "python",
+            "--crate-type",
+            "cdylib",
+            "--target-dir",
+        ])
+        .arg(target_dir)
+        .arg("--manifest-path")
+        .arg(root.join("Cargo.toml"))
+        .output()
+        .expect("cargo rustc wheel module")
+    };
+
+    let offline = invoke(true);
+    if offline.status.success() {
+        return offline.status;
+    }
+    let stderr = String::from_utf8_lossy(&offline.stderr);
+    let missing_crate =
+        stderr.contains("failed to download") || stderr.contains("--offline was specified");
+    if !missing_crate {
+        eprint!("{}", String::from_utf8_lossy(&offline.stdout));
+        eprint!("{stderr}");
+        return offline.status;
+    }
+    eprintln!("python cdylib: crate was not downloaded; retrying without --offline");
+    let online = invoke(false);
+    if !online.status.success() {
+        eprint!("{}", String::from_utf8_lossy(&online.stdout));
+        eprint!("{}", String::from_utf8_lossy(&online.stderr));
+    }
+    online.status
+}
+
 fn work_dir() -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let base = std::env::var_os("CARGO_TARGET_DIR")
@@ -28,24 +75,10 @@ fn python_module_and_rlib_consumer_load_together() {
     std::fs::create_dir_all(work.join("consumer/src")).expect("consumer source");
 
     let wheel_target = work.join("wheel-target");
-    let wheel_build = Command::new("cargo")
-        .args([
-            "rustc",
-            "--locked",
-            "--release",
-            "--lib",
-            "--features",
-            "python",
-            "--crate-type",
-            "cdylib",
-            "--target-dir",
-        ])
-        .arg(&wheel_target)
-        .arg("--manifest-path")
-        .arg(root.join("Cargo.toml"))
-        .status()
-        .expect("cargo rustc wheel module");
-    assert!(wheel_build.success(), "Python module build failed");
+    assert!(
+        python_cdylib(root, &wheel_target).success(),
+        "Python module build failed"
+    );
     let wheel = wheel_target.join("release/libreadcon_core.so");
     assert!(wheel.is_file(), "missing {}", wheel.display());
     let wheel_symbols = Command::new("nm")
