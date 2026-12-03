@@ -511,6 +511,9 @@ All notable changes to this project will be documented in this file. See [conven
   rejected instead of saturating to `typemax(UInt64)`, and
   `con_spec_patch` above `u64` is rejected by the builder instead of
   being stripped on a major below 4.
+- The shipped C header `CON_SPEC_VERSION` is 4, the same value as
+  `RKR_CON_SPEC_VERSION` and the crate constant. Downstream gpridge
+  compared written frames to the stale macro.
 
 ### Improved Documentation
 

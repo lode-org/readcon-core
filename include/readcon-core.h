@@ -87,12 +87,16 @@ namespace readcon {
  * - Version 2: column 5 is the original atom index before type-based
  *   grouping; JSON line 2 with at least `{"con_spec_version": 2}`.
  * - Version 3: same as v2 plus **required** `units` object on JSON **line 2**
- *   with non-empty `length` and `energy`. Writers emit canonical names
- *   (`angstrom`, `eV`, `fs`); see `units::canonicalize_unit_expression`.
+ *   with non-empty `length` and `energy`. Every minor keeps the version 3.0
+ *   meaning of `units.time`: velocities are `units.length` per the natural
+ *   time unit, and `units.time` is not trusted (CON-units.8, CON-units.9).
+ * - Version 4: `units.time` is authoritative for velocities (CON-units.10).
+ *   Writers emit canonical names (`angstrom`, `eV`) and, with velocities,
+ *   `units.time`. The spec identity is major.minor.patch (CON-status.3).
  *
  * See `docs/orgmode/spec.org` for the full specification.
  */
-#define CON_SPEC_VERSION 3
+#define CON_SPEC_VERSION 4
 
 /**
  * Breaking-change major for the public C ABI.
