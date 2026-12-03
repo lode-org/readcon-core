@@ -439,41 +439,26 @@ end
         @test a3.has_energy
     end
 
-    @testset "huge con_spec_minor saturates and duplicate keys are rejected" begin
+    @testset "con_spec_minor above u64 and duplicate keys are rejected" begin
+        u64max = "18446744073709551615"
         two64 = "18446744073709551616"
         forty = "1000000000000000000000000000000000000007"
         three_hundred = "1" * "0"^298 * "7"
         four_hundred = "1" * "0"^398 * "7"
         symbol = "(u*Å^2/eV)^0.5"
+        fit = "fits in an unsigned 64-bit integer"
 
         @test ReadCon._json_u64("{\"con_spec_minor\":7}", "con_spec_minor") == UInt64(7)
         @test ReadCon._json_u64("{}", "con_spec_minor") == UInt64(0)
-        @test ReadCon._json_u64("{\"con_spec_minor\":$two64}", "con_spec_minor") == typemax(UInt64)
-        @test ReadCon._json_u64("{\"con_spec_minor\":$forty}", "con_spec_minor") == typemax(UInt64)
-        @test ReadCon._json_u64(
-            "{\"con_spec_minor\":$three_hundred}", "con_spec_minor",
-        ) == typemax(UInt64)
-        # An integer that neither fits in UInt64 nor parses as a finite Float64 throws.
-        @test_throws ReadCon.ReadConError ReadCon._json_u64(
-            "{\"con_spec_minor\":$four_hundred}", "con_spec_minor",
-        )
-        # floor(f64::MAX) = (2^53 - 1) * 2^971. serde_json accepts integers
-        # through one less than the half-ULP step and rejects the next one.
+        # floor(f64::MAX) = (2^53 - 1) * 2^971. CON-line2.22 rejects every
+        # reserved integer above u64::MAX without saturating.
         fmax = (BigInt(2)^53 - 1) << 971
         plus1 = string(fmax + 1)
         last_finite = string(fmax + (BigInt(2)^970) - 1)
         overflow = string(fmax + BigInt(2)^970)
-        @test ReadCon._json_u64(
-            "{\"con_spec_minor\":$plus1}", "con_spec_minor",
-        ) == typemax(UInt64)
-        @test ReadCon._json_u64(
-            "{\"con_spec_minor\":$last_finite}", "con_spec_minor",
-        ) == typemax(UInt64)
-        @test_throws ReadCon.ReadConError ReadCon._json_u64(
-            "{\"con_spec_minor\":$overflow}", "con_spec_minor",
-        )
         # Every token the builder rejects throws, as in the other bindings.
         for token in (
+            two64, forty, three_hundred, four_hundred, plus1, last_finite, overflow,
             "1e309", "1E400", "1.5", "01", "00", "000", "-1", "-0", "1.0",
             "0.0", "1e0", "1e20", "true", "null", "\"1\"", "[1]", "{\"a\":1}",
             "-" * plus1, plus1 * ".0", "0" * plus1, string(fmax + BigInt(2)^971),
@@ -493,7 +478,7 @@ end
         end
         @test ReadCon._json_u64("{\"con_spec_minor\":0}", "con_spec_minor") == UInt64(0)
         @test ReadCon._json_u64(
-            "{\"con_spec_minor\":18446744073709551615}", "con_spec_minor",
+            "{\"con_spec_minor\":$u64max}", "con_spec_minor",
         ) == typemax(UInt64)
         # A nested key is not the top-level key.
         @test ReadCon._json_u64(
@@ -505,13 +490,19 @@ end
         @test ReadCon._json_u64(
             "{\"\\u0063on_spec_minor\":1}", "con_spec_minor",
         ) == UInt64(1)
-        # A substitutable huge top-level token saturates even if a nested key is earlier.
         @test ReadCon._json_u64(
+            "{\"x\":{\"con_spec_minor\":2},\"con_spec_minor\":$u64max}", "con_spec_minor",
+        ) == typemax(UInt64)
+        @test ReadCon._json_u64(
+            "{\"\\u0063on_spec_minor\":$u64max}", "con_spec_minor",
+        ) == typemax(UInt64)
+        # A top-level token above u64 is rejected even if a nested key is earlier.
+        @test_throws ReadCon.ReadConError ReadCon._json_u64(
             "{\"x\":{\"con_spec_minor\":2},\"con_spec_minor\":$two64}", "con_spec_minor",
-        ) == typemax(UInt64)
-        @test ReadCon._json_u64(
+        )
+        @test_throws ReadCon.ReadConError ReadCon._json_u64(
             "{\"\\u0063on_spec_minor\":$two64}", "con_spec_minor",
-        ) == typemax(UInt64)
+        )
         @test_throws ErrorException(ReadCon._DUPLICATE_CON_SPEC_MINOR) ReadCon._json_u64(
             "{\"con_spec_minor\":0,\"con_spec_minor\":1}", "con_spec_minor",
         )
@@ -553,22 +544,16 @@ end
             end
         end
 
-        # Major 3 keeps the huge minor and moves an fs label to the symbol
-        # spelling under major 4. Major 4 keeps the fs label.
-        huge_meta = "{\"con_spec_version\":3,\"con_spec_minor\":$two64,\"units\":{\"length\":\"angstrom\",\"energy\":\"eV\",\"time\":\"fs\"}}"
-        written = round_trip(huge_meta)
-        @test occursin("\"con_spec_minor\":$two64", written)
-        @test occursin("\"time\":\"$symbol\"", written)
-        @test !occursin("\"time\":\"fs\"", written)
-
-        for digits in (plus1, last_finite), major in (3, 4)
-            with_time = "{\"con_spec_version\":$major,\"con_spec_minor\":$digits,\"units\":{\"length\":\"angstrom\",\"energy\":\"eV\",\"time\":\"fs\"}}"
+        # 2^64-1 parses and round-trips. Major 3 moves an fs label to the
+        # symbol spelling under major 4; major 4 keeps the fs label.
+        for major in (3, 4)
+            with_time = "{\"con_spec_version\":$major,\"con_spec_minor\":$u64max,\"units\":{\"length\":\"angstrom\",\"energy\":\"eV\",\"time\":\"fs\"}}"
             written = round_trip(with_time)
-            @test occursin("\"con_spec_minor\":$digits", written)
+            @test occursin("\"con_spec_minor\":$u64max", written)
             @test occursin("\"con_spec_version\":4", written)
             @test occursin(major == 3 ? "\"time\":\"$symbol\"" : "\"time\":\"fs\"", written)
 
-            no_time = "{\"con_spec_version\":$major,\"con_spec_minor\":$digits,\"units\":{\"length\":\"angstrom\",\"energy\":\"eV\"}}"
+            no_time = "{\"con_spec_version\":$major,\"con_spec_minor\":$u64max,\"units\":{\"length\":\"angstrom\",\"energy\":\"eV\"}}"
             frames = mktemp() do src, io
                 write(io, velocity_text(no_time))
                 close(io)
@@ -581,6 +566,26 @@ end
                 err = ReadCon.last_error()
                 @test occursin("InvalidUnits", err.message)
                 @test occursin("units.time", err.message)
+            end
+        end
+
+        # Reserved con_spec_minor above u64::MAX is rejected on read.
+        for digits in (two64, forty, three_hundred, plus1, last_finite), major in (3, 4)
+            for units in (
+                "{\"length\":\"angstrom\",\"energy\":\"eV\",\"time\":\"fs\"}",
+                "{\"length\":\"angstrom\",\"energy\":\"eV\"}",
+            )
+                meta = "{\"con_spec_version\":$major,\"con_spec_minor\":$digits,\"units\":$units}"
+                frames = mktemp() do src, io
+                    write(io, velocity_text(meta))
+                    close(io)
+                    read_con(src)
+                end
+                @test isempty(frames)
+                err = ReadCon.last_error()
+                @test err.code == -3
+                @test err.line == 2
+                @test occursin(fit, err.message)
             end
         end
         frames = mktemp() do src, io
@@ -635,7 +640,7 @@ end
             write_con(path, [quiet])
         end
 
-        function constructed(metadata_line::String, velocities::Bool)
+        function constructed(metadata_line::String, velocities::Bool; spec::UInt32=UInt32(4))
             return ConFrame(
                 (10.0, 10.0, 10.0),
                 (90.0, 90.0, 90.0),
@@ -645,32 +650,71 @@ end
                 ("", ""),
                 false,
                 false,
-                UInt32(4),
+                spec,
                 metadata_line,
                 nothing, nothing, nothing, nothing, nothing, nothing,
             )
         end
-        for digits in (plus1, last_finite)
-            with_time = "{\"con_spec_version\":4,\"con_spec_minor\":$digits,\"units\":{\"length\":\"angstrom\",\"energy\":\"eV\",\"time\":\"fs\"}}"
-            written = mktemp() do path, io
-                close(io)
-                write_con(path, [constructed(with_time, true)])
-                read(path, String)
-            end
-            @test occursin("\"con_spec_minor\":$digits", written)
-            @test occursin("\"time\":\"fs\"", written)
-            @test !occursin(symbol, written)
+        with_time_max = "{\"con_spec_version\":4,\"con_spec_minor\":$u64max,\"units\":{\"length\":\"angstrom\",\"energy\":\"eV\",\"time\":\"fs\"}}"
+        written = mktemp() do path, io
+            close(io)
+            write_con(path, [constructed(with_time_max, true)])
+            read(path, String)
+        end
+        @test occursin("\"con_spec_minor\":$u64max", written)
+        @test occursin("\"time\":\"fs\"", written)
+        @test !occursin(symbol, written)
 
-            # The builder stamps the natural unit on a frame built without
-            # units.time, as in Rust, C, and Python.
-            no_time = "{\"con_spec_version\":4,\"con_spec_minor\":$digits,\"units\":{\"length\":\"angstrom\",\"energy\":\"eV\"}}"
-            written = mktemp() do path, io
-                close(io)
-                write_con(path, [constructed(no_time, true)])
-                read(path, String)
+        # The builder stamps the natural unit on a frame built without
+        # units.time, as in Rust, C, and Python.
+        no_time_max = "{\"con_spec_version\":4,\"con_spec_minor\":$u64max,\"units\":{\"length\":\"angstrom\",\"energy\":\"eV\"}}"
+        written = mktemp() do path, io
+            close(io)
+            write_con(path, [constructed(no_time_max, true)])
+            read(path, String)
+        end
+        @test occursin("\"con_spec_minor\":$u64max", written)
+        @test occursin("\"time\":\"$symbol\"", written)
+
+        # Reserved fields above u64::MAX (or negative patch) are rejected on write.
+        for digits in (two64, plus1, last_finite)
+            for units in (
+                "{\"length\":\"angstrom\",\"energy\":\"eV\",\"time\":\"fs\"}",
+                "{\"length\":\"angstrom\",\"energy\":\"eV\"}",
+            )
+                meta = "{\"con_spec_version\":4,\"con_spec_minor\":$digits,\"units\":$units}"
+                err = try
+                    mktemp() do path, io
+                        close(io)
+                        write_con(path, [constructed(meta, true)])
+                    end
+                    nothing
+                catch e
+                    e
+                end
+                @test err isa ReadCon.ReadConError
+                @test err.code == -3
+                @test occursin(fit, err.message)
             end
-            @test occursin("\"con_spec_minor\":$digits", written)
-            @test occursin("\"time\":\"$symbol\"", written)
+        end
+        for (spec, meta) in (
+            (UInt32(3), "{\"con_spec_version\":3,\"con_spec_patch\":$two64,\"units\":{\"length\":\"angstrom\",\"energy\":\"eV\"}}"),
+            (UInt32(4), "{\"con_spec_version\":4,\"con_spec_patch\":$two64,\"units\":{\"length\":\"angstrom\",\"energy\":\"eV\",\"time\":\"fs\"}}"),
+            (UInt32(3), "{\"con_spec_version\":3,\"con_spec_patch\":-1,\"units\":{\"length\":\"angstrom\",\"energy\":\"eV\"}}"),
+            (UInt32(4), "{\"con_spec_version\":$two64,\"units\":{\"length\":\"angstrom\",\"energy\":\"eV\",\"time\":\"fs\"}}"),
+        )
+            err = try
+                mktemp() do path, io
+                    close(io)
+                    write_con(path, [constructed(meta, spec == 4; spec=spec)])
+                end
+                nothing
+            catch e
+                e
+            end
+            @test err isa ReadCon.ReadConError
+            @test err.code == -3
+            @test occursin(fit, err.message)
         end
         over_meta = "{\"con_spec_version\":3,\"con_spec_minor\":$overflow,\"units\":{\"length\":\"angstrom\",\"energy\":\"eV\",\"time\":\"fs\"}}"
         over_write = try
