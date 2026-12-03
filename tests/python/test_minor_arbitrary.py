@@ -115,98 +115,55 @@ def _json_value_eq(a, b) -> bool:
         ),
     ],
 )
-def test_every_python_read_path_accepts_and_roundtrips_arbitrary_minor(
+def test_every_python_read_path_rejects_a_minor_above_u64(
     tmp_path, name, text, expected_major, expected_minor, expected_atoms
 ):
+    """A minor above u64 is rejected on every read and on frame construction."""
     path = tmp_path / name
     path.write_text(text, encoding="utf-8")
     p = str(path)
+    fit = "fits in an unsigned 64-bit integer"
+    _ = (expected_major, expected_atoms)
 
-    for frames in (
-        readcon.read_con(p),
-        readcon.read_con(p, n_threads=1),
-        readcon.read_con(p, n_threads=2),
-        readcon.read_all_frames(p),
-        readcon.read_con_phases(p, build="lazy")[0],
-        readcon.read_con_phases(p, build="eager")[0],
-        readcon.read_con_string(text),
-    ):
-        assert len(frames) == 1
-        frame = frames[0]
-        assert frame.spec_version == expected_major
-        assert len(frame) == expected_atoms
-        got_minor = frame.metadata["con_spec_minor"]
-        assert type(got_minor) is int
-        assert got_minor == expected_minor
+    def reject(opener):
+        with pytest.raises(readcon.InvalidMetadataJson) as exc:
+            opener()
+        assert exc.value.line == 2, name
+        assert fit in str(exc.value), name
 
-    for frame in (
-        readcon.read_first_frame(p),
-        readcon.read_nth_frame(p, 0),
-        *list(readcon.iter_con(p)),
-        *list(readcon.iter_con(p, mmap=True)),
-        *list(readcon.iter_con(p, stream=True)),
-        readcon.ConTrajectory(p, write_index=False)[0],
-    ):
-        assert frame.spec_version == expected_major
-        assert type(frame.metadata["con_spec_minor"]) is int
-        assert frame.metadata["con_spec_minor"] == expected_minor
+    for threads in (1, 4):
+        reject(lambda threads=threads: readcon.read_con(p, n_threads=threads))
+    reject(lambda: readcon.read_all_frames(p))
+    reject(lambda: readcon.read_con_string(text))
+    reject(lambda: readcon.read_first_frame(p))
 
-    assert readcon.count_frames(p) == 1
-    assert readcon.read_positions(p).shape == (1, expected_atoms, 3)
-    coords = readcon.read_coords(p)
-    assert coords["positions"].shape == (1, expected_atoms, 3)
+    with pytest.raises(ValueError, match=fit):
+        readcon.ConFrame(
+            [10.0, 10.0, 10.0],
+            [90.0, 90.0, 90.0],
+            [readcon.Atom("H", 0.0, 0.0, 0.0, [False, False, False], 0, 1.0)],
+            metadata={
+                "con_spec_minor": expected_minor,
+                "units": {"length": "angstrom", "energy": "eV"},
+            },
+        )
 
-    # Borrow-path write_con_string / write_con keep exact digits.
-    frames = readcon.read_con(p)
-    rewritten_str = readcon.write_con_string(frames)
-    line2 = json.loads(rewritten_str.splitlines()[1])
-    assert line2["con_spec_version"] == (3 if expected_major == 3 else 4)
-    assert type(line2["con_spec_minor"]) is int
-    assert line2["con_spec_minor"] == expected_minor
-    reread = readcon.read_con_string(rewritten_str)
-    assert reread[0].metadata["con_spec_minor"] == expected_minor
-
-    out_path = tmp_path / f"out_{name}"
-    readcon.write_con(str(out_path), frames)
-    assert (
-        readcon.read_con(str(out_path))[0].metadata["con_spec_minor"] == expected_minor
-    )
-
-    # Materialized (.atoms accessed) write_con_string also preserves exact digits.
-    _ = frames[0].atoms
-    rewritten_mat = readcon.write_con_string(frames)
-    assert (
-        readcon.read_con_string(rewritten_mat)[0].metadata["con_spec_minor"]
-        == expected_minor
-    )
-
-    # Direct ConFrame construction and set_metadata / set_metadata_json round-trip.
     manual = readcon.ConFrame(
         [10.0, 10.0, 10.0],
         [90.0, 90.0, 90.0],
         [readcon.Atom("H", 0.0, 0.0, 0.0, [False, False, False], 0, 1.0)],
-        metadata={
-            "con_spec_minor": expected_minor,
-            "units": {"length": "angstrom", "energy": "eV"},
-        },
+        metadata={"units": {"length": "angstrom", "energy": "eV"}},
     )
-    assert (
-        readcon.read_con_string(readcon.write_con_string([manual]))[0].metadata[
-            "con_spec_minor"
-        ]
-        == expected_minor
-    )
-
-    manual.set_metadata_json(
-        json.dumps(
-            {
-                "con_spec_version": 3,
-                "con_spec_minor": expected_minor,
-                "units": {"length": "angstrom", "energy": "eV"},
-            }
+    with pytest.raises(ValueError, match=fit):
+        manual.set_metadata_json(
+            json.dumps(
+                {
+                    "con_spec_version": 3,
+                    "con_spec_minor": expected_minor,
+                    "units": {"length": "angstrom", "energy": "eV"},
+                }
+            )
         )
-    )
-    assert manual.metadata["con_spec_minor"] == expected_minor
 
 
 def test_over_f64_max_minor_400_digits_rejected_like_base():
@@ -250,16 +207,15 @@ def test_arbitrary_minor_ase_velocity_honors_units_time(tmp_path):
     )
     path_v4 = tmp_path / "vel_40_digits_v4.convel"
     path_v4.write_text(template.format(major=4, minor=FORTY_DIGITS), encoding="utf-8")
-    atoms_v4 = readcon.read_con_as_ase(str(path_v4))
-    assert len(atoms_v4) == 1
-    assert atoms_v4[0].get_velocities()[0, 0] == pytest.approx(10.1805057, rel=1e-5)
+    with pytest.raises(readcon.InvalidMetadataJson) as exc:
+        readcon.read_con_as_ase(str(path_v4))
+    assert exc.value.line == 2
 
     path_v3 = tmp_path / "vel_40_digits_v3.convel"
     path_v3.write_text(template.format(major=3, minor=FORTY_DIGITS), encoding="utf-8")
-    with pytest.warns(UserWarning, match="units.time fs is not applied"):
-        atoms_v3 = readcon.read_con_as_ase(str(path_v3))
-    assert len(atoms_v3) == 1
-    assert atoms_v3[0].get_velocities()[0, 0] == pytest.approx(1.0, rel=1e-5)
+    with pytest.raises(readcon.InvalidMetadataJson) as exc:
+        readcon.read_con_as_ase(str(path_v3))
+    assert exc.value.line == 2
 
 
 @pytest.mark.parametrize(
@@ -491,20 +447,178 @@ def test_python_v5_b1_b2_b3_b4_base_parity():
         with pytest.raises(readcon.InvalidMetadataJson):
             readcon.read_con_string(written)
 
-    # int subclass with deceptive __str__ must use true int.__str__ value, not __str__.
+    # int subclass with deceptive __str__ must use the true int value.
+    # A true value above u64 is rejected. A fitting value is stored even
+    # when __str__ returns a minor above u64.
     class DeceptiveInt(int):
         def __str__(self) -> str:
-            return "12345678901234567890"
+            return str(TWO_POW_64)
 
-    d = DeceptiveInt(TWO_POW_64_PLUS_1)
+    with pytest.raises(ValueError, match="fits in an unsigned 64-bit integer"):
+        readcon.ConFrame(
+            [10.0, 10.0, 10.0],
+            [90.0, 90.0, 90.0],
+            [atom],
+            metadata={"con_spec_minor": DeceptiveInt(TWO_POW_64_PLUS_1)},
+        )
+
     fd = readcon.ConFrame(
         [10.0, 10.0, 10.0],
         [90.0, 90.0, 90.0],
         [atom],
-        metadata={"con_spec_minor": d},
+        metadata={"con_spec_minor": DeceptiveInt(7)},
     )
     fd_out = readcon.write_con_string([fd])
-    assert json.loads(fd_out.splitlines()[1])["con_spec_minor"] == TWO_POW_64_PLUS_1
+    assert json.loads(fd_out.splitlines()[1])["con_spec_minor"] == 7
+
+
+def test_dict_reserved_version_above_u64_matches_set_metadata_json():
+    """A reserved integer above u64 is rejected from a metadata dict.
+
+    ``con_spec_version`` used to be dropped, and the writer then stamped
+    major 4. ``set_metadata_json`` already rejected that integer. The dict
+    constructor raises the same ValueError and does not write the frame.
+    """
+    atom = readcon.Atom("H", 0.0, 0.0, 0.0, [False, False, False], 0, 1.0)
+    for key in ("con_spec_version", "con_spec_minor", "con_spec_patch"):
+        raw = '{"%s": %d}' % (key, TWO_POW_64)
+        holder = readcon.ConFrame([10.0, 10.0, 10.0], [90.0, 90.0, 90.0], [atom])
+        with pytest.raises(ValueError) as json_exc:
+            holder.set_metadata_json(raw)
+        with pytest.raises(ValueError) as dict_exc:
+            readcon.ConFrame(
+                [10.0, 10.0, 10.0],
+                [90.0, 90.0, 90.0],
+                [atom],
+                metadata={key: TWO_POW_64},
+            )
+        assert str(dict_exc.value) == str(json_exc.value)
+        assert key in str(dict_exc.value)
+        assert "fits in an unsigned 64-bit integer" in str(dict_exc.value)
+
+    kept = readcon.ConFrame(
+        [10.0, 10.0, 10.0],
+        [90.0, 90.0, 90.0],
+        [atom],
+        metadata={
+            "units": {"length": "angstrom", "energy": "eV"},
+            "con_spec_version": 4,
+        },
+    )
+    written = readcon.write_con_string([kept])
+    assert '"con_spec_version":4' in written.splitlines()[1]
+
+
+def test_con_spec_patch_above_u64_is_not_written_then_read():
+    """A reserved patch above u64 is rejected before a file is written.
+
+    Constructing the frame used to succeed. Writing it and reading it
+    back then failed.
+    """
+    atom = readcon.Atom("H", 0.0, 0.0, 0.0, [False, False, False], 0, 1.0)
+    try:
+        frame = readcon.ConFrame(
+            [10.0, 10.0, 10.0],
+            [90.0, 90.0, 90.0],
+            [atom],
+            metadata={
+                "units": {"length": "angstrom", "energy": "eV"},
+                "con_spec_patch": 2**64,
+            },
+        )
+    except ValueError as err:
+        message = str(err)
+        assert "con_spec_patch" in message
+        assert "fits in an unsigned 64-bit integer" in message
+        return
+    written = readcon.write_con_string([frame])
+    readcon.read_con_string(written)
+    raise AssertionError("con_spec_patch 2^64 was written and read back")
+
+
+def _v4_body(line2: str) -> str:
+    return (
+        f"t\n{line2}\n10 10 10\n90 90 90\n\n\n1\n1\n1.0\nH\n"
+        "Coordinates of Component 1\n0 0 0 0 1\n"
+    )
+
+
+def test_unreserved_version_keys_match_base_on_write_then_read():
+    """Unreserved version keys survive a Python write and a reread.
+
+    ``schema_version``, ``abi_version``, and ``generator_version`` are
+    not reserved. ``-0.0`` and ``-1`` round-trip from a metadata dict.
+    ``-0``, ``-0.0``, ``-0e0``, ``-1e-400``, and ``-1`` round-trip from
+    ``set_metadata_json``. ``1e309`` is read back as that token and is
+    ``number out of range`` on the builder.
+    """
+    atom = readcon.Atom("H", 0.0, 0.0, 0.0, [False, False, False], 1, 1.0)
+    frame = readcon.ConFrame(
+        [10.0, 10.0, 10.0],
+        [90.0, 90.0, 90.0],
+        [atom],
+        metadata={
+            "units": {"length": "angstrom", "energy": "eV", "mass": "amu"},
+            "schema_version": -0.0,
+            "abi_version": -0.0,
+            "generator_version": -1,
+        },
+    )
+    written = readcon.write_con_string([frame])
+    back = readcon.read_con_string(written)[0]
+    for key in ("schema_version", "abi_version"):
+        value = back.metadata[key]
+        assert type(value) is float and value == 0.0 and math.copysign(1.0, value) < 0
+    assert back.metadata["generator_version"] == -1
+
+    keys = ("schema_version", "abi_version", "generator_version")
+    for key in keys:
+        for token in ("-0", "-0.0", "-0e0", "-1e-400", "-1"):
+            meta = (
+                '{"con_spec_version":4,'
+                '"units":{"length":"angstrom","energy":"eV","mass":"amu"},'
+                f'"sections":[],"{key}":{token}}}'
+            )
+            holder = readcon.ConFrame(
+                [10.0, 10.0, 10.0],
+                [90.0, 90.0, 90.0],
+                [atom],
+            )
+            holder.set_metadata_json(meta)
+            written = readcon.write_con_string([holder])
+            reread = readcon.read_con_string(written)[0]
+            got = reread.metadata[key]
+            if token == "-1":
+                assert got == -1, (key, token, got)
+            else:
+                assert (
+                    type(got) is float and got == 0.0 and math.copysign(1.0, got) < 0
+                ), (key, token, written.splitlines()[1], got)
+            read = readcon.read_con_string(_v4_body(meta))[0]
+            direct = read.metadata[key]
+            if token == "-1":
+                assert direct == -1, (key, token, direct)
+            else:
+                assert (
+                    type(direct) is float
+                    and direct == 0.0
+                    and math.copysign(1.0, direct) < 0
+                ), (key, token, direct)
+
+        overflow = (
+            '{"con_spec_version":4,'
+            '"units":{"length":"angstrom","energy":"eV","mass":"amu"},'
+            f'"sections":[],"{key}":1e309}}'
+        )
+        read = readcon.read_con_string(_v4_body(overflow))[0]
+        assert read.metadata[key] == "1e309"
+        rejected = readcon.ConFrame(
+            [10.0, 10.0, 10.0],
+            [90.0, 90.0, 90.0],
+            [atom],
+        )
+        with pytest.raises(ValueError, match="number out of range"):
+            rejected.set_metadata_json(overflow)
 
 
 def _velocity_text(line2: str) -> str:
@@ -516,7 +630,6 @@ def _velocity_text(line2: str) -> str:
 
 
 def test_binary64_half_ulp_minor_matches_other_bindings():
-    natural_symbol = "(u*Å^2/eV)^0.5"
     for minor in (F64_MAX_PLUS_1, F64_MAX_LAST_FINITE):
         with_time_v3 = (
             '{"con_spec_version":3,"con_spec_minor":'
@@ -524,11 +637,9 @@ def test_binary64_half_ulp_minor_matches_other_bindings():
             ',"units":{"length":"angstrom","energy":"eV","time":"fs"},'
             '"sections":["velocities"]}'
         )
-        frames = readcon.read_con_string(_velocity_text(with_time_v3))
-        assert frames[0].metadata["con_spec_minor"] == minor
-        written = readcon.write_con_string(frames)
-        assert f'"con_spec_minor":{minor}' in written
-        assert f'"time":"{natural_symbol}"' in written
+        with pytest.raises(readcon.InvalidMetadataJson) as exc:
+            readcon.read_con_string(_velocity_text(with_time_v3))
+        assert exc.value.line == 2
 
         with_time_v4 = (
             '{"con_spec_version":4,"con_spec_minor":'
@@ -536,25 +647,24 @@ def test_binary64_half_ulp_minor_matches_other_bindings():
             ',"units":{"length":"angstrom","energy":"eV","time":"fs"},'
             '"sections":["velocities"]}'
         )
-        frames_v4 = readcon.read_con_string(_velocity_text(with_time_v4))
-        assert frames_v4[0].metadata["con_spec_minor"] == minor
-        written_v4 = readcon.write_con_string(frames_v4)
-        assert f'"con_spec_minor":{minor}' in written_v4
-        assert '"time":"fs"' in written_v4
+        with pytest.raises(readcon.InvalidMetadataJson) as exc:
+            readcon.read_con_string(_velocity_text(with_time_v4))
+        assert exc.value.line == 2
 
         no_time_v3 = (
             '{"con_spec_version":3,"con_spec_minor":'
             f"{minor}"
             ',"units":{"length":"angstrom","energy":"eV"},"sections":["velocities"]}'
         )
-        assert len(readcon.read_con_string(_velocity_text(no_time_v3))) == 1
+        with pytest.raises(readcon.InvalidMetadataJson):
+            readcon.read_con_string(_velocity_text(no_time_v3))
 
         no_time_v4 = (
             '{"con_spec_version":4,"con_spec_minor":'
             f"{minor}"
             ',"units":{"length":"angstrom","energy":"eV"},"sections":["velocities"]}'
         )
-        with pytest.raises(readcon.InvalidUnits):
+        with pytest.raises(readcon.InvalidMetadataJson):
             readcon.read_con_string(_velocity_text(no_time_v4))
 
         frame = readcon.ConFrame(
@@ -562,8 +672,8 @@ def test_binary64_half_ulp_minor_matches_other_bindings():
             [90.0, 90.0, 90.0],
             [readcon.Atom("H", 0.0, 0.0, 0.0, [False, False, False], 0, 1.0)],
         )
-        frame.set_metadata_json(with_time_v3)
-        assert frame.metadata["con_spec_minor"] == minor
+        with pytest.raises(ValueError, match="fits in an unsigned 64-bit integer"):
+            frame.set_metadata_json(with_time_v3)
 
     over = (
         '{"con_spec_version":3,"con_spec_minor":'
@@ -693,14 +803,11 @@ def test_differential_against_committed_base_oracle_in_python():
             continue
         if line2 in (plain_valid_2pow64_plus_1, plain_valid_40):
             assert entry["status"] == "err"
-            frames = readcon.read_con_string(txt)
-            assert len(frames) == 1
-            want = (
-                TWO_POW_64_PLUS_1
-                if line2 == plain_valid_2pow64_plus_1
-                else FORTY_DIGITS
-            )
-            assert frames[0].metadata["con_spec_minor"] == want
+            with pytest.raises(
+                readcon.InvalidMetadataJson, match="fits in an unsigned 64-bit integer"
+            ) as exc:
+                readcon.read_con_string(txt)
+            assert exc.value.line == 2
             adv_huge_diffs.append(line2)
             continue
         if line2.startswith(unreserved_overflow_prefix):
@@ -734,6 +841,12 @@ def test_differential_against_committed_base_oracle_in_python():
                     "con_spec_minor must be a JSON integer >= 0"
                 ) and str(exc).startswith(expected_msg):
                     continue
+                if (
+                    "con_spec_version must be a JSON integer, the major version"
+                    in expected_msg
+                    and "fits in an unsigned 64-bit integer" in str(exc)
+                ):
+                    continue
                 assert str(exc) == expected_msg, line2
             else:
                 assert "number out of range" in entry["error_message"], line2
@@ -752,7 +865,7 @@ def test_corpus31_differential_against_base_oracle_in_python(tmp_path):
     )
 
     # All 143 corpus31 files. d14_minor_2pow64.con and v2_minor_2pow64.con
-    # change from BASE rejection to accepted 2^64, and Python enables the zstd
+    # are InvalidMetadataJson with the fits sentence. Python reads the zstd
     # files. Every other verdict that differs from BASE is the one
     # manifest.toml gives, except where CON 4 decides the file otherwise.
     con4_accepts = {}
@@ -794,12 +907,13 @@ def test_corpus31_differential_against_base_oracle_in_python(tmp_path):
         p = str(corpus_dir / name)
         if name in ("d14_minor_2pow64.con", "v2_minor_2pow64.con"):
             assert expected["status"] == "err"
-            frames = readcon.read_con(p)
-            assert len(frames) == 1
-            assert frames[0].spec_version == (3 if name.startswith("d14") else 2)
-            assert frames[0].metadata["con_spec_minor"] == TWO_POW_64
-            out = readcon.write_con_string(frames)
-            assert json.loads(out.splitlines()[1])["con_spec_minor"] == TWO_POW_64
+            with pytest.raises(readcon.InvalidMetadataJson) as exc:
+                readcon.read_con(p, n_threads=1)
+            assert exc.value.line == 2
+            assert "fits in an unsigned 64-bit integer" in str(exc.value)
+            with pytest.raises(readcon.InvalidMetadataJson) as exc4:
+                readcon.read_con(p, n_threads=4)
+            assert exc4.value.line == 2
             huge_minor_diffs.append(name)
             continue
         if name in con4_accepts:

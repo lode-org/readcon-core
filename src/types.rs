@@ -246,11 +246,10 @@ impl PartialEq for PreboxHeader {
 /// parser used to store, and it is built on the first keyed lookup or
 /// edit rather than for every frame.
 ///
-/// Generic `serde::Serialize` emits the exact unquoted integer for
-/// `con_spec_minor` values up to `u128::MAX` and returns a serialization error
-/// when `con_spec_minor > u128::MAX` (because `serde_json` is built without
-/// `arbitrary_precision`/`raw_value`); the native [`crate::writer::ConFrameWriter`]
-/// preserves arbitrary-length minors.
+/// A stored `con_spec_minor` above `u64` is not a value a reader accepts
+/// (CON-line2.22). Generic `serde::Serialize` still emits those stored digits
+/// as an unquoted integer through `u128::MAX`, and errors past that, because
+/// `serde_json` is built without `arbitrary_precision`.
 #[derive(Debug, Clone)]
 pub struct FrameMeta {
     raw: std::sync::Arc<str>,
@@ -387,8 +386,10 @@ impl FrameMeta {
         }
     }
 
-    /// Sets `con_spec_minor` from a decimal integer string (including values > `u64::MAX`
-    /// accepted by `serde_json`).
+    /// Sets `con_spec_minor` from a decimal integer string that fits in `u64`.
+    ///
+    /// An integer literal above `u64` is the same error the reader returns
+    /// (CON-line2.22). A token `serde_json` rejects keeps that error.
     pub fn set_con_spec_minor_str(&mut self, digits: &str) -> Result<(), ParseError> {
         if !crate::parser::is_nonneg_decimal_int(digits) {
             return Err(ParseError::InvalidMetadataJson(
@@ -406,12 +407,14 @@ impl FrameMeta {
                 if let Err(e) = serde_json::from_str::<serde_json::Number>(digits) {
                     return Err(ParseError::InvalidMetadataJson(e.to_string()));
                 }
-                self.minor = SATURATED_SPEC_MINOR;
-                self.minor_raw = Some(Box::from(digits));
-                self.cached_mut().insert(
-                    meta::CON_SPEC_MINOR.into(),
-                    serde_json::Value::from(SATURATED_SPEC_MINOR),
-                );
+                if crate::parser::reserved_version_integer_above_u64(meta::CON_SPEC_MINOR, digits) {
+                    return Err(crate::parser::integer_version_field_limit(
+                        meta::CON_SPEC_MINOR,
+                    ));
+                }
+                return Err(ParseError::InvalidMetadataJson(
+                    "con_spec_minor must be a JSON integer >= 0".into(),
+                ));
             }
         }
         Ok(())
@@ -602,10 +605,11 @@ impl<'a> IntoIterator for &'a FrameMeta {
     }
 }
 
-/// Saturated minor returned when `con_spec_minor` exceeds `u64::MAX`.
+/// `u64::MAX`, stored when a `con_spec_minor` integer does not fit in `u64`.
 ///
-/// Strictly greater than [`crate::CON_SPEC_MINOR`], while [`FrameMeta::spec_minor_str`]
-/// preserves the exact decimal digits for values above `u64::MAX`.
+/// A reader rejects that integer (CON-line2.22). [`FrameMeta::spec_minor`]
+/// returns this value for a minor that was stored anyway, and
+/// [`FrameMeta::spec_minor_str`] keeps the exact digits.
 pub const SATURATED_SPEC_MINOR: u64 = u64::MAX;
 
 fn extract_minor_from_value(value: &serde_json::Value) -> (u64, Option<Box<str>>) {
@@ -3996,8 +4000,10 @@ impl ConFrameBuilder {
         self
     }
 
-    /// Sets `con_spec_minor` from a decimal integer string (including values > `u64::MAX`
-    /// accepted by `serde_json`).
+    /// Sets `con_spec_minor` from a decimal integer string that fits in `u64`.
+    ///
+    /// An integer literal above `u64` is the same error the reader returns
+    /// (CON-line2.22). A token `serde_json` rejects keeps that error.
     pub fn set_con_spec_minor_str(&mut self, digits: &str) -> Result<&mut Self, ParseError> {
         if !crate::parser::is_nonneg_decimal_int(digits) {
             return Err(ParseError::InvalidMetadataJson(
@@ -4014,11 +4020,14 @@ impl ConFrameBuilder {
                 if let Err(e) = serde_json::from_str::<serde_json::Number>(digits) {
                     return Err(ParseError::InvalidMetadataJson(e.to_string()));
                 }
-                self.metadata.insert(
-                    meta::CON_SPEC_MINOR.into(),
-                    serde_json::Value::from(SATURATED_SPEC_MINOR),
-                );
-                self.minor_raw = Some(digits.to_string());
+                if crate::parser::reserved_version_integer_above_u64(meta::CON_SPEC_MINOR, digits) {
+                    return Err(crate::parser::integer_version_field_limit(
+                        meta::CON_SPEC_MINOR,
+                    ));
+                }
+                return Err(ParseError::InvalidMetadataJson(
+                    "con_spec_minor must be a JSON integer >= 0".into(),
+                ));
             }
         }
         Ok(self)

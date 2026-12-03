@@ -1406,18 +1406,18 @@ accept(
     "con_spec_minor 2^64-1 is a legal minor, and a rewrite keeps it.",
     rewrite=True,
 )
-accept(
+reject(
     "v2_minor_2pow64.con",
     con(
         "corpus31 version 2 con_spec_minor 2^64",
         obj('"con_spec_version":2', '"con_spec_minor":18446744073709551616'),
     ),
-    1,
-    "CON-line2.7, CON-line2.9",
+    "InvalidMetadataJson",
+    2,
+    "CON-line2.22",
     "explicit",
-    "con_spec_minor 2^64 is a JSON integer >= 0, and no clause bounds a minor. A binding rewrite writes major 3 "
-    "and keeps the digits of the minor.",
-    rewrite=True,
+    "con_spec_minor 2^64 does not fit in an unsigned 64-bit integer. "
+    "CON-line2.22 rejects it as InvalidMetadataJson.",
 )
 accept(
     "v2_json_depth_127.con",
@@ -1614,13 +1614,15 @@ accept(
     "Probe D13: the symbol line of the energies block is blank. As for v31_blank_symbol_velocities.convel, the "
     "reader does not check section symbols outside validate true.",
 )
-accept(
+reject(
     "d14_minor_2pow64.con",
     probe({"con_spec_version": 3, "con_spec_minor": 2**64, "units": PROBE_UNITS}),
-    1,
-    "CON-line2.7, CON-line2.9",
+    "InvalidMetadataJson",
+    2,
+    "CON-line2.22",
     "explicit",
-    "Probe D14: con_spec_minor 2^64 is a JSON integer >= 0 of the known major 3, and no clause bounds a minor.",
+    "Probe D14: con_spec_minor 2^64 does not fit in an unsigned 64-bit integer. "
+    "CON-line2.22 rejects it as InvalidMetadataJson.",
 )
 reject(
     "d15_json_depth_100001.con",

@@ -14,8 +14,6 @@ computed from the line itself:
 - classify() parses the line as strict JSON and returns whether it is
   valid, a duplicate, or invalid, and the top-level con_spec_minor
   (None when absent; nested keys do not count).
-- reader_minor() repeats the reader's minor detection, which is what
-  its velocity check sees on the n line.
 
 Error tags are "dup" (duplicate con_spec_minor key), "invalid"
 (invalid metadata JSON), and "units" (velocities need units.time).
@@ -170,35 +168,10 @@ def classify(line: str) -> tuple[str, int | None]:
     token = minors[0]
     if not isinstance(token, _Num) or not JSON_UINT.fullmatch(token):
         return INVALID, None
+    # CON-line2.22. An integer version field must fit in u64.
+    if int(token) > U64_MAX:
+        return INVALID, None
     return VALID, int(token)
-
-
-def reader_minor(line: str) -> int:
-    """The minor the reader's velocity check uses (types.rs minor_from_line).
-
-    The last decoded top-level token saturates when it is an integer
-    above u64::MAX that serde_json accepts. Otherwise the reader takes
-    the digits of the first decoded top-level "con_spec_minor" value,
-    and reads 0 when the key is absent, the value has no leading digits,
-    or they do not fit in u64. A nested key does not count, and an
-    escaped top-level key does.
-    """
-    minors = [v for k, v in _parse(line) if k == KEY]
-    if not minors:
-        return 0
-    token = minors[-1]
-    if (
-        isinstance(token, _Num)
-        and JSON_UINT.fullmatch(token)
-        and int(token) > U64_MAX
-        and not math.isinf(float(token))
-    ):
-        return U64_MAX
-    first = minors[0]
-    digits = re.match(r"[0-9]*", first).group(0) if isinstance(first, _Num) else ""
-    if not digits or int(digits) > U64_MAX:
-        return 0
-    return int(digits)
 
 
 def dump(obj: dict) -> str:

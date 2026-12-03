@@ -1716,6 +1716,91 @@ pub(crate) fn is_substitutable_huge_minor(token: &str) -> bool {
         && serde_json::from_str::<serde_json::Number>(token).is_ok()
 }
 
+/// `con_spec_version`, `con_spec_minor`, and `con_spec_patch`, by exact name.
+///
+/// CON-line2.22 rejects an integer literal above `u64` on these keys.
+/// A `*_version` suffix is not this set. Any other key is left alone.
+pub(crate) fn is_reserved_integer_version_field(key: &str) -> bool {
+    matches!(
+        key,
+        meta::CON_SPEC_VERSION | meta::CON_SPEC_MINOR | meta::CON_SPEC_PATCH
+    )
+}
+
+/// `true` when `token` is the integer grammar `0|[1-9][0-9]*` and does
+/// not fit in `u64`. A negative, a fraction, and an exponent are not.
+pub(crate) fn decimal_integer_above_u64(token: &str) -> bool {
+    is_nonneg_decimal_int(token) && token.parse::<u64>().is_err()
+}
+
+/// CON-line2.22. One check for the reader, the builder, and Python.
+pub(crate) fn reserved_version_integer_above_u64(key: &str, token: &str) -> bool {
+    is_reserved_integer_version_field(key) && decimal_integer_above_u64(token)
+}
+
+/// First top-level reserved version field whose integer literal does not
+/// fit in `u64` (CON-line2.22).
+///
+/// The key is `con_spec_version`, `con_spec_minor`, or `con_spec_patch`.
+/// A nested key is not that field. The token is the JSON integer grammar
+/// `0|[1-9][0-9]*`. A fraction, an exponent, a negative, and every
+/// unreserved key stay with the checks those tokens already had.
+pub(crate) fn oversized_integer_version_field(json: &str) -> Option<String> {
+    let bytes = json.as_bytes();
+    let mut start = 0usize;
+    skip_json_ws(bytes, &mut start);
+    if bytes.get(start) != Some(&b'{') {
+        return None;
+    }
+    let mut found = None;
+    scan_json_object_fields(json, start, skip_json_ws, |key, _key_end, span| {
+        if found.is_some() {
+            return;
+        }
+        let token = json[span].trim();
+        if reserved_version_integer_above_u64(key, token) {
+            found = Some(key.to_string());
+        }
+    });
+    found
+}
+
+/// Top-level `con_spec_patch` whose token is not a non-negative decimal
+/// integer.
+///
+/// [`oversized_integer_version_field`] owns `0|[1-9][0-9]*` and rejects a
+/// value that does not fit in `u64`. A leading minus never enters that
+/// scan. CON-line2.15 still requires the patch to be an integer >= 0, and
+/// the reader and the builder already reject it. RPC uses this so the
+/// three paths agree. `schema_version: -1` is not this field.
+pub(crate) fn patch_token_outside_u64_grammar(json: &str) -> bool {
+    let bytes = json.as_bytes();
+    let mut start = 0usize;
+    skip_json_ws(bytes, &mut start);
+    if bytes.get(start) != Some(&b'{') {
+        return false;
+    }
+    let mut outside = false;
+    scan_json_object_fields(json, start, skip_json_ws, |key, _key_end, span| {
+        if outside || key != meta::CON_SPEC_PATCH {
+            return;
+        }
+        let token = json[span].trim();
+        if !is_nonneg_decimal_int(token) {
+            outside = true;
+        }
+    });
+    outside
+}
+
+pub(crate) fn integer_version_u64_sentence(field: &str) -> String {
+    format!("{field} must be a JSON integer >= 0 that fits in an unsigned 64-bit integer")
+}
+
+pub(crate) fn integer_version_field_limit(field: &str) -> ParseError {
+    metadata_json_error(integer_version_u64_sentence(field))
+}
+
 /// Decimal forms of `floor(f64::MAX) + 1`, `floor(f64::MAX) + 2^970 - 1`,
 /// and `floor(f64::MAX) + 2^970`.
 ///
@@ -2020,6 +2105,11 @@ pub(crate) fn parse_metadata_json_object_with_raw(
     }
     let (sanitized, minor_raw) = sanitize_huge_con_spec_minor(metadata_json, &spans);
     let mut object: serde_json::Map<String, Value> = serde_json::from_str(sanitized.as_ref())?;
+    if let Some(field) = oversized_integer_version_field(metadata_json) {
+        return Err(serde_json::Error::custom(format!(
+            "{field} must be a JSON integer >= 0 that fits in an unsigned 64-bit integer"
+        )));
+    }
     if minor_raw.is_some() {
         object.insert(
             meta::CON_SPEC_MINOR.into(),
@@ -2073,6 +2163,16 @@ pub(crate) fn parse_metadata_map_with_minor_raw(
     let (sanitized, minor_raw) = sanitize_huge_con_spec_minor(metadata_json, &spans);
     let mut map: std::collections::BTreeMap<String, Value> =
         serde_json::from_str(sanitized.as_ref())?;
+    if let Some(field) = oversized_integer_version_field(metadata_json) {
+        return Err(serde_json::Error::custom(format!(
+            "{field} must be a JSON integer >= 0 that fits in an unsigned 64-bit integer"
+        )));
+    }
+    if patch_token_outside_u64_grammar(metadata_json) {
+        return Err(serde_json::Error::custom(
+            "con_spec_patch must be a JSON integer >= 0 that fits in an unsigned 64-bit integer",
+        ));
+    }
     if minor_raw.is_some() {
         map.insert(
             meta::CON_SPEC_MINOR.into(),
@@ -2084,14 +2184,50 @@ pub(crate) fn parse_metadata_map_with_minor_raw(
         .is_some_and(|value| json_u64(value).is_none())
     {
         return Err(serde_json::Error::custom(
-            "con_spec_minor must be a JSON integer >= 0",
+            "con_spec_minor must be a JSON integer >= 0 that fits in an unsigned 64-bit integer",
         ));
+    }
+    for (key, value) in &map {
+        if key == meta::CON_SPEC_VERSION {
+            match json_major_version(value) {
+                None => {
+                    return Err(serde_json::Error::custom(
+                        "con_spec_version must be a JSON integer, the major version",
+                    ));
+                }
+                Some(ver) => {
+                    if let Some(reported) = rejected_spec_major(ver) {
+                        return Err(serde_json::Error::custom(
+                            ParseError::UnsupportedVersion(reported).to_string(),
+                        ));
+                    }
+                }
+            }
+        }
     }
     Ok((map, minor_raw))
 }
 
 fn json_u64(value: &Value) -> Option<u64> {
     value.as_u64()
+}
+
+/// A major the reader rejects, as the value `UnsupportedVersion` carries.
+///
+/// A value above `u32::MAX` is reported as `u32::MAX`. `0`, `1`, and any
+/// major this library does not read are reported as themselves.
+/// `4294967295.0` is `u32::MAX` and is not a known major, so the bound
+/// stays `<=`. A strict `<` would call that float "not a major integer".
+fn rejected_spec_major(ver: u64) -> Option<u32> {
+    if ver > u64::from(u32::MAX) {
+        return Some(u32::MAX);
+    }
+    let narrow = ver as u32;
+    if narrow == 0 || narrow == 1 || narrow > crate::CON_SPEC_VERSION {
+        Some(narrow)
+    } else {
+        None
+    }
 }
 
 /// CON-line2.4: the major is a JSON number, not a string. `3.0` and `3e0`
@@ -2298,19 +2434,22 @@ pub fn validate_metadata_schema(
 
     for (key, value) in json_obj {
         match key.as_str() {
-            meta::CON_SPEC_VERSION | meta::SECTIONS | meta::VALIDATE => {}
-            meta::CON_SPEC_MINOR => {
-                if json_u64(value).is_none() {
+            meta::CON_SPEC_VERSION => match json_major_version(value) {
+                None => {
                     return Err(metadata_json_error(
-                        "con_spec_minor must be a JSON integer >= 0 that fits in an unsigned 64-bit integer",
+                        "con_spec_version must be a JSON integer, the major version",
                     ));
                 }
-            }
-            meta::CON_SPEC_PATCH => {
+                Some(ver) => {
+                    if let Some(reported) = rejected_spec_major(ver) {
+                        return Err(ParseError::UnsupportedVersion(reported));
+                    }
+                }
+            },
+            meta::SECTIONS | meta::VALIDATE => {}
+            meta::CON_SPEC_MINOR | meta::CON_SPEC_PATCH => {
                 if json_u64(value).is_none() {
-                    return Err(metadata_json_error(
-                        "con_spec_patch must be a JSON integer >= 0 that fits in an unsigned 64-bit integer",
-                    ));
+                    return Err(integer_version_field_limit(key));
                 }
             }
             meta::IDS_PERSISTENT if !value.is_boolean() => {
@@ -3020,168 +3159,156 @@ pub(crate) fn parse_frame_header_inner<'a>(
     // One JSON object and nothing else (CON-line2.1). Only spaces and tabs
     // are ignored around the object (CON-file.4).
     let trimmed = trim_space_tab(prebox2_raw);
-    let (spec_version, sections, validate, sections_declared, has_lattice) = if trimmed
-        == "{\"con_spec_version\":2}"
-    {
-        // The line written by every stock trajectory. Same object the
-        // JSON parser would build: major 2, no extra keys.
-        (2, Vec::new(), false, false, false)
-    } else if let Some(ver) = simple_metadata_version(trimmed) {
-        // A header whose only keys are the spec version, an optional
-        // minor, and a units object. Every byte is still read. Any
-        // other key falls through to the general parser.
-        (ver, Vec::new(), false, false, false)
-    } else if trimmed.starts_with('{') {
-        let minor_spans = top_level_minor_spans(trimmed);
-        if minor_spans.len() > 1 {
-            return Err(metadata_json_error(DUPLICATE_CON_SPEC_MINOR));
-        }
-        let (sanitized, huge_minor) = sanitize_huge_con_spec_minor(trimmed, &minor_spans);
-        let mut json_val = parse_metadata_value(sanitized.as_ref())?;
-        let json_obj = json_val
-            .as_object_mut()
-            .ok_or_else(|| ParseError::InvalidMetadataJson("expected a JSON object".to_string()))?;
-        let ver_value = json_obj
-            .get(meta::CON_SPEC_VERSION)
-            .ok_or(ParseError::MissingSpecVersion)?;
-        let ver = json_major_version(ver_value).ok_or_else(|| {
-            ParseError::InvalidMetadataJson(
-                "con_spec_version must be a JSON integer, the major version".into(),
-            )
-        })?;
-        if ver > u64::from(u32::MAX) {
-            return Err(ParseError::UnsupportedVersion(u32::MAX));
-        }
-        let ver = ver as u32;
-        // JSON majors 0 and 1 are UnsupportedVersion (CON-line2.5).
-        // An unknown major is UnsupportedVersion (CON-line2.6).
-        // Unknown minors of a known major are accepted (CON-line2.7, CON-status.1).
-        if ver == 0 || ver == 1 || ver > crate::CON_SPEC_VERSION {
-            return Err(ParseError::UnsupportedVersion(ver));
-        }
-        if ver >= 3 {
-            match json_obj.get(meta::UNITS) {
-                Some(u) => {
-                    crate::units::validate_units_metadata_for_version(ver, u)
-                        .map_err(|e| ParseError::InvalidUnits(format!("v3 units: {e}")))?;
-                }
-                None => {
-                    return Err(ParseError::InvalidUnits(
+    let (spec_version, sections, validate, sections_declared, has_lattice) =
+        if trimmed == "{\"con_spec_version\":2}" {
+            // The line written by every stock trajectory. Same object the
+            // JSON parser would build: major 2, no extra keys.
+            (2, Vec::new(), false, false, false)
+        } else if let Some(ver) = simple_metadata_version(trimmed) {
+            // A header whose only keys are the spec version, an optional
+            // minor, and a units object. Every byte is still read. Any
+            // other key falls through to the general parser.
+            (ver, Vec::new(), false, false, false)
+        } else if trimmed.starts_with('{') {
+            let minor_spans = top_level_minor_spans(trimmed);
+            if minor_spans.len() > 1 {
+                return Err(metadata_json_error(DUPLICATE_CON_SPEC_MINOR));
+            }
+            // A repeated minor is CON-line2.14. A reserved version field
+            // whose integer literal does not fit in u64 is CON-line2.22.
+            // Malformed JSON still surfaces first.
+            let mut json_val = parse_metadata_value(trimmed)?;
+            if let Some(field) = oversized_integer_version_field(trimmed) {
+                return Err(integer_version_field_limit(&field));
+            }
+            let json_obj = json_val.as_object_mut().ok_or_else(|| {
+                ParseError::InvalidMetadataJson("expected a JSON object".to_string())
+            })?;
+            let ver_value = json_obj
+                .get(meta::CON_SPEC_VERSION)
+                .ok_or(ParseError::MissingSpecVersion)?;
+            let ver = json_major_version(ver_value).ok_or_else(|| {
+                ParseError::InvalidMetadataJson(
+                    "con_spec_version must be a JSON integer, the major version".into(),
+                )
+            })?;
+            if let Some(reported) = rejected_spec_major(ver) {
+                return Err(ParseError::UnsupportedVersion(reported));
+            }
+            let ver = ver as u32;
+            // JSON majors 0 and 1 are UnsupportedVersion (CON-line2.5).
+            // An unknown major is UnsupportedVersion (CON-line2.6).
+            // Unknown minors of a known major are accepted (CON-line2.7, CON-status.1).
+            if ver == 0 || ver == 1 || ver > crate::CON_SPEC_VERSION {
+                return Err(ParseError::UnsupportedVersion(ver));
+            }
+            if ver >= 3 {
+                match json_obj.get(meta::UNITS) {
+                    Some(u) => {
+                        crate::units::validate_units_metadata_for_version(ver, u)
+                            .map_err(|e| ParseError::InvalidUnits(format!("v3 units: {e}")))?;
+                    }
+                    None => {
+                        return Err(ParseError::InvalidUnits(
                         "con_spec_version >= 3 requires metadata \"units\" with length and energy"
                             .into(),
                     ));
+                    }
                 }
             }
-        }
-        if ver >= 2
-            && let Some(units) = json_obj.get(meta::UNITS)
-        {
-            crate::units::enforce_velocity_precedence(ver, units)
-                .map_err(|e| ParseError::InvalidUnits(format!("units: {e}")))?;
-        }
+            if ver >= 2
+                && let Some(units) = json_obj.get(meta::UNITS)
+            {
+                crate::units::enforce_velocity_precedence(ver, units)
+                    .map_err(|e| ParseError::InvalidUnits(format!("units: {e}")))?;
+            }
 
-        // Single pass over the JSON object: collect sections, capture the
-        // validate flag, copy the rest into metadata. Folds the previous
-        // pre-extract get(validate) + re-iterate pattern into one walk.
-        let mut sections: Vec<String> = Vec::new();
-        let mut sections_declared = false;
-        let mut validate = false;
-        let mut has_lattice = false;
-        for (k, v) in json_obj.iter() {
-            match k.as_str() {
-                meta::CON_SPEC_VERSION => {}
-                meta::CON_SPEC_MINOR => {
-                    if huge_minor.is_none() && json_u64(v).is_none() {
-                        return Err(metadata_json_error(
-                            "con_spec_minor must be a JSON integer >= 0 that fits in an unsigned 64-bit integer",
-                        ));
+            // Single pass over the JSON object: collect sections, capture the
+            // validate flag, copy the rest into metadata. Folds the previous
+            // pre-extract get(validate) + re-iterate pattern into one walk.
+            let mut sections: Vec<String> = Vec::new();
+            let mut sections_declared = false;
+            let mut validate = false;
+            let mut has_lattice = false;
+            for (k, v) in json_obj.iter() {
+                match k.as_str() {
+                    meta::CON_SPEC_VERSION => {}
+                    meta::CON_SPEC_MINOR | meta::CON_SPEC_PATCH => {
+                        if json_u64(v).is_none() {
+                            return Err(integer_version_field_limit(k));
+                        }
                     }
-                }
-                meta::CON_SPEC_PATCH => {
-                    if json_u64(v).is_none() {
-                        return Err(metadata_json_error(
-                            "con_spec_patch must be a JSON integer >= 0 that fits in an unsigned 64-bit integer",
-                        ));
+                    meta::IDS_PERSISTENT => {
+                        if !v.is_boolean() {
+                            return Err(metadata_json_error("ids_persistent must be a boolean"));
+                        }
                     }
-                }
-                meta::IDS_PERSISTENT => {
-                    if !v.is_boolean() {
-                        return Err(metadata_json_error("ids_persistent must be a boolean"));
+                    meta::LATTICE_VECTORS => {
+                        validate_lattice_vectors_metadata(v)?;
+                        has_lattice = true;
                     }
-                }
-                meta::LATTICE_VECTORS => {
-                    validate_lattice_vectors_metadata(v)?;
-                    has_lattice = true;
-                }
-                meta::PBC => validate_pbc_metadata(v)?,
-                meta::ENERGY => validate_metadata_number(k, v)?,
-                meta::SECTION_ARITY => {
-                    validate_section_arity_value(v)?;
-                }
-                meta::SECTIONS => {
-                    sections_declared = true;
-                    let arr = v.as_array().ok_or_else(|| {
-                        metadata_json_error("sections must be an array of strings")
-                    })?;
-                    sections.reserve(arr.len());
-                    let mut seen = HashSet::with_capacity(arr.len());
-                    for entry in arr {
-                        let s = entry.as_str().ok_or_else(|| {
+                    meta::PBC => validate_pbc_metadata(v)?,
+                    meta::ENERGY => validate_metadata_number(k, v)?,
+                    meta::SECTION_ARITY => {
+                        validate_section_arity_value(v)?;
+                    }
+                    meta::SECTIONS => {
+                        sections_declared = true;
+                        let arr = v.as_array().ok_or_else(|| {
                             metadata_json_error("sections must be an array of strings")
                         })?;
-                        if !seen.insert(s) {
-                            return Err(metadata_json_error(format!(
-                                "duplicate section name '{s}'"
-                            )));
+                        sections.reserve(arr.len());
+                        let mut seen = HashSet::with_capacity(arr.len());
+                        for entry in arr {
+                            let s = entry.as_str().ok_or_else(|| {
+                                metadata_json_error("sections must be an array of strings")
+                            })?;
+                            if !seen.insert(s) {
+                                return Err(metadata_json_error(format!(
+                                    "duplicate section name '{s}'"
+                                )));
+                            }
+                            sections.push(s.to_string());
                         }
-                        sections.push(s.to_string());
                     }
+                    meta::VALIDATE => {
+                        validate = match v {
+                            Value::Bool(b) => *b,
+                            _ => return Err(metadata_json_error("validate must be a boolean")),
+                        };
+                    }
+                    _ => {}
                 }
-                meta::VALIDATE => {
-                    validate = match v {
-                        Value::Bool(b) => *b,
-                        _ => return Err(metadata_json_error("validate must be a boolean")),
-                    };
-                }
-                _ => {}
             }
-        }
 
-        if huge_minor.is_some() {
-            json_obj.insert(
-                meta::CON_SPEC_MINOR.into(),
-                Value::from(crate::types::SATURATED_SPEC_MINOR),
-            );
-        }
+            // Strict-mode schema check fires only when the file requested
+            // it. Hot-path parses (validate=false) skip the per-key match.
+            if validate {
+                validate_metadata_schema(json_obj)?;
+            }
 
-        // Strict-mode schema check fires only when the file requested
-        // it. Hot-path parses (validate=false) skip the per-key match.
-        if validate {
-            validate_metadata_schema(json_obj)?;
-        }
+            // Reserved-key types apply in every mode (CON-line2.13).
+            validate_reserved_key_types(json_obj)?;
 
-        // Reserved-key types apply in every mode (CON-line2.13).
-        validate_reserved_key_types(json_obj)?;
+            if ver < 3
+                && let Some(units) = json_obj.get(meta::UNITS)
+            {
+                crate::units::validate_present_unit_dimensions(units)?;
+            }
+            // Unknown names are line 2 (CON-section.7, CON-section.9, CON-error.4).
+            let minor =
+                crate::types::FrameMeta::from_shared(std::sync::Arc::from(trimmed)).spec_minor();
+            reject_unknown_sections(json_obj, &sections, minor)?;
+            let has_declared_velocities =
+                sections_declared && sections.iter().any(|name| name == SECTION_VELOCITIES);
+            note_declared_velocities(has_declared_velocities);
+            debug_assert_eq!(declared_velocities(), has_declared_velocities);
 
-        if ver < 3
-            && let Some(units) = json_obj.get(meta::UNITS)
-        {
-            crate::units::validate_present_unit_dimensions(units)?;
-        }
-        // Unknown names are line 2 (CON-section.7, CON-section.9, CON-error.4).
-        let minor =
-            crate::types::FrameMeta::from_shared(std::sync::Arc::from(trimmed)).spec_minor();
-        reject_unknown_sections(json_obj, &sections, minor)?;
-        let has_declared_velocities =
-            sections_declared && sections.iter().any(|name| name == SECTION_VELOCITIES);
-        note_declared_velocities(has_declared_velocities);
-        debug_assert_eq!(declared_velocities(), has_declared_velocities);
-
-        (ver, sections, validate, sections_declared, has_lattice)
-    } else {
-        // Legacy file: no JSON metadata line.
-        (1_u32, Vec::new(), false, false, false)
-    };
+            (ver, sections, validate, sections_declared, has_lattice)
+        } else {
+            // Legacy file: no JSON metadata line.
+            (1_u32, Vec::new(), false, false, false)
+        };
     let prebox2 = prebox2_raw.to_string();
 
     let boxl_vec = parse_cell_line(lines.next().ok_or(ParseError::IncompleteHeader)?, "boxl")?;
@@ -3290,12 +3417,8 @@ fn intern_repeated_line(line: &str) -> std::sync::Arc<str> {
 fn simple_metadata_version(line: &str) -> Option<u32> {
     let bytes = line.as_bytes();
     let mut i = 0usize;
-    let saw_invalid_json_byte = std::cell::Cell::new(false);
     let skip = |i: &mut usize| {
         while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
-            if !matches!(bytes[*i], b' ' | b'\t' | b'\r' | b'\n') {
-                saw_invalid_json_byte.set(true);
-            }
             *i += 1;
         }
     };
@@ -3318,9 +3441,6 @@ fn simple_metadata_version(line: &str) -> Option<u32> {
         while *i < bytes.len() && bytes[*i] != b'"' {
             if bytes[*i] == b'\\' {
                 return None;
-            }
-            if bytes[*i] < 0x20 {
-                saw_invalid_json_byte.set(true);
             }
             *i += 1;
         }
@@ -3351,7 +3471,6 @@ fn simple_metadata_version(line: &str) -> Option<u32> {
     }
     let mut version = None;
     let mut saw_minor = false;
-    let mut saw_huge_minor = false;
     let mut saw_units = false;
     let mut length = None;
     let mut energy = None;
@@ -3375,11 +3494,10 @@ fn simple_metadata_version(line: &str) -> Option<u32> {
             "con_spec_version" if version.is_none() => version = Some(integer(&mut i)?),
             "con_spec_minor" if !saw_minor => {
                 let tok = nonneg_int_token(&mut i)?;
+                // CON-line2.22. A minor that does not fit in u64 is the
+                // general parser's InvalidMetadataJson, shared with patch.
                 if tok.parse::<u64>().is_err() {
-                    if serde_json::from_str::<serde_json::Number>(tok).is_err() {
-                        return None;
-                    }
-                    saw_huge_minor = true;
+                    return None;
                 }
                 saw_minor = true;
             }
@@ -3448,9 +3566,6 @@ fn simple_metadata_version(line: &str) -> Option<u32> {
         }
         crate::units::validate_unit_for_quantity("length", length).ok()?;
         crate::units::validate_unit_for_quantity("energy", energy).ok()?;
-    }
-    if saw_huge_minor && saw_invalid_json_byte.get() {
-        return None;
     }
     Some(ver)
 }
@@ -6208,14 +6323,14 @@ Forces of Component 1
                 "Coordinates of Component 1",
                 "0.0 0.0 0.0 0 0",
             ];
-            let frame = parse_single_frame(&mut lines_general.iter().copied())
-                .unwrap_or_else(|e| panic!("minor {minor} general path failed: {e}"));
-            assert_eq!(frame.header.spec_version, 3);
-            assert_eq!(
-                frame.header.con_spec_minor_saturating(),
-                crate::types::SATURATED_SPEC_MINOR
+            let err = parse_single_frame(&mut lines_general.iter().copied()).unwrap_err();
+            assert_eq!(err.class_name(), "InvalidMetadataJson", "{minor}: {err}");
+            assert_eq!(err.line(), 2, "{minor}");
+            assert!(
+                err.to_string()
+                    .contains("fits in an unsigned 64-bit integer"),
+                "{minor}: {err}"
             );
-            assert_eq!(frame.header.con_spec_minor_str(), minor);
 
             let meta_fast = format!(
                 r#"{{"con_spec_version":3,"con_spec_minor":{minor},"units":{{"length":"angstrom","energy":"eV"}}}}"#
@@ -6234,23 +6349,19 @@ Forces of Component 1
                 "Coordinates of Component 1",
                 "0.0 0.0 0.0 0 0",
             ];
-            let fast_frame = parse_single_frame(&mut lines_fast.iter().copied())
-                .unwrap_or_else(|e| panic!("minor {minor} fast path failed: {e}"));
-            assert_eq!(
-                fast_frame.header.con_spec_minor_saturating(),
-                crate::types::SATURATED_SPEC_MINOR
-            );
-            assert_eq!(fast_frame.header.con_spec_minor_str(), minor);
+            let fast_err = parse_single_frame(&mut lines_fast.iter().copied()).unwrap_err();
+            assert_eq!(fast_err.class_name(), "InvalidMetadataJson", "{minor}");
+            assert_eq!(fast_err.line(), 2, "{minor}");
 
             let mut builder = crate::types::ConFrameBuilder::new([10.0; 3], [90.0; 3]);
-            builder.set_metadata_json(&meta_general).unwrap();
-            builder.add_atom("Cu", 0.0, 0.0, 0.0, [false; 3], 0, 63.546);
-            let built = builder.build().unwrap();
-            assert_eq!(
-                built.header.con_spec_minor_saturating(),
-                crate::types::SATURATED_SPEC_MINOR
+            let built_err = builder.set_metadata_json(&meta_general).unwrap_err();
+            assert_eq!(built_err.class_name(), "InvalidMetadataJson", "{minor}");
+            assert!(
+                built_err
+                    .to_string()
+                    .contains("fits in an unsigned 64-bit integer"),
+                "{minor}: {built_err}"
             );
-            assert_eq!(built.header.con_spec_minor_str(), minor);
         }
 
         // Integers exceeding f64::MAX (such as 400 digits) are rejected by serde_json at BASE
@@ -6303,27 +6414,37 @@ Forces of Component 1
         let no_time = format!(
             "PRE\n{{\"con_spec_version\":3,\"con_spec_minor\":{FORTY_DIGITS},\"units\":{{\"length\":\"angstrom\",\"energy\":\"eV\"}},\"sections\":[\"velocities\"]}}\n10 10 10\n90 90 90\n\n\n1\n1\n1.0\nH\nCoordinates of Component 1\n0 0 0 0 0\n\nH\nVelocities of Component 1\n0.1 0 0 0 0\n"
         );
-        let frame = crate::iterators::ConFrameIterator::new(&no_time)
+        let err = crate::iterators::ConFrameIterator::new(&no_time)
             .next()
             .unwrap()
-            .unwrap();
-        assert_eq!(frame.header.spec_version, 3);
-        assert_eq!(frame.header.metadata.huge_minor_raw(), Some(FORTY_DIGITS));
+            .unwrap_err();
+        assert_eq!(err.class_name(), "InvalidMetadataJson");
+        assert_eq!(err.line(), 2);
 
-        // CON-section.8: minor > CON_SPEC_MINOR skips unknown section with section_arity.
+        // A minor that does not fit in u64 is line 2, before section rules.
         let unknown_sec = format!(
             "PRE\n{{\"con_spec_version\":3,\"con_spec_minor\":{FORTY_DIGITS},\"units\":{{\"length\":\"angstrom\",\"energy\":\"eV\"}},\"sections\":[\"widgets\"],\"section_arity\":{{\"widgets\":2}}}}\n10 10 10\n90 90 90\n\n\n1\n1\n1.0\nH\nCoordinates of Component 1\n0 0 0 0 0\n\nH\nWidgets of Component 1\n1.0 2.0 0 0\n"
         );
-        let frame = crate::iterators::ConFrameIterator::new(&unknown_sec)
+        let err = crate::iterators::ConFrameIterator::new(&unknown_sec)
             .next()
             .unwrap()
-            .expect("newer minor with section_arity should skip unknown section");
-        assert_eq!(frame.atom_data.len(), 1);
+            .unwrap_err();
+        assert_eq!(err.class_name(), "InvalidMetadataJson");
+        assert_eq!(err.line(), 2);
 
         // A new builder writes major 4 and materialises the natural time
-        // unit required by CON-units.12.
+        // unit required by CON-units.12. An integer minor above u64 is
+        // rejected by the same check the reader uses, so the write uses
+        // a minor that fits.
+        let mut rejected = crate::types::ConFrameBuilder::new([10.0; 3], [90.0; 3]);
+        let rejected_err = rejected.set_con_spec_minor_str(FORTY_DIGITS).unwrap_err();
+        assert!(
+            rejected_err
+                .to_string()
+                .contains("fits in an unsigned 64-bit integer"),
+            "{rejected_err}"
+        );
         let mut vel_builder = crate::types::ConFrameBuilder::new([10.0; 3], [90.0; 3]);
-        vel_builder.set_con_spec_minor_str(FORTY_DIGITS).unwrap();
         vel_builder
             .set_units(serde_json::json!({"length": "angstrom", "energy": "eV"}))
             .unwrap();
@@ -6354,52 +6475,28 @@ Forces of Component 1
             let with_time = format!(
                 "PRE\n{{\"con_spec_version\":3,\"con_spec_minor\":{digits},\"units\":{{\"length\":\"angstrom\",\"energy\":\"eV\",\"time\":\"fs\"}},\"sections\":[\"velocities\"]}}\n10 10 10\n90 90 90\n\n\n1\n1\n1.0\nH\nCoordinates of Component 1\n0 0 0 0 0\n\nH\nVelocities of Component 1\n0.1 0 0 0 0\n"
             );
-            let frame = ConFrameIterator::new(&with_time)
+            let err = ConFrameIterator::new(&with_time)
                 .next()
                 .unwrap()
-                .unwrap_or_else(|err| panic!("{digits}: {err}"));
-            assert_eq!(frame.header.metadata.spec_minor(), u64::MAX);
-            assert_eq!(
-                frame.header.metadata.huge_minor_raw(),
-                Some(digits.as_str())
-            );
-            let mut out = Vec::new();
-            crate::writer::ConFrameWriter::new(&mut out)
-                .write_frame(&frame)
-                .unwrap_or_else(|err| panic!("{digits}: {err}"));
-            let written = String::from_utf8(out).unwrap();
-            assert!(written.contains(&format!("\"con_spec_minor\":{digits}")));
-            assert!(written.contains("\"time\":\"fs\""));
-            assert!(!written.contains("(amu*angstrom^2/eV)^0.5"));
+                .unwrap_err();
+            assert_eq!(err.class_name(), "InvalidMetadataJson", "{digits}: {err}");
+            assert_eq!(err.line(), 2, "{digits}");
 
             let no_time = format!(
                 "PRE\n{{\"con_spec_version\":3,\"con_spec_minor\":{digits},\"units\":{{\"length\":\"angstrom\",\"energy\":\"eV\"}},\"sections\":[\"velocities\"]}}\n10 10 10\n90 90 90\n\n\n1\n1\n1.0\nH\nCoordinates of Component 1\n0 0 0 0 0\n\nH\nVelocities of Component 1\n0.1 0 0 0 0\n"
             );
-            let frame = ConFrameIterator::new(&no_time)
-                .next()
-                .unwrap()
-                .unwrap_or_else(|err| panic!("{digits}: {err}"));
-            assert_eq!(frame.header.spec_version, 3);
-            assert_eq!(
-                frame.header.metadata.huge_minor_raw(),
-                Some(digits.as_str())
-            );
+            let err = ConFrameIterator::new(&no_time).next().unwrap().unwrap_err();
+            assert_eq!(err.class_name(), "InvalidMetadataJson", "{digits}: {err}");
+            assert_eq!(err.line(), 2, "{digits}");
 
             let mut builder = crate::types::ConFrameBuilder::new([10.0; 3], [90.0; 3]);
-            builder.set_con_spec_minor_str(digits).unwrap();
-            builder
-                .set_units(serde_json::json!({"length": "angstrom", "energy": "eV"}))
-                .unwrap();
-            builder
-                .add_atom("H", 0.0, 0.0, 0.0, [false; 3], 0, 1.0)
-                .with_velocity([0.1, 0.0, 0.0]);
-            let built = builder.build().unwrap();
-            let mut out = Vec::new();
-            crate::writer::ConFrameWriter::new(&mut out)
-                .write_frame(&built)
-                .unwrap();
-            let written = String::from_utf8(out).unwrap();
-            assert!(written.contains(crate::units::NATURAL_TIME_UNIT));
+            let set_err = builder.set_con_spec_minor_str(digits).unwrap_err();
+            assert!(
+                set_err
+                    .to_string()
+                    .contains("fits in an unsigned 64-bit integer"),
+                "{digits}: {set_err}"
+            );
         }
 
         let over = format!(
@@ -6743,12 +6840,14 @@ Forces of Component 1
             !ser_json.contains("18446744073709551615"),
             "must not emit saturated u64::MAX: {ser_json}"
         );
-        fm.set_con_spec_minor_str("18446744073709551616").unwrap();
-        assert_eq!(fm.spec_minor(), u64::MAX);
-        assert_eq!(fm.spec_minor_str(), "18446744073709551616");
-        assert_eq!(
-            fm.get(meta::CON_SPEC_MINOR).and_then(|v| v.as_u64()),
-            Some(u64::MAX)
+        let set_err = fm
+            .set_con_spec_minor_str("18446744073709551616")
+            .unwrap_err();
+        assert!(
+            set_err
+                .to_string()
+                .contains("fits in an unsigned 64-bit integer"),
+            "{set_err}"
         );
         // Float minor >= 2^64 via FrameMeta::insert behaves identically to BASE (stays float, clears minor_raw).
         fm.insert(meta::CON_SPEC_MINOR.into(), serde_json::json!(1e20));
@@ -6773,7 +6872,8 @@ Forces of Component 1
             Some(77)
         );
 
-        // Unicode-escaped key at top level preserves 2^64 minor.
+        // The unicode escape is still the top-level minor. An integer above
+        // u64 is InvalidMetadataJson with the fits sentence.
         let unicode_key = [
             "PRE",
             r#"{"con_spec_version":3,"\u0063on_spec_minor":18446744073709551616,"units":{"length":"angstrom","energy":"eV"}}"#,
@@ -6785,9 +6885,15 @@ Forces of Component 1
             "",
             "",
         ];
-        let h_unicode = parse_frame_header(&mut unicode_key.iter().copied()).unwrap();
-        assert_eq!(h_unicode.con_spec_minor_saturating(), u64::MAX);
-        assert_eq!(h_unicode.con_spec_minor_str(), "18446744073709551616");
+        let h_unicode = parse_frame_header(&mut unicode_key.iter().copied()).unwrap_err();
+        assert_eq!(h_unicode.class_name(), "InvalidMetadataJson");
+        assert_eq!(h_unicode.line(), 2);
+        assert!(
+            h_unicode
+                .to_string()
+                .contains("fits in an unsigned 64-bit integer"),
+            "{h_unicode}"
+        );
 
         // -1.20 normalized to -1.2 by writer.
         let neb_line = [
@@ -7080,6 +7186,79 @@ Forces of Component 1
             .unwrap()
             .unwrap_err();
         assert_eq!(err.class_name(), "InvalidCount", "{err}");
+    }
+
+    /// Exponent, float, and negative forms of an integer version field.
+    /// The reader, the builder, and the RPC metadata parser agree on
+    /// `tests/fixtures/version_field_forms.json`. The independent reader
+    /// asserts the same file. CON-line2.22 rejects an integer literal
+    /// above `u64` on `con_spec_version`, `con_spec_minor`, and
+    /// `con_spec_patch` only, matched by exact name. A negative integer
+    /// is rejected for `con_spec_minor` and `con_spec_patch`.
+    /// `schema_version` `-1` parses. A decimal and `1e309` on
+    /// `schema_version` stay accepted. `4294967295.0` stays an unknown
+    /// major, so the u32 bound stays `<=`. Negative zero (`-0`, `-0.0`,
+    /// `-0e0`) on `schema_version`, `generator_version`, and `abi_version`
+    /// stays accepted. `con_spec_version` `-0` stays `UnsupportedVersion`
+    /// `unsupported con_spec_version: 0`.
+    #[test]
+    fn integer_version_forms_agree_on_reader_builder_and_rpc() {
+        let units = r#""units":{"length":"angstrom","energy":"eV","mass":"amu"},"sections":[]"#;
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../tests/fixtures/version_field_forms.json"))
+                .unwrap();
+        for case in cases {
+            let field = case["field"].as_str().unwrap();
+            let token = case["token"].as_str().unwrap();
+            let sentence = case.get("sentence").and_then(|value| value.as_str());
+            let class = case.get("class").and_then(|value| value.as_str());
+            let meta = if field == "con_spec_version" {
+                format!(r#"{{"{field}":{token}}}"#)
+            } else {
+                format!(r#"{{"con_spec_version":4,{units},"{field}":{token}}}"#)
+            };
+            let text = format!(
+                "t\n{meta}\n10 10 10\n90 90 90\n\n\n1\n1\n1.0\nH\nCoordinates of Component 1\n0 0 0 0 1\n"
+            );
+            let read = crate::iterators::ConFrameIterator::new(&text)
+                .next()
+                .unwrap();
+            let mut builder = crate::types::ConFrameBuilder::new([10.0; 3], [90.0; 3]);
+            let built = builder.set_metadata_json(&meta);
+            let rpc = parse_metadata_map_with_minor_raw(&meta);
+            let label = format!("{field} {token}");
+            match (class, sentence) {
+                (Some(class_name), Some(sentence)) => {
+                    let err = read.expect_err(&label);
+                    assert_eq!(err.class_name(), class_name, "{label}: {err}");
+                    assert!(err.to_string().contains(sentence), "{label}: {err}");
+                    let err = built.expect_err(&label);
+                    assert_eq!(err.class_name(), class_name, "{label}: {err}");
+                    assert!(err.to_string().contains(sentence), "{label}: {err}");
+                    let err = rpc.expect_err(&label);
+                    assert!(err.to_string().contains(sentence), "{label} rpc: {err}");
+                }
+                (None, Some(sentence)) => {
+                    let err = read.expect_err(&label);
+                    assert_eq!(err.class_name(), "InvalidMetadataJson", "{label}: {err}");
+                    assert!(err.to_string().contains(sentence), "{label}: {err}");
+                    let err = built.expect_err(&label);
+                    assert_eq!(err.class_name(), "InvalidMetadataJson", "{label}: {err}");
+                    assert!(err.to_string().contains(sentence), "{label}: {err}");
+                    let err = rpc.expect_err(&label);
+                    assert!(err.to_string().contains(sentence), "{label} rpc: {err}");
+                }
+                (None, None) => {
+                    let rpc_label = format!("{label} rpc");
+                    read.expect(&label);
+                    built.expect(&label);
+                    rpc.expect(&rpc_label);
+                }
+                (Some(class_name), None) => {
+                    panic!("{label} names class {class_name} without a sentence");
+                }
+            }
+        }
     }
 }
 

@@ -261,7 +261,7 @@ CON-line2.21 \:\: MUST NOT
     A JSON number that is not a finite binary64, stored under a key this document does not reserve, MUST NOT reject the frame. The verdict is acceptance. An unreserved key has no numeric meaning in this format, and ``CON-line2.8`` preserves it as a JSON value, including a number a reader cannot store as a finite binary64. Rejecting the frame would turn an extension key into a parse error. A reserved key that must hold a finite number is ``CON-line2.19``, and that verdict is ``InvalidMetadataJson``.
 
 CON-line2.22 \:\: MUST
-    ``con_spec_minor``, ``con_spec_patch``, and any other integer version field MUST fit in an unsigned 64-bit integer. A reader MUST reject a larger value as ``InvalidMetadataJson``.
+    ``con_spec_version``, ``con_spec_minor``, and ``con_spec_patch`` are the only keys with an unsigned 64-bit ceiling. A JSON integer on one of those keys MUST fit in an unsigned 64-bit integer. A reader MUST reject a larger integer as ``InvalidMetadataJson``. Any other key, including a key whose name ends in ``_version``, is opaque metadata, and this ceiling does not apply to it.
 
 CON-line2.23 \:\: MUST
     A JSON object MUST NOT repeat a name. A repeated name, in the metadata object or in any object it contains, MUST be ``InvalidMetadataJson``. The reader MUST NOT keep one of the values.
@@ -856,7 +856,7 @@ Version chronology
     +---------+------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
     |   4.0.0 | 2026-11-18 | Major 4, because ``units.time`` changed meaning. The changes of this version are listed below.                                                                                                       |
     +---------+------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
-    |   4.0.1 | 2026-11-18 | An integer version field MUST fit in an unsigned 64-bit integer. A byte-order mark at the start of any frame is rejected.                                                                            |
+    |   4.0.1 | 2026-11-18 | ``con_spec_version``, ``con_spec_minor``, and ``con_spec_patch`` MUST fit in an unsigned 64-bit integer. Other ``_version`` keys are opaque. A byte-order mark at the start of any frame is rejected.|
     +---------+------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
     |   4.0.2 | 2026-11-18 | Lexical grammar, repeated object names, unit spellings, the numeric contract, and conformance classes.                                                                                               |
     +---------+------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
@@ -889,7 +889,7 @@ Changes in 4.0.0:
 
 Changes in 4.0.1:
 
-- ``con_spec_minor``, ``con_spec_patch``, and any other integer version field must fit in an unsigned 64-bit integer (``CON-line2.22``).
+- ``con_spec_version``, ``con_spec_minor``, and ``con_spec_patch`` must fit in an unsigned 64-bit integer (``CON-line2.22``). Any other key, including a key whose name ends in ``_version``, is opaque metadata.
 
 - A byte-order mark at the start of the file, or at the start of any frame, is rejected (``CON-file.2``).
 

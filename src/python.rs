@@ -671,36 +671,35 @@ fn py_metadata_to_json_map_with_minor(
         .map_err(|_| PyValueError::new_err("metadata must be a dict"))?;
 
     let mut metadata = BTreeMap::new();
-    let mut minor_raw = None;
+    let minor_raw = None;
     for (key, value) in dict.iter() {
         let key: String = key
             .extract()
             .map_err(|_| PyValueError::new_err("metadata keys must be strings"))?;
+        if !value.is_instance_of::<pyo3::types::PyBool>()
+            && value.is_instance_of::<pyo3::types::PyInt>()
+        {
+            // The true integer, not a subclass `__str__`. `int.__str__`
+            // formats the value. The reader and set_metadata_json use the
+            // same digit check, including a reserved major the writer would
+            // otherwise drop and replace.
+            let digits: String = value
+                .py()
+                .get_type::<pyo3::types::PyInt>()
+                .call_method1("__str__", (&value,))?
+                .extract()?;
+            if crate::parser::reserved_version_integer_above_u64(&key, &digits) {
+                return Err(PyValueError::new_err(format!(
+                    "invalid metadata JSON: {}",
+                    crate::parser::integer_version_u64_sentence(&key)
+                )));
+            }
+        }
         if key == meta::CON_SPEC_VERSION || key == meta::SECTIONS {
             continue;
         }
         if key == meta::LATTICE_VECTORS {
             check_lattice_vectors_object(&value)?;
-        }
-        if key == meta::CON_SPEC_MINOR
-            && !value.is_instance_of::<pyo3::types::PyBool>()
-            && value.is_instance_of::<pyo3::types::PyInt>()
-            && value.extract::<u64>().is_err()
-            && value.extract::<i64>().is_err()
-        {
-            let text_any = value
-                .py()
-                .get_type::<pyo3::types::PyInt>()
-                .call_method1("__str__", (&value,))?;
-            let text = text_any.extract::<String>()?;
-            if crate::parser::is_substitutable_huge_minor(&text) {
-                minor_raw = Some(text);
-                metadata.insert(
-                    key,
-                    Value::Number(Number::from(crate::types::SATURATED_SPEC_MINOR)),
-                );
-                continue;
-            }
         }
         metadata.insert(key, py_to_json_value(&value)?);
     }
