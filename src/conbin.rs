@@ -2661,23 +2661,16 @@ fn store_f32_at(file: &File, values: &[f64], offset: u64) -> Result<(), ParseErr
 }
 
 fn preallocate(file: &File, len: u64) -> Result<(), ParseError> {
-    file.set_len(len)
-        .map_err(|err| ParseError::ValidationError(err.to_string()))?;
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        let rc = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, len as libc::off_t) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            match err.raw_os_error() {
-                Some(code)
-                    if code == libc::EOPNOTSUPP || code == libc::ENOSYS || code == libc::EINVAL => {
-                }
-                _ => return Err(ParseError::ValidationError(err.to_string())),
-            }
-        }
-    }
-    Ok(())
+    // `allocate_len(0)` leaves the current length. An empty CON-bin is
+    // truncated. Every other length uses the shared reserve: `fallocate`
+    // on Linux and Android, `posix_fallocate` on FreeBSD, `F_PREALLOCATE`
+    // on macOS, and `set_len` on Windows and when the filesystem rejects it.
+    let result = if len == 0 {
+        file.set_len(0)
+    } else {
+        crate::writer::allocate_len(file, len)
+    };
+    result.map_err(|err| ParseError::ValidationError(err.to_string()))
 }
 
 fn write_parts_at(

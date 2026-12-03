@@ -3593,51 +3593,142 @@ impl SharedStore {
     }
 }
 
-fn allocate_len(file: &File, total: u64) -> io::Result<()> {
+pub(crate) fn allocate_len(file: &File, total: u64) -> io::Result<()> {
     if total == 0 {
         return Ok(());
     }
-    // `fallocate` is Linux. macOS has `posix_fallocate`. Every other host,
-    // including Windows, extends the named scratch with `set_len`. A
-    // filesystem that rejects the preallocate call uses that same extend.
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::io::AsRawFd;
-        let rc = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, total as libc::off_t) };
-        if rc == 0 {
-            return Ok(());
+    // `libc::fallocate` is Linux and Android. `libc::posix_fallocate` is
+    // FreeBSD. macOS libSystem has neither: a declared `posix_fallocate`
+    // fails the link. `fcntl(F_PREALLOCATE)` reserves the bytes there, and
+    // `set_len` makes the logical size exact because that call does not.
+    // Windows and every other host only call `set_len`. `EOPNOTSUPP`,
+    // `ENOTSUP`, `ENOSYS`, and `EINVAL` mean this filesystem rejected the
+    // reserve, so `set_len` still runs. `ENOSPC` and every other error are
+    // returned.
+    let current = file.metadata()?.len();
+    if current > total {
+        return file.set_len(total);
+    }
+    if current < total {
+        reserve_len(file, total)?;
+        if file.metadata()?.len() != total {
+            file.set_len(total)?;
         }
-        let err = io::Error::last_os_error();
-        match err.raw_os_error() {
-            Some(code)
-                if code == libc::EOPNOTSUPP || code == libc::ENOSYS || code == libc::EINVAL =>
-            {
-                file.set_len(total)
+    }
+    Ok(())
+}
+
+fn reserve_len(file: &File, total: u64) -> io::Result<()> {
+    #[cfg(all(
+        not(miri),
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "macos"
+        )
+    ))]
+    {
+        if let Err(err) = reserve_blocks(file, total) {
+            if !reserve_unsupported(&err) {
+                return Err(err);
             }
-            _ => Err(err),
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(
+        miri,
+        not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "macos"
+        ))
+    ))]
     {
-        use std::os::unix::io::AsRawFd;
-        // libc does not re-export `posix_fallocate` for Apple targets.
-        unsafe extern "C" {
-            fn posix_fallocate(fd: i32, offset: libc::off_t, len: libc::off_t) -> i32;
-        }
-        let rc = unsafe { posix_fallocate(file.as_raw_fd(), 0, total as libc::off_t) };
-        if rc == 0 {
-            return Ok(());
-        }
-        if rc == libc::EOPNOTSUPP || rc == libc::ENOSYS || rc == libc::EINVAL {
-            file.set_len(total)
-        } else {
-            Err(io::Error::from_raw_os_error(rc))
-        }
+        let _ = (file, total);
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        file.set_len(total)
+    Ok(())
+}
+
+#[cfg(all(not(miri), any(target_os = "linux", target_os = "android")))]
+fn reserve_blocks(file: &File, total: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let rc = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, total as libc::off_t) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
+}
+
+#[cfg(all(not(miri), target_os = "freebsd"))]
+fn reserve_blocks(file: &File, total: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // `posix_fallocate` returns the error number. It does not return `-1`.
+    let rc = unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, total as libc::off_t) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(rc))
+    }
+}
+
+#[cfg(all(not(miri), target_os = "macos"))]
+fn reserve_blocks(file: &File, total: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let extra = total.saturating_sub(file.metadata()?.len());
+    if extra == 0 {
+        return Ok(());
+    }
+    // `F_PEOFPOSMODE` reserves `fst_length` bytes at the physical end.
+    // The file is shorter than `total`, so this is the gap, not a second copy.
+    // `fcntl(2)`: `F_ALLOCATECONTIG` alone can succeed after a short
+    // allocation. A shortfall returns `ENOSPC` only when `F_ALLOCATEALL`
+    // is set, so both calls set it. The retry drops the contiguous demand.
+    let mut store = libc::fstore_t {
+        fst_flags: libc::F_ALLOCATECONTIG | libc::F_ALLOCATEALL,
+        fst_posmode: libc::F_PEOFPOSMODE,
+        fst_offset: 0,
+        fst_length: extra as libc::off_t,
+        fst_bytesalloc: 0,
+    };
+    let fd = file.as_raw_fd();
+    let rc = unsafe { libc::fcntl(fd, libc::F_PREALLOCATE, &mut store) };
+    if rc != -1 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() != Some(libc::ENOSPC) {
+        return Err(err);
+    }
+    store.fst_flags = libc::F_ALLOCATEALL;
+    store.fst_bytesalloc = 0;
+    let rc = unsafe { libc::fcntl(fd, libc::F_PREALLOCATE, &mut store) };
+    if rc == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(all(
+    not(miri),
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "macos"
+    )
+))]
+fn reserve_unsupported(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(code)
+            if code == libc::EOPNOTSUPP
+                || code == libc::ENOTSUP
+                || code == libc::ENOSYS
+                || code == libc::EINVAL
+    )
 }
 
 /// How a fresh ranked file is filled after it has been allocated.
@@ -6619,10 +6710,29 @@ mod section_arity_tests {
 }
 
 #[cfg(test)]
+mod allocate_len_tests {
+    use super::allocate_len;
+    use std::fs::File;
+
+    /// The scratch ends at the requested length on every host. macOS has no
+    /// `posix_fallocate`, so this is the check that `F_PREALLOCATE` or
+    /// `set_len` still leaves that length.
+    #[test]
+    fn temp_file_ends_at_the_requested_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = File::create(dir.path().join("scratch")).unwrap();
+        allocate_len(&file, 4096).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 4096);
+        allocate_len(&file, 100).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 100);
+    }
+}
+
+#[cfg(test)]
 mod publish_on_every_host {
     use super::publish_ranked_slices;
 
-    /// macOS renames a scratch preallocated with `posix_fallocate`. Windows
+    /// macOS renames a scratch reserved with `F_PREALLOCATE`. Windows
     /// renames a scratch extended with `set_len`. Linux may use an unnamed
     /// file. The published bytes and the absence of a scratch are the same.
     #[test]
