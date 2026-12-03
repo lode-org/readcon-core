@@ -3,9 +3,7 @@
 
 from __future__ import annotations
 
-import ast
 import json
-import os
 import subprocess
 import sys
 import tomllib
@@ -48,17 +46,6 @@ def _example_guard(root: Path) -> list[str]:
         for name in names - NON_TIMING_EXAMPLES
         if "benchmark" not in declared.get(name, set())
     )
-
-
-def _assigned_literal(path: Path, name: str):
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(
-            isinstance(target, ast.Name) and target.id == name
-            for target in node.targets
-        ):
-            return ast.literal_eval(node.value)
-    raise AssertionError(f"{path} does not assign {name}")
 
 
 def test_documented_criterion_commands_use_the_benchmark_feature() -> None:
@@ -125,32 +112,6 @@ def test_non_example_timed_build_routes_select_benchmark() -> None:
     pixi = tomllib.loads((ROOT / "pixi.toml").read_text(encoding="utf-8"))
     assert "benchmark" in pixi["tasks"]["bench"]
 
-    bench = ROOT / "paper" / "cpc" / "bench"
-    assert "benchmark" in _assigned_literal(bench / "cachegrind.py", "FEATURES")
-    cpp_reads_features = _assigned_literal(bench / "cpp_reads.py", "FEATURES")
-    assert "benchmark" in cpp_reads_features
-    assert "capi" in cpp_reads_features
-    assert 'features = ["parallel", "benchmark"]' in (
-        bench / "binary_formats.py"
-    ).read_text(encoding="utf-8")
-    h2h = (bench / "h2h.py").read_text(encoding="utf-8")
-    assert h2h.count('"parallel,benchmark"') == 1
-    assert h2h.count('"capi,parallel,benchmark"') == 1
-
-    manifests = sorted(bench.glob("*/Cargo.toml"))
-    dependencies = []
-    for manifest in manifests:
-        cargo = tomllib.loads(manifest.read_text(encoding="utf-8"))
-        readcon = cargo.get("dependencies", {}).get("readcon-core")
-        if isinstance(readcon, dict):
-            dependencies.append((manifest, set(readcon.get("features", ()))))
-    assert dependencies
-    assert not [
-        str(manifest.relative_to(ROOT))
-        for manifest, features in dependencies
-        if "benchmark" not in features
-    ]
-
 
 def test_symbol_gate_rejects_a_non_mimalloc_binary() -> None:
     done = subprocess.run(
@@ -159,19 +120,6 @@ def test_symbol_gate_rejects_a_non_mimalloc_binary() -> None:
             str(ROOT / "scripts" / "check_mimalloc_symbols.py"),
             "/bin/true",
         ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert done.returncode != 0
-    assert "no defined mi_ symbol" in done.stderr
-
-
-def test_regen_measure_rejects_a_non_mimalloc_cdylib() -> None:
-    done = subprocess.run(
-        [sys.executable, "paper/cpc/scripts/regen_paper.py", "--measure"],
-        cwd=ROOT,
-        env={**os.environ, "READCON_LIB": "/bin/true"},
         capture_output=True,
         text=True,
         check=False,

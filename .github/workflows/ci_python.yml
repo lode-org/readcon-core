@@ -153,9 +153,7 @@ jobs:
           # A missing reader fails these runs instead of leaving its test empty.
           READCON_REQUIRE_ARMS: mda-pdb,mda-xyz,mda-dcd,mda-xtc,mda-ncdf,mda-trr,mda-h5md,mda-mmcif,extxyz-ng
         run: |
-          # The clean-clone trace tests use the locked paper toolchain in ci_paper.yml.
-          python -m pytest tests/python/ -q --tb=short \
-            --ignore=tests/python/test_trace_check_clean_clone.py
+          python -m pytest tests/python/ -q --tb=short
 
   pytest-free-threaded:
     name: pytest free-threaded (${{ matrix.python-version }})
@@ -225,27 +223,4 @@ jobs:
           if probe is None or probe():
               raise SystemExit(f"GIL is enabled at runtime: {probe}")
           PY
-          # The clean-clone trace tests use the locked paper toolchain in ci_paper.yml.
-          python -m pytest tests/python/ -q --tb=short \
-            --ignore=tests/python/test_trace_check_clean_clone.py
-
-  paper-tags:
-    name: paper tags
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          fetch-tags: true
-
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-
-      - name: Install pytest
-        run: python -m pip install pytest
-
-      - name: Tags and commits named by the paper
-        run: |
-          python paper/cpc/scripts/gen_release.py --check
-          python -m pytest tests/python/test_paper_revisions.py -q --tb=short
+          python -m pytest tests/python/ -q --tb=short

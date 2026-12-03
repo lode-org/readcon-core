@@ -17,8 +17,9 @@ atoms happen to share a slot. A writer that emits oxygen before carbon, or
 a band image whose rows were renumbered, then reports a displacement for
 the wrong atom.
 
-The CPC paper treats that stable id as what makes atom correspondence
-possible. These calls are that correspondence. =reference= is frame A.
+A stable id is what makes atom correspondence possible. The paper lives
+in a separate repository. These calls are that correspondence.
+=reference= is frame A.
 =other= is frame B. Errors name the frame index and the =atom_id=.
 
 | Call | Result |

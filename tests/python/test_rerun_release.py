@@ -134,7 +134,17 @@ def _isolated_clean_repo(tmp_path: Path) -> Path:
     return repo
 
 
-def _run_snakemake_dry(repo: Path, *extra: str) -> subprocess.CompletedProcess[str]:
+def _run_snakemake_dry(
+    repo: Path,
+    *extra: str,
+    paper: Path | None = None,
+    target: str = "rerun_release",
+) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    if paper is None:
+        env.pop("READCON_PAPER_ROOT", None)
+    else:
+        env["READCON_PAPER_ROOT"] = str(paper)
     return subprocess.run(
         [
             _snakemake_exe(),
@@ -143,10 +153,11 @@ def _run_snakemake_dry(repo: Path, *extra: str) -> subprocess.CompletedProcess[s
             "bench/h2h/Snakefile",
             "--cores",
             "1",
-            "rerun_release",
+            target,
             *extra,
         ],
         cwd=repo,
+        env=env,
         capture_output=True,
         text=True,
         check=False,
@@ -158,36 +169,47 @@ def test_rerun_release_dry_run_resolves_all_campaigns_and_refuses_unpushed(
 ) -> None:
     """``snakemake -n rerun_release`` resolves every campaign when clean+remote and refuses unpushed/dirty/saved."""
     repo = _isolated_clean_repo(tmp_path)
+    checkout = tmp_path / "manuscript-checkout"
+    checkout.mkdir()
+
+    # The manuscript is not in this repository. A rerun without the checkout fails.
+    missing_root = _run_snakemake_dry(repo)
+    missing_text = missing_root.stdout + missing_root.stderr
+    assert missing_root.returncode != 0, missing_text
+    assert "READCON_PAPER_ROOT is unset" in missing_text
 
     # 1. Clean + contained on remote branch -> dry-run resolves every campaign rule
     # and targets only new versioned directories (never saved records).
-    ok = _run_snakemake_dry(repo)
+    ok = _run_snakemake_dry(repo, paper=checkout)
     output = ok.stdout + ok.stderr
     assert ok.returncode == 0, output
     missing = [rule for rule in EXPECTED_RULES if rule not in output]
     assert not missing, f"missing rules in dry-run plan: {missing}\n{output}"
+    assert "paper/" not in output
+    assert str(checkout) in output
     for saved in (
         "bench/h2h/scaling/rel1/",
         "bench/h2h/formats/v0.23.3/",
         "bench/h2h/million/v0.23.3/",
-        "paper/cpc/bench/results/v0.23.3/",
-        "paper/cpc/logs/",
-        "paper/cpc/data/db/",
-        "paper/cpc/data/novel/",
     ):
         assert saved not in output, f"dry-run plan touched saved dir {saved}:\n{output}"
 
     # 2. Saved directory override or < 6 repeats is refused.
-    bad_repeats = _run_snakemake_dry(repo, "--config", "repeats=5")
+    bad_repeats = _run_snakemake_dry(repo, "--config", "repeats=5", paper=checkout)
     assert bad_repeats.returncode != 0
     assert "repeats" in (bad_repeats.stdout + bad_repeats.stderr)
 
-    bad_out = _run_snakemake_dry(repo, "--config", "out=bench/h2h/scaling/rel1")
+    bad_out = _run_snakemake_dry(
+        repo, "--config", "out=bench/h2h/scaling/rel1", paper=checkout
+    )
     assert bad_out.returncode != 0
     assert "saved record" in (bad_out.stdout + bad_out.stderr)
 
     bad_fmt = _run_snakemake_dry(
-        repo, "--config", "formats_out=bench/h2h/formats/v0.23.3"
+        repo,
+        "--config",
+        "formats_out=bench/h2h/formats/v0.23.3",
+        paper=checkout,
     )
     assert bad_fmt.returncode != 0
     assert "saved record" in (bad_fmt.stdout + bad_fmt.stderr)
@@ -195,7 +217,7 @@ def test_rerun_release_dry_run_resolves_all_campaigns_and_refuses_unpushed(
     # 3. Dirty working tree is refused even when HEAD is on a remote branch.
     readme = repo / "README.md"
     readme.write_text(readme.read_text(encoding="utf-8") + "\n", encoding="utf-8")
-    dirty = _run_snakemake_dry(repo)
+    dirty = _run_snakemake_dry(repo, paper=checkout)
     assert dirty.returncode != 0
     assert "dirty tree" in (dirty.stdout + dirty.stderr)
     _git(repo, "checkout", "--", "README.md")
@@ -213,16 +235,44 @@ def test_rerun_release_dry_run_resolves_all_campaigns_and_refuses_unpushed(
         "test: unpushed commit",
     )
     assert unpushed_commit.returncode == 0, unpushed_commit.stderr
-    unpushed = _run_snakemake_dry(repo)
+    unpushed = _run_snakemake_dry(repo, paper=checkout)
     assert unpushed.returncode != 0
     assert "not on any remote branch" in (unpushed.stdout + unpushed.stderr)
+
+
+def test_campaign_targets_refuse_a_missing_paper_root_with_output_overrides(
+    tmp_path: Path,
+) -> None:
+    """``cpc_out`` and ``million_results_out`` do not skip the checkout check."""
+    repo = _isolated_clean_repo(tmp_path)
+    overrides = (
+        (),
+        ("--config", "cpc_out=build/rel-cpc"),
+        ("--config", "million_results_out=build/rel-million"),
+        (
+            "--config",
+            "cpc_out=build/rel-cpc",
+            "million_results_out=build/rel-million",
+        ),
+    )
+    for target in ("rerun_release", "rerun_million_summary"):
+        for extra in overrides:
+            result = _run_snakemake_dry(repo, *extra, target=target)
+            text = result.stdout + result.stderr
+            assert result.returncode != 0, text
+            assert "READCON_PAPER_ROOT is unset" in text
+            assert "cpc-campaign-unset" not in text
+            assert "build/rel-cpc" not in text
+            assert "build/rel-million" not in text
 
 
 def test_rerun_release_refuses_an_untracked_file(tmp_path: Path) -> None:
     """An untracked campaign file is a dirty tree, not an invisible one."""
     repo = _isolated_clean_repo(tmp_path)
+    checkout = tmp_path / "manuscript-checkout"
+    checkout.mkdir()
     (repo / "campaign-untracked.txt").write_text("not a record\n", encoding="utf-8")
-    refused = _run_snakemake_dry(repo)
+    refused = _run_snakemake_dry(repo, paper=checkout)
     output = refused.stdout + refused.stderr
     assert refused.returncode != 0, output
     assert "dirty tree" in output

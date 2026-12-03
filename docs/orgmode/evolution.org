@@ -188,7 +188,8 @@ A packed bcon remains a possible *derived* layout for mmap-heavy
 campaigns (one segment per frame, identity/constraints/sections
 copied losslessly, pointer back to the source CON hash). It is not
 the interchange file and it is not a replacement for LMDB. The paper
-can discuss that layout; shipping it is a separate feature.
+lives in a separate repository. Shipping that layout is a separate
+feature.
 
 * Migration guide for existing tools
 

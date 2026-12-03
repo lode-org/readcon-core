@@ -4,9 +4,8 @@
 # Lint used to run HaoZeke/large-file-auditor@v0.1.0. That action
 # mirror-clones the checkout and runs git-filter-repo --analyze on every
 # ref. actions/checkout with fetch-depth 0 fetches every branch, so the
-# mirror included origin/paper/restore. The only blobs at or above 1 MiB
-# are two generations of the generated figure
-# paper/cpc/src/figures/generated/claisen_wbo.pdf:
+# mirror included an old branch. The only blobs at or above 1 MiB were
+# two generations of a generated figure:
 #   a2fdc9d456f9773c2688d7c6217437bbb6a35254  1827974 bytes
 #   62edd4213e33b0eee95a655161632bc258f16d8d  1794839 bytes
 # Neither commit is an ancestor of main. They are absent from v0.21.0

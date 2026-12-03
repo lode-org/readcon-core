@@ -316,7 +316,9 @@ def cmd_db(out: Path, repeats: int) -> None:
     sha = head_sha()
     prepare(out, repeats)
     os.environ["READCON_DB_LOG"] = str(out / "db.log")
-    sys.path.insert(0, str(ROOT / "paper" / "cpc" / "bench"))
+    from paper_root import paper_cpc
+
+    sys.path.insert(0, str(paper_cpc() / "bench"))
     import db_v2
 
     db_v2.REPEATS = repeats

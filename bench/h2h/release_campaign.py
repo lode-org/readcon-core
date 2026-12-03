@@ -311,11 +311,14 @@ def main() -> None:
         for path in fidelity_dir.iterdir():
             if path.is_file():
                 shutil.copy(path, OUT / f"fidelity-{path.name}")
+    from paper_root import paper_cpc
+
+    cpc = paper_cpc()
     run_logged(
-        [sys.executable, str(ROOT / "paper" / "cpc" / "bench" / "db_v2.py")],
+        [sys.executable, str(cpc / "bench" / "db_v2.py")],
         "db-run.log",
     )
-    db_log = ROOT / "paper" / "cpc" / "logs" / "db.log"
+    db_log = cpc / "logs" / "db.log"
     if db_log.is_file():
         shutil.copy(db_log, OUT / "db.log")
     else:

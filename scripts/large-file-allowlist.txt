@@ -1,4 +1,7 @@
-# Blobs at or above 1 MiB that HEAD is supposed to contain.
+# Blobs at or above 1 MiB that remain reachable from HEAD.
 # paper/cpc/data/claisen/results.json is the append-only Claisen NEB
-# band. It is a measurement record and is not rewritten.
+# band. It is a measurement record and is not rewritten. The file left
+# this tree with the manuscript, and blob
+# 65b3dd18266b1be9d301650b80569042c60290a0 is still reachable.
 paper/cpc/data/claisen/results.json
+65b3dd18266b1be9d301650b80569042c60290a0

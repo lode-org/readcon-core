@@ -12,17 +12,13 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "bench" / "h2h"))
 sys.path.insert(0, str(ROOT / "bench" / "h2h" / "asv"))
 sys.path.insert(0, str(ROOT / "benches"))
-sys.path.insert(0, str(ROOT / "paper" / "cpc" / "bench"))
 
 import bench_parallel_frames
 import camp24_run
 import cross_format
-import db_v2
 import frames_guard
 import h5md_vs_con
-import make_payloads
 import run_h2h
-import run_mpi_v2
 import scale_r6
 
 
@@ -48,10 +44,6 @@ def test_each_writer_refuses_repeated_frames(tmp_path: Path, monkeypatch) -> Non
         )
     with pytest.raises(SystemExit, match="byte-identical"):
         run_h2h.write_grid(tmp_path / "grid.con", 1, 2)
-    with pytest.raises(SystemExit, match="byte-identical"):
-        db_v2.write_con(tmp_path / "db.con")
-    with pytest.raises(SystemExit, match="byte-identical"):
-        run_mpi_v2.write_con(tmp_path / "mpi.con")
     with pytest.raises(SystemExit, match="byte-identical"):
         bench_parallel_frames.write_inputs(np.zeros((2, 1, 3)))
     with pytest.raises(SystemExit, match="byte-identical"):
@@ -104,11 +96,6 @@ def test_camp24_refuses_repeated_frames(tmp_path: Path, monkeypatch) -> None:
     with pytest.raises(SystemExit, match="byte-identical"):
         camp24_run.repeat_fixture(tmp_path / "fresh.con", 2)
     assert not (tmp_path / "fresh.con").exists()
-
-
-def test_payload_series_refuses_repeated_positions() -> None:
-    with pytest.raises(SystemExit, match="repeat the positions"):
-        make_payloads.distinct({"positions": np.zeros((2, 1, 3))}, "trajectory")
 
 
 def test_a_cached_input_does_not_skip_the_guard(tmp_path: Path, monkeypatch) -> None:

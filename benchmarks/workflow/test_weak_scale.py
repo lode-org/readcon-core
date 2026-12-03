@@ -178,16 +178,6 @@ class Report(unittest.TestCase):
                     self.assertIn("DLPack", text)
                 else:
                     self.assertIn(r"n\_frames", text)
-            paper = ROOT / "paper" / "cpc" / "src" / "weak"
-            for name in (
-                "weak_scale_table_stub.tex",
-                "weak_scale_figure_stub.tex",
-                "weak_scale_gpu_stub.tex",
-            ):
-                self.assertEqual(
-                    (directory / name).read_text(encoding="utf-8"),
-                    (paper / name).read_text(encoding="utf-8"),
-                )
 
     def test_plot_draws_a_pdf_from_the_samples(self) -> None:
         try:

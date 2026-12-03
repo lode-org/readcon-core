@@ -9,13 +9,33 @@ build. ``CELLS`` is the compiler and the optimization level, in the order
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
-SOURCE = REPO / "paper" / "cpc" / "bench" / "native" / "cpp_ratio.cpp"
 INCLUDE = REPO / "include"
+
+
+def cpp_source() -> Path:
+    raw = os.environ.get("READCON_PAPER_ROOT", "").strip()
+    if not raw:
+        raise SystemExit(
+            "READCON_PAPER_ROOT is unset. Set it to a checkout of "
+            "HaoZeke/readcon_paper. The CPC manuscript and its campaign "
+            "scripts live in that checkout under cpc/."
+        )
+    root = Path(raw).expanduser().resolve()
+    if not root.is_dir():
+        raise SystemExit(f"READCON_PAPER_ROOT is not a directory: {root}")
+    source = root / "cpc" / "bench" / "native" / "cpp_ratio.cpp"
+    if not source.is_file():
+        raise SystemExit(
+            f"READCON_PAPER_ROOT has no cpc/bench/native/cpp_ratio.cpp: {source}"
+        )
+    return source
+
 
 # compiler name, optimization flag, chemfiles build directory
 CELLS = (
@@ -56,7 +76,7 @@ def build_cell(
         f"-I{INCLUDE}",
         f"-I{chemfiles_src}/include",
         f"-I{chem_build}/include",
-        str(SOURCE),
+        str(cpp_source()),
         f"-L{library_dir}",
         f"-L{chem_build}",
         "-lreadcon_core",

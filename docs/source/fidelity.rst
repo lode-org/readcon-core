@@ -11,7 +11,7 @@ Fixtures, under ``bench/fidelity/fixtures/``:
 
 - ``neb_band_3.con`` is the first three images of ``resources/examples/neb_band.con``, copied up to the line ``example NEB image 3``.
 
-- ``pt100_slab.con`` is the Pt(100) 2x2x2 slab with one hollow adatom from ``paper/cpc/scripts/failure_matrix.py``. The bottom four atoms are fixed on every axis. The adatom is fixed in z only. Velocities are not in this file.
+- ``pt100_slab.con`` is the Pt(100) 2x2x2 slab with one hollow adatom. The paper lives in a separate repository. The bottom four atoms are fixed on every axis. The adatom is fixed in z only. Velocities are not in this file.
 
 - ``tiny_multi_cuh2.convel`` and ``v30_fs_label.convel`` are byte copies of the files of the same name under ``resources/test/``.
 

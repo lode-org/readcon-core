@@ -241,7 +241,7 @@ mod harness {
         #[cfg(unix)]
         let mut helper = ZstdHelper::start();
         let script =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("paper/cpc/scripts/make_corpus31.py");
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/corpus31/make_corpus31.py");
         let mut cmd = Command::new("python3");
         cmd.arg(&script).arg("--out").arg(out);
         #[cfg(unix)]
@@ -258,9 +258,9 @@ mod harness {
 
     fn merged_manifest() -> Vec<Entry> {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let base = root.join("paper/cpc/data/corpus31/manifest.toml");
+        let base = root.join("tests/corpus31/manifest.toml");
         let mut entries = parse_manifest(&std::fs::read_to_string(&base).unwrap());
-        let overlay = root.join("paper/cpc/data/corpus31/manifest-r1t-overlay.toml");
+        let overlay = root.join("tests/corpus31/manifest-r1t-overlay.toml");
         if overlay.is_file() {
             for row in parse_manifest(&std::fs::read_to_string(&overlay).unwrap()) {
                 if let Some(slot) = entries.iter_mut().find(|entry| entry.file == row.file) {

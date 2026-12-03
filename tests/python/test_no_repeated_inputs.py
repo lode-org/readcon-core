@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-ROOTS = ("bench", "benches", "benchmarks", "examples", "paper")
+ROOTS = ("bench", "benches", "benchmarks", "examples")
 _COPIED = r"(?:text|one|blob|fixture|FRAME|content|data)"
 _LISTED = r"(?:text|one|blob|fixture|FRAME|raw|arr|frame|content|data)"
 _NAMED = r"(?:arr|pos0|positions|frame|text|one|raw|content|data)"
@@ -52,17 +52,7 @@ ALLOW = {
     ("examples/format_profile.rs", 48),
     # Each copy takes the positions of its own frame on the next line.
     ("benches/h5md_vs_con.py", 164),
-    # A checksum of the cell over the frames. It writes no input.
-    ("paper/cpc/bench/make_payloads.py", 447),
-    # A 5x5x5 supercell, then Velocity Verlet. It does not tile one frame.
-    ("paper/cpc/bench-like-for-like/make_al_md.py", 50),
 }
-REFEREE_REPEAT_MARKERS = (
-    'TINY.read_text(encoding="utf-8") * 2',
-    "TINY.read_bytes() * 2",
-    "text * 300",
-    "text * copies",
-)
 
 
 def repeated_hits(text: str) -> list[str]:
@@ -178,7 +168,6 @@ def test_drivers_do_not_tile_one_frame() -> None:
         for path in base.rglob("*"):
             if path.suffix not in {".py", ".rs"} or not path.is_file():
                 continue
-            # paper/cpc/.pixi is the gitignored pixi environment.
             if any(part.startswith(".") for part in path.relative_to(base).parts):
                 continue
             rel = path.relative_to(ROOT).as_posix()
@@ -186,10 +175,6 @@ def test_drivers_do_not_tile_one_frame() -> None:
                 path.read_text(encoding="utf-8").splitlines(), 1
             ):
                 if (rel, number) in ALLOW:
-                    continue
-                if rel == "paper/cpc/scripts/referee_probes.py" and any(
-                    marker in line for marker in REFEREE_REPEAT_MARKERS
-                ):
                     continue
                 if repeated_hits(line):
                     found.append(f"{rel}:{number}: {line.strip()}")
