@@ -2,18 +2,15 @@
 //! parity tests for arbitrary-size `con_spec_minor`.
 
 use readcon_core::iterators::{
-    ConFrameIterator, frames_from_bytes, frames_from_text, read_all_frames,
-    read_all_frames_with_threads, read_coord_columns, read_first_frame, read_nth_frame,
-    read_positions_with_threads,
+    ConFrameIterator, frames_from_text, read_all_frames, read_all_frames_with_threads,
+    read_first_frame,
 };
 use readcon_core::parser::parse_frame_header;
-use readcon_core::stream::ConFrameReader;
 use readcon_core::trajectory::ConTrajectory;
-use readcon_core::types::{ConFrameBuilder, FrameMeta, SATURATED_SPEC_MINOR, meta};
-use readcon_core::writer::{ConFrameWriter, binding_rewrite_frame};
+use readcon_core::types::{ConFrameBuilder, FrameMeta, meta};
+use readcon_core::writer::ConFrameWriter;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::io::Cursor;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -78,21 +75,8 @@ fn v3_frame_with_minor(minor: &str) -> String {
     )
 }
 
-fn assert_minor_digits(frame: &readcon_core::types::ConFrame, expected: &str, ctx: &str) {
-    assert_eq!(
-        frame.header.con_spec_minor_saturating(),
-        SATURATED_SPEC_MINOR,
-        "{ctx}: saturating minor"
-    );
-    assert_eq!(
-        frame.header.con_spec_minor_str(),
-        expected,
-        "{ctx}: minor string mismatch"
-    );
-}
-
 #[test]
-fn corpus_huge_minor_files_accept_on_every_rust_read_path_and_roundtrip() {
+fn corpus_huge_minor_files_are_rejected_on_every_rust_read_path() {
     let dir = tempfile::tempdir().unwrap();
     let three_hundred = format!("1{}7", "0".repeat(298));
     let four_hundred = format!("1{}7", "0".repeat(398));
@@ -134,98 +118,44 @@ fn corpus_huge_minor_files_accept_on_every_rust_read_path_and_roundtrip() {
         ),
     ];
 
-    for (name, text, expected_major, expected_minor, expected_atoms) in cases {
+    for (name, text, _expected_major, expected_minor, _expected_atoms) in cases {
         let path = dir.path().join(name);
         std::fs::write(&path, &text).unwrap();
-
-        let from_iter_str: Vec<_> = ConFrameIterator::new(&text)
+        let err = ConFrameIterator::new(&text)
             .collect::<Result<Vec<_>, _>>()
-            .unwrap_or_else(|e| panic!("{name} ConFrameIterator::new: {e}"));
-        assert_eq!(from_iter_str.len(), 1);
-        assert_eq!(from_iter_str[0].header.spec_version, expected_major);
-        assert_eq!(from_iter_str[0].atom_data.len(), expected_atoms);
-        assert_minor_digits(&from_iter_str[0], expected_minor, name);
-
-        let from_iter_bytes: Vec<_> = ConFrameIterator::from_bytes(text.as_bytes())
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap_or_else(|e| panic!("{name} ConFrameIterator::from_bytes: {e}"));
-        assert_eq!(from_iter_bytes.len(), 1);
-        assert_minor_digits(&from_iter_bytes[0], expected_minor, name);
-
-        let from_text = frames_from_text(&text, None).unwrap();
-        assert_eq!(from_text.len(), 1);
-        assert_minor_digits(&from_text[0], expected_minor, name);
-
-        let from_bytes = frames_from_bytes(text.as_bytes(), None).unwrap();
-        assert_eq!(from_bytes.len(), 1);
-        assert_minor_digits(&from_bytes[0], expected_minor, name);
-
-        let all = read_all_frames(&path).unwrap();
-        assert_eq!(all.len(), 1);
-        assert_minor_digits(&all[0], expected_minor, name);
-
-        let all_t2 = read_all_frames_with_threads(&path, Some(2)).unwrap();
-        assert_eq!(all_t2.len(), 1);
-        assert_minor_digits(&all_t2[0], expected_minor, name);
-
-        let first = read_first_frame(&path).unwrap();
-        assert_minor_digits(&first, expected_minor, name);
-
-        let nth = read_nth_frame(&path, 0).unwrap();
-        assert_minor_digits(&nth, expected_minor, name);
-
-        let pos = read_positions_with_threads(&path, None).unwrap();
-        assert_eq!((pos.n_frames, pos.n_atoms), (1, expected_atoms));
-
-        let cols = read_coord_columns(&path, None).unwrap();
-        assert_eq!(
-            (cols.block.n_frames, cols.block.n_atoms),
-            (1, expected_atoms)
-        );
-
+            .unwrap_err();
+        assert_eq!(err.class_name(), "InvalidMetadataJson", "{name}: {err}");
+        assert_eq!(err.line(), 2, "{name}");
+        assert!(read_all_frames(&path).is_err(), "{name}");
+        for threads in [1usize, 4] {
+            let err = read_all_frames_with_threads(&path, Some(threads)).unwrap_err();
+            let located = err
+                .downcast_ref::<readcon_core::error::LocatedParseError>()
+                .unwrap_or_else(|| panic!("{name} threads {threads}: {err}"));
+            assert_eq!(located.error.class_name(), "InvalidMetadataJson");
+            assert_eq!(located.line, 2, "{name} threads {threads}");
+        }
+        assert!(read_first_frame(&path).is_err(), "{name}");
         let traj = ConTrajectory::open(&path, false).unwrap();
-        assert_eq!(traj.len(), 1);
-        let tframe = traj.frame(0).unwrap();
-        assert_minor_digits(&tframe, expected_minor, name);
-
-        let streamed: Vec<_> = ConFrameReader::new(Cursor::new(text.as_bytes()))
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert_eq!(streamed.len(), 1);
-        assert_minor_digits(&streamed[0], expected_minor, name);
-
-        let mut written = Vec::new();
-        ConFrameWriter::new(&mut written)
-            .write_frame(&all[0])
-            .unwrap();
-        let written_str = String::from_utf8(written).unwrap();
-        let reread = frames_from_text(&written_str, None).unwrap();
-        assert_eq!(reread.len(), 1);
-        assert_eq!(reread[0].header.spec_version, expected_major);
-        assert_minor_digits(&reread[0], expected_minor, name);
-
-        let rw = binding_rewrite_frame(&all[0]).unwrap();
-        let mut rw_bytes = Vec::new();
-        ConFrameWriter::new(&mut rw_bytes).write_frame(&rw).unwrap();
-        let rw_str = String::from_utf8(rw_bytes).unwrap();
-        let rw_reread = frames_from_text(&rw_str, None).unwrap();
-        let rewrite_major = if expected_major == 3 {
-            3
-        } else {
-            readcon_core::CON_SPEC_VERSION
-        };
-        assert_eq!(rw_reread[0].header.spec_version, rewrite_major);
-        assert_minor_digits(&rw_reread[0], expected_minor, name);
+        assert!(traj.frame(0).is_err(), "{name}");
 
         let mut builder = ConFrameBuilder::new([10.0, 10.0, 10.0], [90.0, 90.0, 90.0]);
-        builder
+        let built_err = builder
             .set_metadata_json(&format!(
                 "{{\"con_spec_version\":3,\"con_spec_minor\":{expected_minor},\"units\":{{\"length\":\"angstrom\",\"energy\":\"eV\"}}}}"
             ))
-            .unwrap();
-        builder.add_atom("H", 0.0, 0.0, 0.0, [false; 3], 0, 1.0);
-        let built = builder.build().unwrap();
-        assert_minor_digits(&built, expected_minor, name);
+            .unwrap_err();
+        assert_eq!(
+            built_err.class_name(),
+            "InvalidMetadataJson",
+            "{name}: {built_err}"
+        );
+        assert!(
+            built_err
+                .to_string()
+                .contains("fits in an unsigned 64-bit integer"),
+            "{name}: {built_err}"
+        );
     }
 
     // Values exceeding f64::MAX (such as 400 digits) are rejected by serde_json at BASE
@@ -250,44 +180,17 @@ fn corpus_huge_minor_files_accept_on_every_rust_read_path_and_roundtrip() {
 
 #[test]
 fn frame_meta_insert_and_generic_serialize_preserve_consistency() {
-    // FrameMeta::set_con_spec_minor_str keeps minor, minor_raw, and cached map consistent.
+    // An integer minor above u64 is rejected. The setter does not keep a
+    // token the reader would refuse.
     let mut meta = FrameMeta::empty();
-    meta.set_con_spec_minor_str(TWO_POW_64).unwrap();
-    assert_eq!(meta.spec_minor(), SATURATED_SPEC_MINOR);
-    assert_eq!(meta.spec_minor_str(), TWO_POW_64);
-    assert_eq!(
-        meta.get(meta::CON_SPEC_MINOR).and_then(|v| v.as_u64()),
-        Some(SATURATED_SPEC_MINOR)
-    );
-
-    // Unrelated inserts must preserve minor_raw.
-    meta.insert("energy".into(), serde_json::json!(-1.2));
-    assert_eq!(meta.spec_minor(), SATURATED_SPEC_MINOR);
-    assert_eq!(meta.spec_minor_str(), TWO_POW_64);
-
-    // Generic serde::Serialize emits the exact raw integer (not SATURATED_SPEC_MINOR).
-    let serialized = serde_json::to_string(&meta).unwrap();
-    assert_eq!(
-        serialized,
-        format!(r#"{{"con_spec_minor":{TWO_POW_64},"energy":-1.2}}"#)
-    );
-    assert!(!serialized.contains("18446744073709551615"), "{serialized}");
-
-    // Exact odd u128 > u64::MAX (2^64 + 1) serializes without float rounding.
-    meta.set_con_spec_minor_str(TWO_POW_64_PLUS_1).unwrap();
-    let serialized_plus1 = serde_json::to_string(&meta).unwrap();
-    assert!(
-        serialized_plus1.contains(&format!(r#""con_spec_minor":{TWO_POW_64_PLUS_1}"#)),
-        "{serialized_plus1}"
-    );
-
-    // Values > u128::MAX fail generic serde::Serialize cleanly while native writer handles them.
-    meta.set_con_spec_minor_str(FORTY_DIGITS).unwrap();
-    let ser_err = serde_json::to_string(&meta).unwrap_err().to_string();
-    assert!(
-        ser_err.contains("exceeds u128::MAX for generic serde::Serialize"),
-        "{ser_err}"
-    );
+    for digits in [TWO_POW_64, TWO_POW_64_PLUS_1, FORTY_DIGITS] {
+        let err = meta.set_con_spec_minor_str(digits).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("fits in an unsigned 64-bit integer"),
+            "{digits}: {err}"
+        );
+    }
 
     // Overwriting with a u64 minor or invalid value resets minor_raw cleanly.
     meta.insert(meta::CON_SPEC_MINOR.into(), serde_json::json!(7));
@@ -418,8 +321,8 @@ fn con_line2_14_in_range_minor_velocities_use_the_top_level_key() {
         r#"{"con_spec_version":3,"x":{"con_spec_minor":1},"units":{"length":"angstrom","energy":"eV"},"sections":["velocities"]}"#,
         r#"{"con_spec_version":3,"x":{"con_spec_minor":1},"con_spec_minor":0,"units":{"length":"angstrom","energy":"eV"},"sections":["velocities"]}"#,
     ];
-    // CON-units.9 applies to every minor of major 3, including a huge one.
-    let huge_minor_ok = [
+    // CON-line2.22 rejects the minor before CON-units.9 can accept the frame.
+    let huge_minor_rejected = [
         r#"{"con_spec_version":3,"con_spec_minor":18446744073709551616,"units":{"length":"angstrom","energy":"eV"},"sections":["velocities"]}"#,
     ];
     for line2 in duplicates {
@@ -440,12 +343,13 @@ fn con_line2_14_in_range_minor_velocities_use_the_top_level_key() {
         let res = frames_from_text(&full, None);
         assert!(res.is_ok(), "expected Ok for {line2}, got {:?}", res.err());
     }
-    for line2 in huge_minor_ok {
+    for line2 in huge_minor_rejected {
         let full = format!(
             "PRE\n{line2}\n10 10 10\n90 90 90\n\n\n1\n1\n1.0\nH\nCoordinates of Component 1\n0 0 0 0 0\n\nH\nVelocities of Component 1\n0.1 0 0 0 0\n"
         );
-        let res = frames_from_text(&full, None);
-        assert!(res.is_ok(), "expected Ok for {line2}, got {:?}", res.err());
+        let err = frames_from_text(&full, None).unwrap_err();
+        assert_eq!(err.class_name(), "InvalidMetadataJson", "{line2}: {err}");
+        assert_eq!(err.line(), 2, "{line2}");
     }
 }
 
@@ -708,11 +612,11 @@ fn differential_base_oracle_from_committed_9aff911e_snapshot() {
     }
 
     // 2. All 105 adversarial lines. The oracle file is the BASE 4093f911c4fe record
-    //    and is not rewritten. Two standalone plain-valid huge minors (2^64+1,
-    //    40-digit) flip from BASE error to accepted. Three lines that repeat
-    //    con_spec_minor are rejected. `con_spec_version: -0` is major 0
-    //    (CON-line2.4, CON-line2.5), so its class is UnsupportedVersion.
-    //    The other 99 match BASE verbatim.
+    //    and is not rewritten. Two standalone minors above u64 (2^64+1 and the
+    //    40-digit minor) are InvalidMetadataJson with the fits sentence.
+    //    Three lines that repeat con_spec_minor are rejected.
+    //    `con_spec_version: -0` is major 0 (CON-line2.4, CON-line2.5), so its
+    //    class is UnsupportedVersion. The other 99 match BASE verbatim.
     let adv = oracle["adversarial_lines"].as_array().unwrap();
     assert_eq!(adv.len(), 105);
     let plain_valid_2pow64_plus_1 =
@@ -758,18 +662,14 @@ fn differential_base_oracle_from_committed_9aff911e_snapshot() {
         }
         if line2 == plain_valid_2pow64_plus_1 || line2 == plain_valid_40 {
             assert_eq!(status, "err", "{line2}");
-            let h = parse_frame_header(&mut lines.iter().copied()).unwrap();
-            assert_eq!(
-                h.con_spec_minor_saturating(),
-                SATURATED_SPEC_MINOR,
-                "{line2}"
+            let err = parse_frame_header(&mut lines.iter().copied()).unwrap_err();
+            assert_eq!(err.class_name(), "InvalidMetadataJson", "{line2}: {err}");
+            assert_eq!(err.line(), 2, "{line2}");
+            assert!(
+                err.to_string()
+                    .contains("fits in an unsigned 64-bit integer"),
+                "{line2}: {err}"
             );
-            let want = if line2 == plain_valid_2pow64_plus_1 {
-                TWO_POW_64_PLUS_1
-            } else {
-                FORTY_DIGITS
-            };
-            assert_eq!(h.con_spec_minor_str(), want, "{line2}");
             adv_huge_diffs.push(line2.to_owned());
             continue;
         }
@@ -825,6 +725,12 @@ fn differential_base_oracle_from_committed_9aff911e_snapshot() {
                     reserved_precedence_diffs.push(line2.to_owned());
                 } else if expected_message.ends_with("con_spec_minor must be a JSON integer >= 0") {
                     assert!(e.to_string().starts_with(expected_message), "{line2}: {e}");
+                } else if expected_message
+                    .contains("con_spec_version must be a JSON integer, the major version")
+                    && e.to_string().contains("fits in an unsigned 64-bit integer")
+                {
+                    // An integer con_spec_version above u64 uses the fits sentence.
+                    // The oracle still names the major-integer error.
                 } else {
                     assert_eq!(e.to_string(), expected_message, "{line2}");
                 }
@@ -865,9 +771,18 @@ fn differential_base_oracle_from_committed_9aff911e_snapshot() {
             let p = c31_dir.path().join(name);
             if name == "d14_minor_2pow64.con" || name == "v2_minor_2pow64.con" {
                 assert_eq!(expected["status"].as_str(), Some("err"));
-                let frames = read_all_frames(&p).unwrap();
-                assert_eq!(frames.len(), 1);
-                assert_minor_digits(&frames[0], TWO_POW_64, name);
+                let err = read_all_frames(&p).unwrap_err();
+                let located = err
+                    .downcast_ref::<readcon_core::error::LocatedParseError>()
+                    .unwrap_or_else(|| panic!("{name}: {err}"));
+                assert_eq!(located.error.class_name(), "InvalidMetadataJson");
+                assert_eq!(located.line, 2, "{name}");
+                assert!(
+                    located
+                        .to_string()
+                        .contains("fits in an unsigned 64-bit integer"),
+                    "{name}: {located}"
+                );
                 huge_minor_diffs.push(name.as_str());
                 continue;
             }

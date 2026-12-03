@@ -595,25 +595,12 @@ function _is_nonneg_decimal_int(token::AbstractString)
     return true
 end
 
-# Same gate as Rust `is_substitutable_huge_minor`: JSON integer grammar,
-# does not fit in UInt64, and parses as a finite binary64 value.
-# serde_json accepts an integer that rounds to a finite Float64, including
-# values above floatmax(Float64) below the half-ULP midpoint
-# floor(f64::MAX) + 2^970. The midpoint itself is rejected.
-function _substitutable_huge_minor(token::AbstractString)
-    _is_nonneg_decimal_int(token) || return false
-    tryparse(UInt64, token) !== nothing && return false
-    x = tryparse(Float64, token)
-    return x !== nothing && isfinite(x)
-end
-
-# Value of a con_spec_minor token the builder accepts, or nothing when the
-# builder rejects it (leading zeros, sign, fraction, exponent, non-number).
+# Value of a reserved integer token the builder accepts, or nothing when the
+# builder rejects it (above UInt64, leading zeros, sign, fraction, exponent,
+# non-number).
 function _minor_token_u64(token::AbstractString)
     _is_nonneg_decimal_int(token) || return nothing
-    parsed = tryparse(UInt64, token)
-    parsed !== nothing && return parsed
-    return _substitutable_huge_minor(token) ? typemax(UInt64) : nothing
+    return tryparse(UInt64, token)
 end
 
 function _json_ws(b::UInt8)
@@ -767,9 +754,9 @@ function _decode_json_key(raw::AbstractString)
     return String(out)
 end
 
-# Byte ranges of the top-level `con_spec_minor` values, in order. A key
+# Byte ranges of the top-level values for `key`, in order. A key
 # written with JSON escapes counts. Nested keys are ignored.
-function _top_level_minor_spans(json::AbstractString)
+function _top_level_key_spans(json::AbstractString, key::AbstractString)
     bytes = Vector{UInt8}(codeunits(json))
     i = _skip_json_ws(bytes, 1)
     spans = UnitRange{Int}[]
@@ -799,7 +786,7 @@ function _top_level_minor_spans(json::AbstractString)
         i = _skip_json_ws(bytes, i)
         v_end = _scan_json_value_end(bytes, i)
         v_end === nothing && break
-        if _decode_json_key(raw_key) == "con_spec_minor"
+        if _decode_json_key(raw_key) == key
             push!(spans, i:(v_end - 1))
         end
         i = v_end
@@ -807,11 +794,17 @@ function _top_level_minor_spans(json::AbstractString)
     return spans
 end
 
-# Raw top-level `con_spec_minor` value tokens, in order.
-function _top_level_minor_tokens(json::AbstractString)
+function _top_level_key_tokens(json::AbstractString, key::AbstractString)
     units = codeunits(json)
-    return [String(units[span]) for span in _top_level_minor_spans(json)]
+    return [String(units[span]) for span in _top_level_key_spans(json, key)]
 end
+
+# Byte ranges of the top-level `con_spec_minor` values, in order. A key
+# written with JSON escapes counts. Nested keys are ignored.
+_top_level_minor_spans(json::AbstractString) = _top_level_key_spans(json, "con_spec_minor")
+
+# Raw top-level `con_spec_minor` value tokens, in order.
+_top_level_minor_tokens(json::AbstractString) = _top_level_key_tokens(json, "con_spec_minor")
 
 function _reject_duplicate_con_spec_minor(metadata_json::AbstractString)
     if length(_top_level_minor_tokens(metadata_json)) > 1
@@ -820,16 +813,15 @@ function _reject_duplicate_con_spec_minor(metadata_json::AbstractString)
     return nothing
 end
 
-const _INVALID_CON_SPEC_MINOR = "con_spec_minor must be a JSON integer >= 0"
+const _INVALID_CON_SPEC_MINOR =
+    "con_spec_minor must be a JSON integer >= 0 that fits in an unsigned 64-bit integer"
 
 # For con_spec_minor: the value of the top-level key, which may be written
 # with JSON escapes. 0 when that key is absent (a nested key does not
-# count), typemax(UInt64) for an integer above it that serde_json accepts,
-# and an ErrorException for a
-# repeated key. Any top-level token the builder rejects throws ReadConError
-# code -3 (RKR_STATUS_INVALID_JSON): leading zeros, a sign, a fraction, an
-# exponent (1e0, 1e309, 1E400), a non-number, or an integer at or above
-# the half-ULP midpoint floor(f64::MAX) + 2^970.
+# count), and an ErrorException for a repeated key. Any top-level token the
+# builder rejects throws ReadConError code -3 (RKR_STATUS_INVALID_JSON): an
+# integer above typemax(UInt64), leading zeros, a sign, a fraction, an
+# exponent (1e0, 1e309, 1E400), or a non-number.
 function _json_u64(metadata_json::AbstractString, key::AbstractString)
     if key == "con_spec_minor"
         tokens = _top_level_minor_tokens(metadata_json)
@@ -959,6 +951,16 @@ function _legacy_velocity_units(frame::ConFrame, major::UInt32)
     tokens = _top_level_minor_tokens(metadata_json)
     if length(tokens) == 1 && _minor_token_u64(tokens[1]) === nothing
         return metadata_json, false
+    end
+    patch_tokens = _top_level_key_tokens(metadata_json, "con_spec_patch")
+    if any(tok -> _minor_token_u64(tok) === nothing, patch_tokens)
+        return metadata_json, false
+    end
+    version_tokens = _top_level_key_tokens(metadata_json, "con_spec_version")
+    if frame.spec_version == 1 && version_tokens == ["1"]
+        # rkr_frame_metadata_json synthesizes con_spec_version:1 for implicit
+        # v1 frames, while CON-line2.5 rejects JSON major 1 in builder input.
+        metadata_json = _drop_top_level_member(metadata_json, "con_spec_version")
     end
     stamp_default_units = false
     if frame.has_velocities && frame.spec_version < 4

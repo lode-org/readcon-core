@@ -495,6 +495,37 @@ mod tests {
 
     #[test]
     fn capnp_roundtrip_arbitrary_size_con_spec_minor() {
+        let max = "18446744073709551615";
+        let text = format!(
+            "gen\n{{\"con_spec_version\":3,\"con_spec_minor\":{max},\"units\":{{\"length\":\"angstrom\",\"energy\":\"eV\"}}}}\n10.0 10.0 10.0\n90.0 90.0 90.0\n\n\n1\n1\n1.0\nH\nCoordinates of Component 1\n0.0 0.0 0.0 0 0\n"
+        );
+        let frame = ConFrameIterator::new(&text).next().unwrap().unwrap();
+        assert_eq!(frame.header.con_spec_minor_str(), max);
+        let mut message = Builder::new_default();
+        {
+            let root = message.init_root::<con_frame_data::Builder>();
+            fill_frame_builder(root, &frame).unwrap();
+        }
+        let reader = message
+            .get_root_as_reader::<con_frame_data::Reader>()
+            .unwrap();
+        let back = frame_from_reader(reader).unwrap();
+        assert_eq!(back.header.spec_version, 3);
+        assert_eq!(
+            back.header.con_spec_minor_saturating(),
+            crate::types::SATURATED_SPEC_MINOR
+        );
+        assert_eq!(back.header.con_spec_minor_str(), max);
+        let mut out = Vec::new();
+        crate::writer::ConFrameWriter::new(&mut out)
+            .write_frame(&back)
+            .unwrap();
+        let written = String::from_utf8(out).unwrap();
+        assert!(
+            written.contains(&format!("\"con_spec_minor\":{max}")),
+            "{written}"
+        );
+
         let three_hundred = format!("1{}7", "0".repeat(298));
         for minor in [
             "18446744073709551616",
@@ -505,33 +536,23 @@ mod tests {
             let text = format!(
                 "gen\n{{\"con_spec_version\":3,\"con_spec_minor\":{minor},\"units\":{{\"length\":\"angstrom\",\"energy\":\"eV\"}}}}\n10.0 10.0 10.0\n90.0 90.0 90.0\n\n\n1\n1\n1.0\nH\nCoordinates of Component 1\n0.0 0.0 0.0 0 0\n"
             );
-            let frame = ConFrameIterator::new(&text).next().unwrap().unwrap();
-            assert_eq!(frame.header.con_spec_minor_str(), minor);
-
-            let mut message = Builder::new_default();
-            {
-                let root = message.init_root::<con_frame_data::Builder>();
-                fill_frame_builder(root, &frame).unwrap();
-            }
-            let reader = message
-                .get_root_as_reader::<con_frame_data::Reader>()
-                .unwrap();
-            let back = frame_from_reader(reader).unwrap();
-
-            assert_eq!(back.header.spec_version, 3);
-            assert_eq!(
-                back.header.con_spec_minor_saturating(),
-                crate::types::SATURATED_SPEC_MINOR
+            let err = ConFrameIterator::new(&text).next().unwrap().unwrap_err();
+            assert_eq!(err.class_name(), "InvalidMetadataJson", "{minor}: {err}");
+            assert_eq!(err.line(), 2, "{minor}");
+            assert!(
+                err.to_string()
+                    .contains("fits in an unsigned 64-bit integer"),
+                "{minor}: {err}"
             );
-            assert_eq!(back.header.con_spec_minor_str(), minor);
-
-            let mut out = Vec::new();
-            crate::writer::ConFrameWriter::new(&mut out)
-                .write_frame(&back)
-                .unwrap();
-            let written = String::from_utf8(out).unwrap();
-            let needle = format!("\"con_spec_minor\":{minor}");
-            assert!(written.contains(&needle), "{written}");
+            let mut builder = crate::types::ConFrameBuilder::new([10.0; 3], [90.0; 3]);
+            let set_err = builder.set_con_spec_minor_str(minor).unwrap_err();
+            assert!(
+                set_err.to_string().contains("con_spec_minor")
+                    && set_err
+                        .to_string()
+                        .contains("fits in an unsigned 64-bit integer"),
+                "{minor}: {set_err}"
+            );
         }
     }
 
@@ -563,35 +584,23 @@ mod tests {
             let text = format!(
                 "gen\n{{\"con_spec_version\":3,\"con_spec_minor\":{digits},\"units\":{{\"length\":\"angstrom\",\"energy\":\"eV\",\"time\":\"fs\"}},\"sections\":[\"velocities\"]}}\n10.0 10.0 10.0\n90.0 90.0 90.0\n\n\n1\n1\n1.0\nH\nCoordinates of Component 1\n0.0 0.0 0.0 0 0\n\nH\nVelocities of Component 1\n0.1 0.0 0.0 0 0\n"
             );
-            let frame = ConFrameIterator::new(&text).next().unwrap().unwrap();
-            assert_eq!(
-                frame.header.con_spec_minor_saturating(),
-                crate::types::SATURATED_SPEC_MINOR
+            let err = ConFrameIterator::new(&text).next().unwrap().unwrap_err();
+            assert_eq!(err.class_name(), "InvalidMetadataJson", "{digits}: {err}");
+            assert_eq!(err.line(), 2, "{digits}");
+            assert!(
+                err.to_string()
+                    .contains("fits in an unsigned 64-bit integer"),
+                "{digits}: {err}"
             );
-            assert_eq!(frame.header.con_spec_minor_str(), digits.as_str());
-
-            let mut message = Builder::new_default();
-            {
-                let root = message.init_root::<con_frame_data::Builder>();
-                fill_frame_builder(root, &frame).unwrap();
-            }
-            let reader = message
-                .get_root_as_reader::<con_frame_data::Reader>()
-                .unwrap();
-            let back = frame_from_reader(reader).unwrap();
-            assert_eq!(
-                back.header.con_spec_minor_saturating(),
-                crate::types::SATURATED_SPEC_MINOR
+            let mut builder = crate::types::ConFrameBuilder::new([10.0; 3], [90.0; 3]);
+            let set_err = builder.set_con_spec_minor_str(digits).unwrap_err();
+            assert!(
+                set_err.to_string().contains("con_spec_minor")
+                    && set_err
+                        .to_string()
+                        .contains("fits in an unsigned 64-bit integer"),
+                "{digits}: {set_err}"
             );
-            assert_eq!(back.header.con_spec_minor_str(), digits.as_str());
-            let mut out = Vec::new();
-            crate::writer::ConFrameWriter::new(&mut out)
-                .write_frame(&back)
-                .unwrap();
-            let written = String::from_utf8(out).unwrap();
-            assert!(written.contains(&format!("\"con_spec_minor\":{digits}")));
-            assert!(written.contains("\"time\":\"fs\""));
-            assert!(!written.contains("(amu*angstrom^2/eV)^0.5"));
         }
 
         let frame = load_fixture("tiny_cuh2.con");
@@ -695,7 +704,8 @@ mod tests {
                 let line = format!(r#"{{"con_spec_version":3,{key}:{token},{units}}}"#);
                 let err = frame_from_metadata_json(&line).unwrap_err().to_string();
                 assert_eq!(
-                    err, "metadataJson: con_spec_minor must be a JSON integer >= 0",
+                    err,
+                    "metadataJson: con_spec_minor must be a JSON integer >= 0 that fits in an unsigned 64-bit integer",
                     "{line}"
                 );
                 let text = format!(
@@ -721,12 +731,19 @@ mod tests {
             assert!(err.starts_with("metadataJson: "), "{err}");
         }
         for token in [
-            "0",
-            "1",
-            "18446744073709551615",
+            "18446744073709551616",
             plus_one.as_str(),
             last_finite.as_str(),
         ] {
+            let line = format!(r#"{{"con_spec_version":3,"con_spec_minor":{token},{units}}}"#);
+            let err = frame_from_metadata_json(&line).unwrap_err().to_string();
+            assert!(
+                err.contains("con_spec_minor")
+                    && err.contains("fits in an unsigned 64-bit integer"),
+                "{token}: {err}"
+            );
+        }
+        for token in ["0", "1", "18446744073709551615"] {
             let line = format!(r#"{{"con_spec_version":3,"con_spec_minor":{token},{units}}}"#);
             let back = frame_from_metadata_json(&line).unwrap();
             let mut out = Vec::new();
@@ -740,6 +757,144 @@ mod tests {
             );
             let reread = ConFrameIterator::new(&written).next().unwrap().unwrap();
             assert_eq!(reread.header.con_spec_minor_str(), token);
+        }
+    }
+
+    /// CON-line2.22 on the RPC map. Dropping `con_spec_patch` from the
+    /// integer-version classifier lets this path accept patch 2^64.
+    #[test]
+    fn capnp_rejects_con_spec_patch_above_u64() {
+        let units = r#""units":{"length":"angstrom","energy":"eV","time":"fs"}"#;
+        let over =
+            format!(r#"{{"con_spec_version":4,"con_spec_patch":18446744073709551616,{units}}}"#);
+        let err = frame_from_metadata_json(&over).unwrap_err().to_string();
+        assert!(
+            err.contains("con_spec_patch") && err.contains("fits in an unsigned 64-bit integer"),
+            "{err}"
+        );
+        let escaped = format!(
+            r#"{{"con_spec_version":4,"\u0063on_spec_patch":18446744073709551616,{units}}}"#
+        );
+        let err = frame_from_metadata_json(&escaped).unwrap_err().to_string();
+        assert!(err.contains("con_spec_patch"), "{err}");
+        let max =
+            format!(r#"{{"con_spec_version":4,"con_spec_patch":18446744073709551615,{units}}}"#);
+        let back = frame_from_metadata_json(&max).unwrap();
+        assert_eq!(
+            back.header
+                .metadata
+                .get("con_spec_patch")
+                .and_then(serde_json::Value::as_u64),
+            Some(u64::MAX)
+        );
+    }
+
+    /// A negative patch is invalid on the reader, the builder, and RPC.
+    /// `schema_version` -1 parses on all three, as it did before the
+    /// u64 ceiling.
+    #[test]
+    fn capnp_negative_patch_is_rejected_and_schema_version_minus_one_parses() {
+        let units = r#""units":{"length":"angstrom","energy":"eV","mass":"amu"}"#;
+        let patch =
+            format!(r#"{{"con_spec_version":4,{units},"sections":[],"con_spec_patch":-1}}"#);
+        let sentence =
+            "con_spec_patch must be a JSON integer >= 0 that fits in an unsigned 64-bit integer";
+        let rpc = frame_from_metadata_json(&patch).unwrap_err().to_string();
+        assert!(rpc.contains(sentence), "{rpc}");
+        let file = format!(
+            "gen\n{patch}\n10.0 10.0 10.0\n90.0 90.0 90.0\n\n\n1\n1\n1.0\nH\nCoordinates of Component 1\n0.0 0.0 0.0 0 0\n"
+        );
+        let read = ConFrameIterator::new(&file).next().unwrap().unwrap_err();
+        assert_eq!(read.class_name(), "InvalidMetadataJson");
+        assert!(read.to_string().contains(sentence), "{read}");
+        let mut builder = crate::types::ConFrameBuilder::new([10.0; 3], [90.0; 3]);
+        let built = builder.set_metadata_json(&patch).unwrap_err();
+        assert!(built.to_string().contains(sentence), "{built}");
+
+        let schema =
+            format!(r#"{{"con_spec_version":4,{units},"sections":[],"schema_version":-1}}"#);
+        let rpc = frame_from_metadata_json(&schema).unwrap();
+        assert_eq!(
+            rpc.header
+                .metadata
+                .get("schema_version")
+                .and_then(serde_json::Value::as_i64),
+            Some(-1)
+        );
+        let file = format!(
+            "gen\n{schema}\n10.0 10.0 10.0\n90.0 90.0 90.0\n\n\n1\n1\n1.0\nH\nCoordinates of Component 1\n0.0 0.0 0.0 0 0\n"
+        );
+        let read = ConFrameIterator::new(&file).next().unwrap().unwrap();
+        assert_eq!(
+            read.header
+                .metadata
+                .get("schema_version")
+                .and_then(serde_json::Value::as_i64),
+            Some(-1)
+        );
+        let mut builder = crate::types::ConFrameBuilder::new([10.0; 3], [90.0; 3]);
+        builder.set_metadata_json(&schema).unwrap();
+    }
+
+    /// Unreserved version keys over RPC match the reader.
+    ///
+    /// `-0`, `-0.0`, `-0e0`, `-1e-400`, and `-1` round-trip.
+    /// `1e309` is the JSON number error, the same error the builder reports.
+    #[test]
+    fn capnp_unreserved_version_keys_match_base() {
+        let units = r#""units":{"length":"angstrom","energy":"eV","mass":"amu"},"sections":[]"#;
+        let keys = ["schema_version", "abi_version", "generator_version"];
+        let tokens = ["-0", "-0.0", "-0e0", "-1e-400", "-1", "1e309"];
+        for key in keys {
+            for token in tokens {
+                let meta = format!(r#"{{"con_spec_version":4,{units},"{key}":{token}}}"#);
+                let label = format!("{key} {token}");
+                if token == "1e309" {
+                    let err = frame_from_metadata_json(&meta)
+                        .expect_err(&label)
+                        .to_string();
+                    let serde_err = serde_json::from_str::<serde_json::Value>(&meta)
+                        .expect_err(&label)
+                        .to_string();
+                    assert!(
+                        err.starts_with("metadataJson: ") && err.contains(&serde_err),
+                        "{label}: {err} vs {serde_err}"
+                    );
+                    continue;
+                }
+                let frame = frame_from_metadata_json(&meta).expect(&label);
+                let got = frame.header.metadata.get(key).expect(&label);
+                let expected: serde_json::Value = serde_json::from_str(&meta).expect(&label);
+                assert_eq!(got, &expected[key], "{label}");
+                if matches!(token, "-0" | "-0.0" | "-0e0" | "-1e-400") {
+                    assert_eq!(
+                        got.as_f64().unwrap().to_bits(),
+                        (-0.0f64).to_bits(),
+                        "{label}"
+                    );
+                } else {
+                    assert_eq!(got.as_i64(), Some(-1), "{label}");
+                }
+                let mut buf = Vec::new();
+                crate::writer::ConFrameWriter::new(&mut buf)
+                    .write_frame(&frame)
+                    .expect(&label);
+                let written = String::from_utf8(buf).unwrap();
+                let reread = ConFrameIterator::new(&written)
+                    .next()
+                    .unwrap()
+                    .expect(&label);
+                let again = reread.header.metadata.get(key).expect(&label);
+                if matches!(token, "-0" | "-0.0" | "-0e0" | "-1e-400") {
+                    assert_eq!(
+                        again.as_f64().unwrap().to_bits(),
+                        (-0.0f64).to_bits(),
+                        "{label} reread"
+                    );
+                } else {
+                    assert_eq!(again.as_i64(), Some(-1), "{label} reread");
+                }
+            }
         }
     }
 }

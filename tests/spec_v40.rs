@@ -140,23 +140,186 @@ fn major3_keeps_exact_legacy_aliases() {
 }
 
 /// CON-line2.22.
-/// con_spec_patch and integer major-version fields must fit in u64. The
-/// release branch preserves its pre-existing arbitrary-size minor token.
+/// `con_spec_minor`, `con_spec_patch`, and `con_spec_version` reject an
+/// integer literal above u64. `schema_version` is not a reserved version
+/// field, so that integer parses. 2^64-1 still fits. Threads 1 and 4 use
+/// that same check.
 #[test]
 fn con_line2_22_minor_above_u64_is_metadata() {
-    let minor = r#"{"con_spec_version":2,"con_spec_minor":18446744073709551616}"#;
-    let frame = parse(&text(minor, "90 90 90", atoms())).unwrap().remove(0);
-    assert_eq!(frame.header.con_spec_minor_saturating(), u64::MAX);
-    assert_eq!(frame.header.con_spec_minor_str(), "18446744073709551616");
-    let patch = r#"{"con_spec_version":4,"con_spec_patch":18446744073709551616,"units":{"length":"angstrom","energy":"eV","mass":"amu"},"sections":[]}"#;
-    assert_eq!(
-        class_of(&text(patch, "90 90 90", atoms())),
-        "InvalidMetadataJson"
+    let units = r#""units":{"length":"angstrom","energy":"eV","mass":"amu"},"sections":[]"#;
+    let reject = |meta: &str| {
+        let err = parse(&text(meta, "90 90 90", atoms())).unwrap_err();
+        assert_eq!(err.class_name(), "InvalidMetadataJson", "{meta}: {err}");
+        assert_eq!(err.line(), 2, "{meta}");
+        assert!(
+            err.to_string()
+                .contains("fits in an unsigned 64-bit integer"),
+            "{meta}: {err}"
+        );
+    };
+    reject(r#"{"con_spec_version":2,"con_spec_minor":18446744073709551616}"#);
+    reject(&format!(
+        r#"{{"con_spec_version":4,"con_spec_minor":1000000000000000000000000000000000000007,{units}}}"#
+    ));
+    reject(&format!(
+        r#"{{"con_spec_version":4,"con_spec_patch":18446744073709551616,{units}}}"#
+    ));
+    reject(r#"{"con_spec_version":18446744073709551616}"#);
+    let schema_over = parse(&text(
+        &format!(r#"{{"con_spec_version":4,{units},"schema_version":18446744073709551616}}"#),
+        "90 90 90",
+        atoms(),
+    ))
+    .unwrap();
+    assert!(
+        schema_over[0]
+            .header
+            .metadata
+            .get("schema_version")
+            .is_some()
     );
-    let version = r#"{"con_spec_version":18446744073709551616}"#;
+    let ok = parse(&text(
+        &format!(r#"{{"con_spec_version":4,"con_spec_minor":18446744073709551615,{units}}}"#),
+        "90 90 90",
+        atoms(),
+    ))
+    .unwrap();
+    assert_eq!(ok[0].header.con_spec_minor_saturating(), u64::MAX);
+
+    let dir = tempfile::tempdir().unwrap();
+    let over = text(
+        r#"{"con_spec_version":2,"con_spec_minor":18446744073709551616}"#,
+        "90 90 90",
+        atoms(),
+    );
+    let over_path = dir.path().join("over.con");
+    std::fs::write(&over_path, &over).unwrap();
+    let max = text(
+        &format!(r#"{{"con_spec_version":4,"con_spec_minor":18446744073709551615,{units}}}"#),
+        "90 90 90",
+        atoms(),
+    );
+    let max_path = dir.path().join("max.con");
+    std::fs::write(&max_path, &max).unwrap();
+    let huge = text(
+        &format!(
+            r#"{{"con_spec_version":4,"con_spec_patch":1000000000000000000000000000000000000007,{units}}}"#
+        ),
+        "90 90 90",
+        atoms(),
+    );
+    let huge_path = dir.path().join("huge.con");
+    std::fs::write(&huge_path, &huge).unwrap();
+    for threads in [1usize, 4] {
+        let err = readcon_core::iterators::read_all_frames_with_threads(&over_path, Some(threads))
+            .unwrap_err();
+        let located = err
+            .downcast_ref::<readcon_core::error::LocatedParseError>()
+            .expect("located");
+        assert_eq!(located.error.class_name(), "InvalidMetadataJson");
+        assert_eq!(located.line, 2, "threads {threads}");
+        let err = readcon_core::iterators::read_all_frames_with_threads(&huge_path, Some(threads))
+            .unwrap_err();
+        let located = err
+            .downcast_ref::<readcon_core::error::LocatedParseError>()
+            .expect("located");
+        assert_eq!(located.line, 2, "threads {threads}");
+        let frames =
+            readcon_core::iterators::read_all_frames_with_threads(&max_path, Some(threads))
+                .unwrap();
+        assert_eq!(frames[0].header.con_spec_minor_saturating(), u64::MAX);
+    }
+}
+
+/// CON-line2.15, CON-line2.22.
+/// A negative patch is InvalidMetadataJson. `schema_version` -1 parses,
+/// as it did before the u64 ceiling. Threads 1 and 4 use that same split.
+#[test]
+fn negative_patch_is_rejected_and_schema_version_minus_one_parses() {
+    let units = r#""units":{"length":"angstrom","energy":"eV","mass":"amu"},"sections":[]"#;
+    let sentence =
+        "con_spec_patch must be a JSON integer >= 0 that fits in an unsigned 64-bit integer";
+    let patch = format!(r#"{{"con_spec_version":4,{units},"con_spec_patch":-1}}"#);
+    let err = parse(&text(&patch, "90 90 90", atoms())).unwrap_err();
+    assert_eq!(err.class_name(), "InvalidMetadataJson");
+    assert_eq!(err.line(), 2);
+    assert!(err.to_string().contains(sentence), "{err}");
+    let mut builder = ConFrameBuilder::new([10.0, 10.0, 10.0], [90.0, 90.0, 90.0]);
+    let built = builder.set_metadata_json(&patch).unwrap_err();
+    assert!(built.to_string().contains(sentence), "{built}");
+
+    let schema = format!(r#"{{"con_spec_version":4,{units},"schema_version":-1}}"#);
+    let frames = parse(&text(&schema, "90 90 90", atoms())).unwrap();
     assert_eq!(
-        class_of(&text(version, "90 90 90", atoms())),
-        "InvalidMetadataJson"
+        frames[0]
+            .header
+            .metadata
+            .get("schema_version")
+            .and_then(|value| value.as_i64()),
+        Some(-1)
+    );
+    let mut builder = ConFrameBuilder::new([10.0, 10.0, 10.0], [90.0, 90.0, 90.0]);
+    builder.set_metadata_json(&schema).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let patch_path = dir.path().join("patch.con");
+    std::fs::write(&patch_path, text(&patch, "90 90 90", atoms())).unwrap();
+    let schema_path = dir.path().join("schema.con");
+    std::fs::write(&schema_path, text(&schema, "90 90 90", atoms())).unwrap();
+    for threads in [1usize, 4] {
+        let err = readcon_core::iterators::read_all_frames_with_threads(&patch_path, Some(threads))
+            .unwrap_err();
+        let located = err
+            .downcast_ref::<readcon_core::error::LocatedParseError>()
+            .expect("located");
+        assert_eq!(located.error.class_name(), "InvalidMetadataJson");
+        assert_eq!(located.line, 2, "threads {threads}");
+        assert!(located.error.to_string().contains(sentence));
+        let frames =
+            readcon_core::iterators::read_all_frames_with_threads(&schema_path, Some(threads))
+                .unwrap();
+        assert_eq!(
+            frames[0]
+                .header
+                .metadata
+                .get("schema_version")
+                .and_then(|value| value.as_i64()),
+            Some(-1),
+            "threads {threads}"
+        );
+    }
+}
+
+/// CON-line2.22 bounds a reserved version field from above, and only
+/// when the token is an integer literal. `schema_version` -1 parsed
+/// before the ceiling and still does. This fails while a negative
+/// integer on every `*_version` key is treated as past that ceiling.
+#[test]
+fn schema_version_minus_one_is_accepted() {
+    let units = r#""units":{"length":"angstrom","energy":"eV","mass":"amu"},"sections":[]"#;
+    let schema = format!(r#"{{"con_spec_version":4,{units},"schema_version":-1}}"#);
+    let frames = parse(&text(&schema, "90 90 90", atoms())).unwrap();
+    assert_eq!(
+        frames[0]
+            .header
+            .metadata
+            .get("schema_version")
+            .and_then(|value| value.as_i64()),
+        Some(-1)
+    );
+    let mut builder = ConFrameBuilder::new([10.0, 10.0, 10.0], [90.0, 90.0, 90.0]);
+    builder
+        .add_atom("H", 0.0, 0.0, 0.0, [false; 3], 1, 1.0)
+        .set_metadata_json(&schema)
+        .unwrap();
+    let built = builder.build().unwrap();
+    assert_eq!(
+        built
+            .header
+            .metadata
+            .get("schema_version")
+            .and_then(|value| value.as_i64()),
+        Some(-1)
     );
 }
 
@@ -239,6 +402,118 @@ fn persistent_ids() {
     assert_eq!(parse(&(one(off, 7) + &one(off, 8))).unwrap().len(), 2);
     let bad = r#"{"con_spec_version":4,"units":{"length":"angstrom","energy":"eV"},"sections":[],"ids_persistent":1}"#;
     assert_eq!(class_of(&one(bad, 7)), "InvalidMetadataJson");
+}
+
+/// CON-line2.21. `schema_version` `1e309` is an unreserved number that
+/// is not a finite binary64. The frame parses. The pre-parse scan used
+/// to reject it as a version field above u64. The builder still reports
+/// the JSON number error, as it did before that scan.
+#[test]
+fn schema_version_1e309_does_not_reject_the_frame() {
+    let units = r#""units":{"length":"angstrom","energy":"eV","mass":"amu"},"sections":[]"#;
+    let schema = format!(r#"{{"con_spec_version":4,{units},"schema_version":1e309}}"#);
+    let frames = parse(&text(&schema, "90 90 90", atoms())).unwrap();
+    assert_eq!(
+        frames[0]
+            .header
+            .metadata
+            .get("schema_version")
+            .and_then(|value| value.as_str()),
+        Some("1e309")
+    );
+    let mut builder = ConFrameBuilder::new([10.0, 10.0, 10.0], [90.0, 90.0, 90.0]);
+    let err = builder.set_metadata_json(&schema).unwrap_err();
+    assert!(err.to_string().contains("number out of range"), "{err}");
+}
+
+/// Unreserved keys keep the value they had before the u64 ceiling.
+///
+/// The ceiling matches `con_spec_version`, `con_spec_minor`, and
+/// `con_spec_patch` by exact name. `schema_version`, `abi_version`,
+/// and `generator_version` are not those names. `-0`, `-0.0`, `-0e0`,
+/// `-1e-400`, and `-1` parse on the reader and the builder. `1e309`
+/// parses on the reader and is the JSON `number out of range` error on
+/// the builder. The reader keeps the metadata text it was given.
+#[test]
+fn unreserved_version_keys_match_base() {
+    let units = r#""units":{"length":"angstrom","energy":"eV","mass":"amu"},"sections":[]"#;
+    let keys = ["schema_version", "abi_version", "generator_version"];
+    let tokens = ["-0", "-0.0", "-0e0", "-1e-400", "-1", "1e309"];
+    for key in keys {
+        for token in tokens {
+            let meta = format!(r#"{{"con_spec_version":4,{units},"{key}":{token}}}"#);
+            let label = format!("{key} {token}");
+            let frames = parse(&text(&meta, "90 90 90", atoms())).expect(&label);
+            assert_eq!(
+                frames[0].header.prebox_header.metadata_line(),
+                meta,
+                "{label}"
+            );
+            let got = frames[0].header.metadata.get(key).expect(&label);
+            if token == "1e309" {
+                assert_eq!(got.as_str(), Some(token), "{label}");
+                let mut builder = ConFrameBuilder::new([10.0, 10.0, 10.0], [90.0, 90.0, 90.0]);
+                let err = builder.set_metadata_json(&meta).expect_err(&label);
+                let serde_err = serde_json::from_str::<serde_json::Value>(&meta)
+                    .expect_err(&label)
+                    .to_string();
+                assert!(
+                    err.to_string().contains(&serde_err),
+                    "{label}: {err} vs {serde_err}"
+                );
+                continue;
+            }
+            let expected: serde_json::Value = serde_json::from_str(&meta).expect(&label);
+            let expect = &expected[key];
+            assert_eq!(got, expect, "{label}");
+            if matches!(token, "-0" | "-0.0" | "-0e0" | "-1e-400") {
+                assert_eq!(
+                    got.as_f64().unwrap().to_bits(),
+                    (-0.0f64).to_bits(),
+                    "{label}"
+                );
+            } else {
+                assert_eq!(got.as_i64(), Some(-1), "{label}");
+            }
+
+            let mut builder = ConFrameBuilder::new([10.0, 10.0, 10.0], [90.0, 90.0, 90.0]);
+            builder
+                .add_atom("H", 0.0, 0.0, 0.0, [false; 3], 1, 1.0)
+                .set_metadata_json(&meta)
+                .expect(&label);
+            let built = builder.build().expect(&label);
+            let built_val = built.header.metadata.get(key).expect(&label);
+            assert_eq!(built_val, expect, "{label} builder");
+            if matches!(token, "-0" | "-0.0" | "-0e0" | "-1e-400") {
+                assert_eq!(
+                    built_val.as_f64().unwrap().to_bits(),
+                    (-0.0f64).to_bits(),
+                    "{label} builder"
+                );
+            }
+            let mut buf = Vec::new();
+            readcon_core::writer::ConFrameWriter::new(&mut buf)
+                .write_frame(&built)
+                .expect(&label);
+            let written = String::from_utf8(buf).unwrap();
+            let reread = parse(&written).expect(&label);
+            assert_eq!(
+                reread[0].header.prebox_header.metadata_line(),
+                written.lines().nth(1).unwrap(),
+                "{label}"
+            );
+            let again = reread[0].header.metadata.get(key).expect(&label);
+            if matches!(token, "-0" | "-0.0" | "-0e0" | "-1e-400") {
+                assert_eq!(
+                    again.as_f64().unwrap().to_bits(),
+                    (-0.0f64).to_bits(),
+                    "{label} reread"
+                );
+            } else {
+                assert_eq!(again.as_i64(), Some(-1), "{label} reread");
+            }
+        }
+    }
 }
 
 /// CON-line2.2, CON-line2.21. Only a JSON number that overflows binary64 is

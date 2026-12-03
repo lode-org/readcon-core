@@ -4266,12 +4266,13 @@ pub unsafe extern "C" fn rkr_frame_builder_set_metadata_json(
         Ok(()) => note(RKRStatus::RKR_STATUS_SUCCESS),
         Err(err) => {
             let status = note(RKRStatus::RKR_STATUS_INVALID_JSON);
-            // Keep INVALID_JSON. Name a duplicate key or an out-of-range
-            // number, as the reader does; other JSON failures stay on the
-            // generic status text.
+            // Keep INVALID_JSON. A duplicate key, an out-of-range number,
+            // and the reserved-integer u64 sentence are the detail.
+            // Other JSON failures stay on the generic status text.
             let message = err.to_string();
             if message.contains(crate::parser::DUPLICATE_CON_SPEC_MINOR)
                 || message.contains("number out of range")
+                || message.contains("fits in an unsigned 64-bit integer")
             {
                 set_last_error(status as i32, &message, err.line(), 0);
             }
@@ -8249,15 +8250,14 @@ Coordinates of Component 1
         );
 
         let dir = tempfile::tempdir().unwrap();
-        for (idx, (name, text, expect_major, minor)) in [
-            ("d14.con", d14.as_str(), 3u32, TWO_POW_64),
-            ("v2.con", v2.as_str(), 2u32, TWO_POW_64),
-            ("plus1.con", plus1.as_str(), 3u32, TWO_POW_64_PLUS_1),
-            ("forty.con", forty.as_str(), 3u32, FORTY_DIGITS),
+        for (idx, (name, text, minor)) in [
+            ("d14.con", d14.as_str(), TWO_POW_64),
+            ("v2.con", v2.as_str(), TWO_POW_64),
+            ("plus1.con", plus1.as_str(), TWO_POW_64_PLUS_1),
+            ("forty.con", forty.as_str(), FORTY_DIGITS),
             (
                 "three_hundred.con",
                 three_hundred.as_str(),
-                3u32,
                 three_hundred_digits.as_str(),
             ),
         ]
@@ -8269,113 +8269,37 @@ Coordinates of Component 1
             let c_path = CString::new(path.to_str().unwrap()).unwrap();
 
             let first = unsafe { rkr_read_first_frame(c_path.as_ptr()) };
-            assert!(!first.is_null(), "{name} rkr_read_first_frame failed");
-            assert_eq!(rkr_frame_spec_version(first), expect_major);
-
-            let meta_ptr = unsafe { rkr_frame_metadata_json(first) };
-            assert!(!meta_ptr.is_null(), "{name} rkr_frame_metadata_json failed");
-            let meta_str = unsafe { CStr::from_ptr(meta_ptr) }.to_str().unwrap();
-            let needle = format!("\"con_spec_minor\":{minor}");
-            assert!(meta_str.contains(&needle), "{name}: {meta_str}");
-            unsafe { rkr_free_string(meta_ptr) };
-
-            let mut hdr_buf = vec![0 as c_char; minor.len() + 256];
-            assert_eq!(
-                unsafe {
-                    rkr_frame_get_header_line(first, true, 1, hdr_buf.as_mut_ptr(), hdr_buf.len())
-                },
-                RKRStatus::RKR_STATUS_SUCCESS
-            );
-            let hdr_line2 = unsafe { CStr::from_ptr(hdr_buf.as_ptr()) }
-                .to_str()
-                .unwrap();
+            assert!(first.is_null(), "{name} accepted a minor above u64");
+            let err = unsafe { &*rkr_last_error() };
+            assert_eq!(err.code, RKRStatus::RKR_STATUS_INVALID_JSON as i32);
+            assert_eq!(err.line, 2, "{name}");
+            let message = unsafe { CStr::from_ptr(err.message) }.to_string_lossy();
             assert!(
-                hdr_line2.contains(&needle),
-                "{name} header line 2: {hdr_line2}"
+                message.contains("fits in an unsigned 64-bit integer"),
+                "{name}: {message}"
             );
-
-            let rewritten = unsafe { rkr_frame_binding_rewrite(first) };
-            assert!(!rewritten.is_null(), "{name} binding rewrite failed");
-            let rewrite_major = if expect_major == 3 {
-                3
-            } else {
-                crate::CON_SPEC_VERSION
-            };
-            assert_eq!(rkr_frame_spec_version(rewritten), rewrite_major);
-            let rw_meta = unsafe { rkr_frame_metadata_json(rewritten) };
-            assert!(!rw_meta.is_null());
-            let rw_str = unsafe { CStr::from_ptr(rw_meta) }.to_str().unwrap();
-            assert!(rw_str.contains(&needle), "{name} rewrite: {rw_str}");
-            unsafe {
-                rkr_free_string(rw_meta);
-                free_rkr_frame(rewritten);
-                free_rkr_frame(first);
-            }
-
             let mut n_frames = 0usize;
             let all = unsafe { rkr_read_all_frames(c_path.as_ptr(), &mut n_frames) };
-            assert!(
-                !all.is_null() && n_frames == 1,
-                "{name} rkr_read_all_frames"
-            );
-            unsafe { free_rkr_frame_array(all, n_frames) };
-
-            let mut n_t2 = 0usize;
-            let all_t2 = unsafe { rkr_read_all_frames_n_threads(c_path.as_ptr(), &mut n_t2, 2) };
-            assert!(!all_t2.is_null() && n_t2 == 1, "{name} n_threads=2");
-            unsafe { free_rkr_frame_array(all_t2, n_t2) };
-
-            let nth = unsafe { rkr_read_nth_frame(c_path.as_ptr(), 0) };
-            assert!(!nth.is_null(), "{name} rkr_read_nth_frame");
-            unsafe { free_rkr_frame(nth) };
-
-            let mut pos_frames = 0usize;
-            let mut pos_atoms = 0usize;
-            let pos =
-                unsafe { rkr_read_positions(c_path.as_ptr(), &mut pos_frames, &mut pos_atoms) };
-            assert!(
-                !pos.is_null() && pos_frames == 1,
-                "{name} rkr_read_positions"
-            );
-            unsafe { rkr_free_position_block(pos) };
-
-            let traj = unsafe { rkr_trajectory_open(c_path.as_ptr(), 0) };
-            assert!(!traj.is_null(), "{name} rkr_trajectory_open");
-            assert_eq!(unsafe { rkr_trajectory_len(traj) }, 1);
-            let mut tframe: *mut RKRConFrame = ptr::null_mut();
-            assert_eq!(
-                unsafe { rkr_trajectory_read_frame(traj, 0, &mut tframe) },
-                RKRStatus::RKR_STATUS_SUCCESS
-            );
-            assert!(!tframe.is_null());
-            unsafe {
-                free_rkr_frame(tframe);
-                rkr_trajectory_free(traj);
-            }
-
-            let mut builder = test_builder_handle();
+            assert!(all.is_null(), "{name} rkr_read_all_frames");
+            let mut n_t4 = 0usize;
+            let all_t4 = unsafe { rkr_read_all_frames_n_threads(c_path.as_ptr(), &mut n_t4, 4) };
+            assert!(all_t4.is_null(), "{name} n_threads=4");
+            let builder = test_builder_handle();
             let valid_json = c_string(&format!(
                 r#"{{"con_spec_version":3,"con_spec_minor":{minor},"units":{{"length":"angstrom","energy":"eV"}}}}"#
             ));
             assert_eq!(
                 unsafe { rkr_frame_builder_set_metadata_json(builder, valid_json.as_ptr()) },
-                RKRStatus::RKR_STATUS_SUCCESS,
+                RKRStatus::RKR_STATUS_INVALID_JSON,
                 "case {idx}"
             );
-            let sym = c_string("H");
+            let err = unsafe { &*rkr_last_error() };
             assert_eq!(
-                unsafe { rkr_frame_add_atom(builder, sym.as_ptr(), 0.0, 0.0, 0.0, false, 0, 1.0) },
-                RKRStatus::RKR_STATUS_SUCCESS
+                err.code,
+                RKRStatus::RKR_STATUS_INVALID_JSON as i32,
+                "{name}"
             );
-            let built = unsafe { rkr_frame_builder_build(&mut builder) };
-            assert!(!built.is_null());
-            let built_json = unsafe { rkr_frame_metadata_json(built) };
-            let built_str = unsafe { CStr::from_ptr(built_json) }.to_str().unwrap();
-            assert!(built_str.contains(&needle), "{built_str}");
-            unsafe {
-                rkr_free_string(built_json);
-                free_rkr_frame(built);
-            }
+            unsafe { free_rkr_frame_builder(builder) };
         }
 
         // 400-digit minor exceeds f64::MAX and surfaces BASE InvalidMetadataJson in C ABI too.
@@ -8625,32 +8549,14 @@ Coordinates of Component 1
             std::fs::write(&path, with_time).unwrap();
             let c_path = CString::new(path.to_str().unwrap()).unwrap();
             let frame = unsafe { rkr_read_first_frame(c_path.as_ptr()) };
-            assert!(!frame.is_null(), "{digits}");
-            let meta_ptr = unsafe { rkr_frame_metadata_json(frame) };
-            let meta = unsafe { CStr::from_ptr(meta_ptr) }.to_string_lossy();
+            assert!(frame.is_null(), "{digits}");
+            let err = unsafe { &*rkr_last_error() };
+            assert_eq!(err.line, 2, "{digits}");
+            let msg = unsafe { CStr::from_ptr(err.message) }.to_string_lossy();
             assert!(
-                meta.contains(&format!("\"con_spec_minor\":{digits}")),
-                "{meta}"
+                msg.contains("fits in an unsigned 64-bit integer"),
+                "{digits}: {msg}"
             );
-            assert!(meta.contains("\"time\":\"fs\""), "{meta}");
-            let rewritten = unsafe { rkr_frame_binding_rewrite(frame) };
-            assert!(!rewritten.is_null(), "{digits}");
-            let rw_ptr = unsafe { rkr_frame_metadata_json(rewritten) };
-            let rewritten_meta = unsafe { CStr::from_ptr(rw_ptr) }.to_string_lossy();
-            assert!(
-                rewritten_meta.contains(&format!("\"con_spec_minor\":{digits}")),
-                "{rewritten_meta}"
-            );
-            assert!(
-                rewritten_meta.contains(crate::units::HISTORICAL_NATURAL_TIME),
-                "{rewritten_meta}"
-            );
-            unsafe {
-                rkr_free_string(rw_ptr);
-                free_rkr_frame(rewritten);
-                rkr_free_string(meta_ptr);
-                free_rkr_frame(frame);
-            }
 
             let no_time = format!(
                 "gen\n{{\"con_spec_version\":3,\"con_spec_minor\":{digits},\"units\":{{\"length\":\"angstrom\",\"energy\":\"eV\"}},\"sections\":[\"velocities\"]}}\n10 10 10\n90 90 90\n\n\n1\n1\n1.0\nH\nCoordinates of Component 1\n0 0 0 0 0\n\nH\nVelocities of Component 1\n0.1 0 0 0 0\n"
@@ -8661,34 +8567,28 @@ Coordinates of Component 1
             std::fs::write(&path, no_time).unwrap();
             let c_path = CString::new(path.to_str().unwrap()).unwrap();
             let frame = unsafe { rkr_read_first_frame(c_path.as_ptr()) };
-            assert!(!frame.is_null(), "{digits}");
-            assert_eq!(rkr_frame_spec_version(frame), 3);
-            unsafe { free_rkr_frame(frame) };
+            assert!(frame.is_null(), "{digits}");
+            let err = unsafe { &*rkr_last_error() };
+            assert_eq!(err.line, 2, "{digits}");
 
-            let mut builder = test_builder_handle();
+            let builder = test_builder_handle();
             let json = c_string(&format!(
                 "{{\"con_spec_version\":3,\"con_spec_minor\":{digits},\"units\":{{\"length\":\"angstrom\",\"energy\":\"eV\",\"time\":\"fs\"}}}}"
             ));
             let status = unsafe { rkr_frame_builder_set_metadata_json(builder, json.as_ptr()) };
-            assert_eq!(status, RKRStatus::RKR_STATUS_SUCCESS, "{digits}");
-            let sym = c_string("H");
+            assert_eq!(status, RKRStatus::RKR_STATUS_INVALID_JSON, "{digits}");
+            let err = unsafe { &*rkr_last_error() };
             assert_eq!(
-                unsafe { rkr_frame_add_atom(builder, sym.as_ptr(), 0.0, 0.0, 0.0, false, 0, 1.0) },
-                RKRStatus::RKR_STATUS_SUCCESS
+                err.code,
+                RKRStatus::RKR_STATUS_INVALID_JSON as i32,
+                "{digits}"
             );
-            let built = unsafe { rkr_frame_builder_build(&mut builder) };
-            assert!(!built.is_null(), "{digits}");
-            let built_json = unsafe { rkr_frame_metadata_json(built) };
-            let built_str = unsafe { CStr::from_ptr(built_json) }.to_string_lossy();
+            let msg = unsafe { CStr::from_ptr(err.message) }.to_string_lossy();
             assert!(
-                built_str.contains(&format!("\"con_spec_minor\":{digits}")),
-                "{built_str}"
+                msg.contains("fits in an unsigned 64-bit integer"),
+                "{digits}: {msg}"
             );
-            assert!(built_str.contains("\"time\":\"fs\""), "{built_str}");
-            unsafe {
-                rkr_free_string(built_json);
-                free_rkr_frame(built);
-            }
+            unsafe { free_rkr_frame_builder(builder) };
         }
 
         let over = format!(
