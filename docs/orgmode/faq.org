@@ -28,7 +28,7 @@ lose the mask or the identity on the first rewrite.
 | Line-2 JSON | =con_spec_version=, =energy=, =neb_bead=, =units=, … |
 
 Saddle, dimer, and NEB pipelines already depend on that payload.
-=readcon-core= is the spec v2-v3 reader/writer and the hourglass
+=readcon-core= is the spec v1 through v4 reader/writer and the hourglass
 =rkr_*= ABI in each language. Chemfiles converts *into* CON; DLPack
 and metatensor export *out* of it.
 [[https://docs.rs/readcon-core/latest/readcon_core/index_proj/][index_proj]]

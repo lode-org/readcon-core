@@ -12,11 +12,11 @@ hand-off.
 One frame is complete: cell, type-grouped coordinates, per-direction
 fixed masks, column-5 =atom_id=, optional per-atom sections (velocities,
 forces, energies, charges, spins, magmoms, displacements, spreads), and JSON metadata (spec
-v2-v3, [[file:docs/orgmode/spec.org][docs/orgmode/spec.org]]).
+v2-v4, [[file:docs/orgmode/spec.org][docs/orgmode/spec.org]]).
 Saddle, dimer, and NEB codes already depend on that payload.
 
 | Layer | Role |
-| Spec + hot path | Spec v3 parse/write, =validate=, units, =sections=, SoA, Cachegrind CI |
+| Spec + hot path | Spec v4 parse/write, =validate=, units, =sections=, SoA, Cachegrind CI |
 | Hourglass ABI | C / C++ / Python / Julia / Fortran (=rkr_*=): link CON into any language |
 | Device / ML hand-off | DLPack (optional CUDA); optional metatensor =TensorBlock= without leaving CON authority |
 | Ingress | Chemfiles import/selection: foreign structures *into* CON |
@@ -165,7 +165,7 @@ Same as CON, with an additional velocity section after each frame's coordinates:
 |------+---------|
 | Payload | Constraints, =atom_id=; optional velocities / forces / energies / charges / spins / magmoms / displacements / spreads; versioned JSON |
 | Languages | One =rkr_*= surface for Fortran / C / C++ / Python / Julia |
-| Spec | v2-v3, =validate=true=, declared sections (including optional physics blocks above), units (v3) |
+| Spec | v2-v4, =validate=true=, declared sections (including optional physics blocks above), units (units.time authoritative in v4) |
 | Tensors | DLPack; optional metatensor =TensorBlock= |
 | Corpora | =index_proj= + [[https://github.com/lode-org/readcon-db][readcon-db]] ([[https://lode-org.github.io/readcon-db/docs/][docs]]) |
 | Import | Optional chemfiles → CON |

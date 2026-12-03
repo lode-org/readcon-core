@@ -40,7 +40,7 @@ Rust
     use readcon_core::{CON_SPEC_VERSION, VERSION};
 
     // Library version
-        assert_eq!(CON_SPEC_VERSION, 3);
+        assert_eq!(CON_SPEC_VERSION, 4);
     println!("readcon-core {} (spec v{})", VERSION, CON_SPEC_VERSION);
 
     // Per-frame version (from parsed file)
@@ -83,8 +83,8 @@ Python
     import readcon
 
     # Library version
-    print(readcon.__version__)       # e.g. "0.6.0"
-    print(readcon.CON_SPEC_VERSION)  # 3
+    print(readcon.__version__)       # e.g. "0.25.0"
+    print(readcon.CON_SPEC_VERSION)  # 4
 
     # Per-frame version (from parsed file)
     frames = readcon.read_con("input.con")

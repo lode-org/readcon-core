@@ -21,7 +21,7 @@
 # About
 
 `readcon-core` is the reference implementation of versioned `.con` / `.convel`.
-This tree is package version 0.24.0.
+This tree is package version 0.25.0.
 The paper lives in a separate repository.
 Rare-event codes already checkpoint on CON. This library is the spec and
 the hourglass API so the rest of the atomistic stack reads the same file
@@ -32,7 +32,7 @@ hand-off.
 One frame is complete: cell, type-grouped coordinates, per-direction
 fixed masks, column-5 `atom_id`, optional per-atom sections (velocities,
 forces, energies, charges, spins, magmoms, displacements, spreads), and JSON metadata (spec
-v2-v3, [docs/orgmode/spec.org](docs/orgmode/spec.org)).
+v2-v4, [docs/orgmode/spec.org](docs/orgmode/spec.org)).
 Saddle, dimer, and NEB codes already depend on that payload.
 
 <table border="2" cellspacing="0" cellpadding="6" rules="groups" frame="hsides">
@@ -51,7 +51,7 @@ Saddle, dimer, and NEB codes already depend on that payload.
 
 <tr>
 <td class="org-left">Spec + hot path</td>
-<td class="org-left">Spec v3 parse/write, <code>validate</code>, units, <code>sections</code>, SoA, Cachegrind CI</td>
+<td class="org-left">Spec v4 parse/write, <code>validate</code>, units, <code>sections</code>, SoA, Cachegrind CI</td>
 </tr>
 
 <tr>
@@ -326,7 +326,7 @@ Same as CON, with an additional velocity section after each frame's coordinates:
 
 <tr>
 <td class="org-left">Spec</td>
-<td class="org-left">v2-v3, <code>validate=true</code>, declared sections (including optional physics blocks above), units (v3)</td>
+<td class="org-left">v2-v4, <code>validate=true</code>, declared sections (including optional physics blocks above), units (units.time authoritative in v4)</td>
 </tr>
 
 <tr>

@@ -41,7 +41,7 @@ lose the mask or the identity on the first rewrite.
     +--------------------------+----------------------------------------------------------------------------------------------------+
 
 Saddle, dimer, and NEB pipelines already depend on that payload.
-``readcon-core`` is the spec v2-v3 reader/writer and the hourglass
+``readcon-core`` is the spec v1 through v4 reader/writer and the hourglass
 ``rkr_*`` ABI in each language. Chemfiles converts **into** CON; DLPack
 and metatensor export **out** of it.
 `index\_proj <https://docs.rs/readcon-core/latest/readcon_core/index_proj/>`_

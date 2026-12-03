@@ -558,10 +558,14 @@ class CxxArchiveAgainstBasePinTest(unittest.TestCase):
             self.assertEqual(_slim_sha(base, Path(tmp) / "base-out"), BASE_PIN_SHA)
             _slim_sha(head, Path(tmp) / "head-out")
             old = _archive_files(
-                Path(tmp) / "base-out" / f"readcon-core-cxx-{VERSION}.tar.gz"
+                Path(tmp)
+                / "base-out"
+                / f"readcon-core-cxx-{_tree_version(base)}.tar.gz"
             )
             new = _archive_files(
-                Path(tmp) / "head-out" / f"readcon-core-cxx-{VERSION}.tar.gz"
+                Path(tmp)
+                / "head-out"
+                / f"readcon-core-cxx-{_tree_version(head)}.tar.gz"
             )
         changed = sorted(name for name in new if old.get(name) != new[name])
         removed = sorted(set(old) - set(new))
@@ -624,8 +628,13 @@ def _slim_sha(repo: Path, out: Path) -> str:
     )
     if done.returncode != 0:
         raise AssertionError(done.stderr or done.stdout)
-    name = f"readcon-core-cxx-{VERSION}.tar.gz.sha256"
+    name = f"readcon-core-cxx-{_tree_version(repo)}.tar.gz.sha256"
     return (out / name).read_text(encoding="utf-8").strip()
+
+
+def _tree_version(repo: Path) -> str:
+    """Package version of one checkout, not the runner's working tree."""
+    return (repo / "VERSION").read_text(encoding="utf-8").strip()
 
 
 if __name__ == "__main__":

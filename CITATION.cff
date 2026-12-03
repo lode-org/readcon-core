@@ -12,9 +12,9 @@ license: MIT
 repository-code: "https://github.com/lode-org/readcon-core"
 url: "https://lode-org.github.io/readcon-core"
 # [[[cog exec(open("scripts/cog_inline.py").read()); emit(cog, "version: {v}")]]]
-version: 0.24.0
+version: 0.25.0
 # [[[end]]]
-date-released: "2026-10-31"
+date-released: "2026-12-03"
 identifiers:
   - type: doi
     value: 10.5281/zenodo.18753567
@@ -30,6 +30,7 @@ abstract: >-
   readcon-core is a Rust library that parses and writes EON .con and
   .convel trajectory files. It exposes a shipped C header (rkr_* ABI),
   an ergonomic C++ header-only wrapper, and bindings for Python, Julia,
-  and Fortran. The library implements CON spec v3 (JSON metadata header,
-  required units, declared sections array, optional strict validation)
-  while remaining source-compatible with spec v2 and legacy v1 readers.
+  and Fortran. The library implements CON spec v4 (JSON metadata header,
+  required units, declared sections array, optional strict validation).
+  units.time is authoritative for velocities. It remains
+  source-compatible with spec v3, spec v2, and legacy v1 readers.

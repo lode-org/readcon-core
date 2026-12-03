@@ -5,157 +5,14 @@ All notable changes to this project will be documented in this file. See [conven
 
 <!-- towncrier release notes start -->
 
-## Unreleased
+## v0.25.0 - 2026-12-03
 
 ### Breaking
 
-- **C ABI / Rust API:** default builds no longer compile `readcon_core::ffi`
-  or export any unmangled C ABI symbols (`rkr_*` as well as legacy
-  `create_writer_*_c`, `read_con_*_iterator`, `con_frame_iterator_*`, and
-  `free_*` entry points — previously `pub mod ffi` was compiled unconditionally
-  even though `capi = []` was off by default, causing duplicate-symbol link
-  clashes when two versions of `readcon-core` linked into one Rust binary).
-  Pure Rust `rlib` consumers are unaffected, and Python wheels remain unaffected
-  for Python callers (the extension module now exports only `PyInit_readcon`
-  with no C ABI symbols); C, C++, Fortran, Julia, and `cargo-c` consumers that
-  link `libreadcon_core` or import `readcon_core::ffi` must enable the `capi`
-  feature:
-  - **Cargo (direct / Rust / Julia / Fortran):** pass `--features capi` (for
-    example `cargo build --release --features capi`,
-    `cargo build --release --features capi,chemfiles`,
-    `cargo build --release --features capi,mpi`, or in `Cargo.toml`
-    `features = ["capi"]`; Fortran test script:
-    `READCON_FORTRAN_FEATURES=capi,chemfiles scripts/run_fortran_tests.sh`).
-  - **CMake:** `CMakeLists.txt` enables `capi` automatically for both shared
-    (`--features=capi,mimalloc-allocator`) and static
-    (`--features=capi,static_system_alloc`) targets (`cmake -S . -B build`,
-    optional extras via `-DREADCON_CORE_CARGO_FEATURES="chemfiles zstd"`).
-  - **Meson:** `scripts/meson_cargo_build.py` enables `capi` automatically for
-    both shared and static targets (`meson setup build`, optional extras via
-    `-Dcargo_features=chemfiles,zstd`).
-  - **cargo-c:** `cargo cbuild --release --features capi` /
-    `cargo cinstall --release --features capi --prefix=$PREFIX` (`cargo-c` also
-    enables the `capi` feature automatically when declared in `[features]`).
-
-- **Rust API:** `array::Array::as_dlpack` on `Arc<RwLock<ArrayD<T>>>`
-  returns a read-only tensor over the array's buffer instead of a copy, and
-  holds a read lock until the tensor is deleted. Meanwhile `try_write`
-  fails and `write` blocks; `write` on a thread that still holds a live
-  tensor blocks forever. While a writer waits, std's `RwLock` admits no new
-  reader, so a new export returns an error until the writer is done.
-  Exporting while a writer holds the lock is an error, as before. Delete
-  each tensor once: its deleter frees the tensor, so a second call is a
-  use-after-free.
-
-- **Python:** for a frame from a read, `vel`, `frc` and `mass_column` are
-  read-only NumPy views of the parsed columns instead of fresh writeable
-  copies. Until `frame.atoms` is first used, `velocities_array()`,
-  `forces_array()`, `displacements_array()`, `spreads_array()`,
-  `energies_array()` and `atom_ids_array()` return the same kind of view.
-  Each view's `base` is one `readcon._FrameColumns` object per frame that
-  shares the frame's columns, so no array is copied and no `Atom` object
-  is built; `has_velocities`, `has_forces`, `has_displacements` and
-  `has_spreads` likewise no longer build the atom list. A store into one of
-  these views raises `ValueError`; call `.copy()` for a writeable array.
-  Values and dtypes are unchanged. After `frame.atoms` has been built the
-  `*_array()` methods walk it and return writeable copies, as before, so
-  Atom edits still show up. `coords_array()` still returns a fresh copy.
-  DLPack: `np.from_dlpack(view)` and other DLPack 1.0 consumers import a
-  read-only view without a copy, but a consumer that calls `__dlpack__()`
-  without `max_version` gets NumPy's `BufferError` for a read-only array;
-  pass `view.copy()` to such a consumer.
-
-### Features
-
-- **C ABI:** `rkr_frame_{positions,velocities,forces,atom_energies}_dlpack_ex`
-  with float64 on the CPU (including NULL `opts`, and so the non-`_ex`
-  velocity, force and energy exports) return a read-only tensor over the
-  frame's column instead of a gathered copy, as `rkr_frame_positions_dlpack`
-  already did. The tensor stays valid after the frame is freed, and
-  `rkr_frame_positions_from_dlpack` copies a shared column before writing,
-  so an earlier tensor keeps its values. The tensor is not a snapshot for
-  Rust code that also edits the frame: the `AtomDatum` setters on a parsed
-  frame write the positions column in place, so the tensor shows the edit
-  and a reader on another thread races with it, while `set_energy`,
-  `set_velocity(None)` and `set_force(None)` leave the column, and so the
-  tensor, unchanged. Other dtypes and CUDA still copy, because they need a
-  cast or a device buffer.
-
-- **Python:** `read_con`, `read_con_string` and `read_all_frames` no longer
-  copy every frame's coordinates into one slab. Each frame keeps the buffer
-  its parse wrote, and those buffers move into one owner object per read
-  (`readcon._PositionStore`) without a copy. `frame.xyz` is a writeable
-  NumPy view of that buffer whose `base` is the owner, the same object for
-  every frame of the read, so a view stays valid after the list and the
-  frame are dropped. A store into `xyz` is still what a later write of the
-  frame sees. `ConFrameList.columns()` now builds its `positions` array on
-  the first call: a one-frame read returns the parse buffer as
-  `[1, N, 3]`, and a longer read packs the frames once and then serves
-  `xyz` from that array, as before. `read_first_frame` and
-  `read_nth_frame` move the parse buffer into `xyz` instead of copying a
-  clone of the frame. `read_con_phases()` keeps its keys; `slab_s` is now
-  the time to move the buffers into the owner and `release_s` is zero.
-  Builds with the `borrow-path-counts` feature export
-  `binding_copy_count()`, the number of per-atom buffers the binding had to
-  copy (for example a float32 column), for tests.
-- **Python:** a parsed frame builds its `metadata` dict on first use (the
-  `metadata` property, the `energy`-style getters, a setter or a write)
-  instead of when the frame object is made. It is still one live dict per
-  frame with the same contents.
-- **Python:** `ConFrame.symbols` returns the chemical symbol of every atom as
-  a `readcon.FrameSymbols`: one interned string per run of equal symbols,
-  so a parsed frame answers from its per-type counts without building the
-  `Atom` list or one string per atom. It behaves as a tuple of strings
-  (length, index, slice, iteration, equality with a list or tuple, hash,
-  pickle) and adds `tolist()`, `table()` (distinct symbols in order of first
-  use) and `ids()` (per-atom `uint32` index into `table()`). Once
-  `frame.atoms` has been built it reads the atoms, so an edited
-  `Atom.symbol` shows up.
-- **Python:** `read_con_string` parses the argument string's UTF-8 buffer
-  in place with the GIL released, instead of copying the whole text first.
-  Its `read_con_phases()` reports `open_mmap_s` as zero.
-
-### Bugfixes
-
-- **Writer:** a repeat write of two or more frames no longer corrupts memory
-  when the text changed since the frames were priced. The price is keyed by
-  frame address. A store into `positions`, a replaced `positions` column, a
-  header edit, or a Python `read_con` list whose frames were taken out and
-  whose slots were reused by a later list kept the old lengths, and the
-  formatter then grew a buffer over the output mapping (a segfault, or
-  `realloc(): invalid pointer`). Each group is now spelled through a bounded
-  writer. A length that drifted retires the price and the write falls back to
-  the unpriced path, which produces the serial bytes.
-- **Metadata / Python:** `con_spec_minor` integers above `u64::MAX` (within
-  `serde_json`'s finite `Number` range) are now preserved verbatim across
-  native `ConFrameWriter`, C ABI, Cap'n Proto, and Python metadata rather than
-  failing as non-`u64` (generic `serde::Serialize` on `FrameMeta` still errors
-  above `u128::MAX`). Writing a Python `ConFrame(cell, angles, [Atom(...,
-  vx=..., vy=..., vz=...)], metadata={"con_spec_minor": ...})` with
-  `con_spec_minor > u64::MAX` and no `units.time` now raises
-  `readcon.InvalidUnits` (a `ValueError` subclass) from `write_con` and
-  `OSError` from `write_con_string` (`invalid units: minor >= 1 requires
-  units.time when a velocities section is present`), matching the `minor >= 1`
-  rule instead of silently clamping or rewriting the minor.
-- **metatensor:** the position, velocity, force and energy blocks label
-  samples with `atom_id`, and metatensor labels are `i32`. An id above
-  `i32::MAX` used to be cast with `as i32`, so `2^32` became label `0`, or
-  a row-index label when `0` was already taken. Such an id is now an error naming
-  the atom and the id (`MTS_INVALID_PARAMETER_ERROR` in Rust; the C ABI
-  block exports return `RKR_STATUS_INTERNAL_ERROR`, as for any other
-  metatensor error). Ids up to `i32::MAX` keep their labels.
-- Rust library builds no longer install mimalloc as the process-wide global
-  allocator. The optional `mimalloc-allocator` feature is reserved for final
-  readcon artifacts, and `default-features = false` removes both the mimalloc
-  dependency and allocator symbol. This allows downstream binaries to link
-  minimage's `capi` feature without a duplicate `mi_version` definition. The
-  Python module and C shared library enable the feature with local-dynamic TLS;
-  the C static archive and the compatibility `static_system_alloc` feature
-  continue to use the system allocator.
-
-## v0.24.0 - 2026-11-17
-
-### Breaking
+- The library CON spec major is 4, up from 3. `units.time` is
+  authoritative for velocities (CON-units.10). Writers emit canonical
+  names (`angstrom`, `eV`) and, when a frame has velocities,
+  `units.time`. Spec v3 does not trust `units.time`.
 
 - **Rust API:** `AtomDatum` stores no coordinates and no pointer.
   `ConFrame::xyz_at`, `x_at`, `y_at`, and `z_at` copy the row of
@@ -227,81 +84,61 @@ All notable changes to this project will be documented in this file. See [conven
   frame. `err.field` names the entry with Julia's 1-based index (`cell[2]`)
   and `err.value` holds it. `write_con` can no longer be handed such a frame.
 
-### Bugfixes
+- **C ABI / Rust API:** default builds no longer compile `readcon_core::ffi`
+  or export any unmangled C ABI symbols (`rkr_*` as well as legacy
+  `create_writer_*_c`, `read_con_*_iterator`, `con_frame_iterator_*`, and
+  `free_*` entry points — previously `pub mod ffi` was compiled unconditionally
+  even though `capi = []` was off by default, causing duplicate-symbol link
+  clashes when two versions of `readcon-core` linked into one Rust binary).
+  Pure Rust `rlib` consumers are unaffected, and Python wheels remain unaffected
+  for Python callers (the extension module now exports only `PyInit_readcon`
+  with no C ABI symbols); C, C++, Fortran, Julia, and `cargo-c` consumers that
+  link `libreadcon_core` or import `readcon_core::ffi` must enable the `capi`
+  feature:
+  - **Cargo (direct / Rust / Julia / Fortran):** pass `--features capi` (for
+    example `cargo build --release --features capi`,
+    `cargo build --release --features capi,chemfiles`,
+    `cargo build --release --features capi,mpi`, or in `Cargo.toml`
+    `features = ["capi"]`; Fortran test script:
+    `READCON_FORTRAN_FEATURES=capi,chemfiles scripts/run_fortran_tests.sh`).
+  - **CMake:** `CMakeLists.txt` enables `capi` automatically for both shared
+    (`--features=capi,mimalloc-allocator`) and static
+    (`--features=capi,static_system_alloc`) targets (`cmake -S . -B build`,
+    optional extras via `-DREADCON_CORE_CARGO_FEATURES="chemfiles zstd"`).
+  - **Meson:** `scripts/meson_cargo_build.py` enables `capi` automatically for
+    both shared and static targets (`meson setup build`, optional extras via
+    `-Dcargo_features=chemfiles,zstd`).
+  - **cargo-c:** `cargo cbuild --release --features capi` /
+    `cargo cinstall --release --features capi --prefix=$PREFIX` (`cargo-c` also
+    enables the `capi` feature automatically when declared in `[features]`).
 
-- A NaN or infinite cell length, angle, or lattice component passed through
-  every constructor and writer that took one. These entry points now refuse
-  it, each with a message that names the field and, when the entry point
-  knows it, the frame, such as `cell field boxl[1] of frame 1 is NaN`:
-  - Rust: the `.con` text readers, the builder, the writers,
-    `set_lattice_vectors`, and CON-bin return `ParseError::NonFiniteValue`.
-    The extended-XYZ, PDB, and rpc paths return it inside
-    `ConvertError::Parse`. Chemfiles import returns
-    `ChemfilesImportError::InvalidFrame` with that error's text.
-  - Python: `readcon.NonFiniteValue`.
-  - C and C++: a NULL builder from `rkr_frame_new`, or a thrown
-    `readcon::Error`, with `RKR_STATUS_PARSE_ERROR` and a
-    `NonFiniteValue: ...` message on the error channel.
-  - Fortran: an invalid builder from `new_builder`, with the same error
-    channel.
-  - Julia: the `ConFrame` constructors throw `ReadCon.NonFiniteValue`.
-    `read_con` does not throw. It returns the frames before the one it cannot
-    read and leaves the `NonFiniteValue` error, with that frame's index, for
-    `ReadCon.last_error()`.
+- **Rust API:** `array::Array::as_dlpack` on `Arc<RwLock<ArrayD<T>>>`
+  returns a read-only tensor over the array's buffer instead of a copy, and
+  holds a read lock until the tensor is deleted. Meanwhile `try_write`
+  fails and `write` blocks; `write` on a thread that still holds a live
+  tensor blocks forever. While a writer waits, std's `RwLock` admits no new
+  reader, so a new export returns an error until the writer is done.
+  Exporting while a writer holds the lock is an error, as before. Delete
+  each tensor once: its deleter frees the tensor, so a second call is a
+  use-after-free.
 
-  The `.con` readers in every binding also refuse a non-finite atom
-  coordinate, as before. CON-bin also refuses a cell that is finite in
-  binary64 and infinite in binary32. Reading a finite cell costs nothing, and
-  a finite cell round-trips bit for bit.
-
-- **Rust API:** an atom's velocity and force are rows of the frame's
-  `velocities` and `forces` columns. A write that gave a column a new
-  allocation (copy on write after a clone or an export, a section repack,
-  a dtype projection, `reorder_like`) left the atoms on the old block, so
-  they read stale values or freed memory. Every such path now moves the
-  atoms with the column, and a clone owns its own columns.
-  `ConFrame::unshare_slot_columns` gives the frame a private copy of a
-  column another handle shares, and `ConFrame::with_section_columns` runs
-  an edit that replaces the columns and rebinds the atoms after it.
-- **Python:** editing an atom's velocity or force while a NumPy view of a
-  parsed column (`vel`, `frc`, `velocities_array`, `forces_array`) was
-  alive wrote into the view and left the atom on memory freed with it. A
-  later edit corrupted the heap. The edit now moves the frame's column and
-  its atoms to a private copy first.
-- **Python:** an atom view edit of a frame backed by the read slab or the
-  owned `xyz` array stores one atomic double instead of writing through a
-  mutable slice of the whole buffer, which raced readers on a
-  free-threaded build. The slab row uses the frame's atom count, as reads
-  do.
-- **C ABI:** `rkr_frame_to_c_frame` and the converting velocity and force
-  DLPack exports read rows from the columns, so they agree with
-  `rkr_frame_velocities_f64` and `rkr_frame_forces_f64`. The borrowed
-  `*_f64` accessors document how long their pointer stays valid.
-- A positions column without one `(x, y, z)` row per atom (not three
-  columns, too few rows, or empty while the frame holds atoms) made the
-  writers, `rkr_frame_to_c_frame`, and `rkr_frame_copy_positions` panic.
-  The Rust writers return `WriteError::Format(ParseError::ValidationError)`,
-  and the C calls return NULL or `RKR_STATUS_VALIDATION_ERROR`. A
-  Fortran-ordered coordinate block writes the same text as a row-major
-  one, and `set_f64_row` writes the right row of it.
-- **Rust API:** setting the velocity of an atom parsed with forces but
-  no velocities dropped its force. `sync_atom_data_from_arrays` wrote
-  through slots a copy on write had left on the other handle, and
-  adopting a float32 velocity or force column left the atoms on the
-  freed float64 buffer. The atoms keep their force, and both paths
-  rebind the atoms to the frame's own columns.
-- **C ABI:** `rkr_frame_copy_masses` and `rkr_frame_copy_atom_ids` read
-  past a column shorter than the atom count, and
-  `rkr_frame_positions_from_dlpack` panicked on a positions column that
-  was not `(N, 3)`. An empty mass or id column now reads the header
-  masses or the atom ids, and the other mismatches return
-  `RKR_STATUS_VALIDATION_ERROR`. `rkr_frame_to_c_frame` returns NULL
-  when the header type counts do not add up to the atoms instead of
-  dropping the rest.
-- **Python:** packing velocities or forces for a frame whose column was
-  not `(N, 3)` panicked. The packer reads the atoms instead.
-
-## v0.23.3 - 2026-11-14
+- **Python:** for a frame from a read, `vel`, `frc` and `mass_column` are
+  read-only NumPy views of the parsed columns instead of fresh writeable
+  copies. Until `frame.atoms` is first used, `velocities_array()`,
+  `forces_array()`, `displacements_array()`, `spreads_array()`,
+  `energies_array()` and `atom_ids_array()` return the same kind of view.
+  Each view's `base` is one `readcon._FrameColumns` object per frame that
+  shares the frame's columns, so no array is copied and no `Atom` object
+  is built; `has_velocities`, `has_forces`, `has_displacements` and
+  `has_spreads` likewise no longer build the atom list. A store into one of
+  these views raises `ValueError`; call `.copy()` for a writeable array.
+  Values and dtypes are unchanged. After `frame.atoms` has been built the
+  `*_array()` methods walk it and return writeable copies, as before, so
+  Atom edits still show up. `coords_array()` still returns a fresh copy.
+  DLPack: `np.from_dlpack(view)` and other DLPack 1.0 consumers import a
+  read-only view without a copy, but a consumer that calls `__dlpack__()`
+  without `max_version` gets NumPy's `BufferError` for a read-only array;
+  pass `view.copy()` to such a consumer.
 
 ### Features
 
@@ -339,7 +176,99 @@ All notable changes to this project will be documented in this file. See [conven
   reader against the copy. The `conbin-binary-spec` page describes the
   layout.
 
+- **C ABI:** `rkr_frame_{positions,velocities,forces,atom_energies}_dlpack_ex`
+  with float64 on the CPU (including NULL `opts`, and so the non-`_ex`
+  velocity, force and energy exports) return a read-only tensor over the
+  frame's column instead of a gathered copy, as `rkr_frame_positions_dlpack`
+  already did. The tensor stays valid after the frame is freed, and
+  `rkr_frame_positions_from_dlpack` copies a shared column before writing,
+  so an earlier tensor keeps its values. The tensor is not a snapshot for
+  Rust code that also edits the frame: the `AtomDatum` setters on a parsed
+  frame write the positions column in place, so the tensor shows the edit
+  and a reader on another thread races with it, while `set_energy`,
+  `set_velocity(None)` and `set_force(None)` leave the column, and so the
+  tensor, unchanged. Other dtypes and CUDA still copy, because they need a
+  cast or a device buffer.
+
+- **Python:** `read_con`, `read_con_string` and `read_all_frames` no longer
+  copy every frame's coordinates into one slab. Each frame keeps the buffer
+  its parse wrote, and those buffers move into one owner object per read
+  (`readcon._PositionStore`) without a copy. `frame.xyz` is a writeable
+  NumPy view of that buffer whose `base` is the owner, the same object for
+  every frame of the read, so a view stays valid after the list and the
+  frame are dropped. A store into `xyz` is still what a later write of the
+  frame sees. `ConFrameList.columns()` now builds its `positions` array on
+  the first call: a one-frame read returns the parse buffer as
+  `[1, N, 3]`, and a longer read packs the frames once and then serves
+  `xyz` from that array, as before. `read_first_frame` and
+  `read_nth_frame` move the parse buffer into `xyz` instead of copying a
+  clone of the frame. `read_con_phases()` keeps its keys; `slab_s` is now
+  the time to move the buffers into the owner and `release_s` is zero.
+  Builds with the `borrow-path-counts` feature export
+  `binding_copy_count()`, the number of per-atom buffers the binding had to
+  copy (for example a float32 column), for tests.
+- **Python:** a parsed frame builds its `metadata` dict on first use (the
+  `metadata` property, the `energy`-style getters, a setter or a write)
+  instead of when the frame object is made. It is still one live dict per
+  frame with the same contents.
+- **Python:** `ConFrame.symbols` returns the chemical symbol of every atom as
+  a `readcon.FrameSymbols`: one interned string per run of equal symbols,
+  so a parsed frame answers from its per-type counts without building the
+  `Atom` list or one string per atom. It behaves as a tuple of strings
+  (length, index, slice, iteration, equality with a list or tuple, hash,
+  pickle) and adds `tolist()`, `table()` (distinct symbols in order of first
+  use) and `ids()` (per-atom `uint32` index into `table()`). Once
+  `frame.atoms` has been built it reads the atoms, so an edited
+  `Atom.symbol` shows up.
+- **Python:** `read_con_string` parses the argument string's UTF-8 buffer
+  in place with the GIL released, instead of copying the whole text first.
+  Its `read_con_phases()` reports `open_mmap_s` as zero.
+
+- Python `ConFrame` addition returns a new frame. The right operand
+  is a `ConFrame` or an iterable of atoms. The stored order is CON
+  type-group order, the same order `append` uses. Addition does not
+  build the operands' `.atoms`.
+- Python `ConFrame` keeps `frame[i]` views and columns on one store.
+  `frame[i]` writes that store, `frame.atoms` edits keep CON type-group order,
+  and `iter_con` keeps each frame's source text.
+- Python atom_ids_array, velocities_array, forces_array, vel, frc,
+  and mass_column read the parsed frame columns as read-only NumPy
+  views until .atoms is built. A store raises ValueError. Once the atom
+  list exists, those getters, composition_formula, len, and the other
+  getters follow that list, including an edit, a pop, an append, or an
+  insert. write_con writes the list and a metadata edit made before
+  .atoms exists. frame.symbols() returns a dtype-object NumPy array from
+  the interned FrameSymbols runs. ConFrameList.columns adds atom_ids,
+  atomic_numbers, and symbols. iter_con_string walks CON text the caller
+  already holds.
+- The `conbin-reader` fuzz target reads each input with the mapped reader, the
+  `pread` copy, `read_owned_f64` and `sum_mapped`.
+  Where a mapped read and a copied read both succeed, they return the same
+  bits.
+  A column the file cannot hold still fails before `read_owned_f64` reserves
+  it.
+- `subframe(frame, indices)` returns the atoms of a frame at the given indices,
+  in that order, as a frame of their own.
+  Each atom keeps its position, symbol, mass, fixed flags, `atom_id` and its
+  row of every per-atom section, the cell and the metadata are the frame's, and
+  a bond is kept when both of its atoms are selected.
+  It is `readcon_core::subframe` in Rust, `rkr_frame_subframe` in C,
+  `ConFrame::subframe` in C++ and `readcon.subframe` in Python.
+- Python `ConFrame.cell_matrix` is the `(3, 3)` lattice in angstroms.
+  A stored `lattice_vectors` matrix wins; otherwise the matrix is built
+  from `cell` and `angles`. `ConFrame.pbc_effective` is the three
+  periodic axes, and a missing `pbc` key means fully periodic.
+- `write_uniform` writes a binary64 CON-bin whose two runs come from a seed.
+  `conbin_perf` times one warm-cache mapped read against the `pread` copy of
+  that file.
+  The header block is one host page. The payload offset stored there is that
+  page size, and it has to be an 8-byte aligned address inside the file.
+
 ### Bugfixes
+
+- A byte-order mark at the start of a later frame is rejected on the
+  full parse and on the skip path. Previously only the first frame was
+  rejected.
 
 - A packed `write_con` of a frame list reused the first frame's header
   whenever the atom skeleton matched. Later frames came back with that
@@ -358,10 +287,10 @@ All notable changes to this project will be documented in this file. See [conven
   A trailing newline used to reject that tiling, and each frame was parsed
   into its own buffer. One hundred thousand frames of 32 atoms now scale
   across the requested threads.
-- CON-bin payload values are little-endian. A failed populate hint leaves
-  the mapping in place, and one byte of each page is read so the caller
-  still sees the file. When `mmap` itself fails, the file is read into a
-  private mapping and the accessors return those bytes.
+- A failed CON-bin populate hint leaves the mapping in place, and one
+  byte of each page is read so the caller still sees the file. When
+  `mmap` itself fails, the file is read into a private mapping and the
+  accessors return those bytes.
 - An equal-frame MPI read learns the frame length on rank 0. The other
   ranks check the file length instead of mapping the whole file.
 - An indexed gzip or zstd read keeps a member concatenated after the index.
@@ -394,8 +323,9 @@ All notable changes to this project will be documented in this file. See [conven
 
 - A path write publishes only after every byte is stored. On Linux the store
   is an unnamed file, and `linkat` plus `rename` run in a helper that outlives
-  the writer. macOS preallocates with `posix_fallocate` and Windows extends
-  the named scratch with `set_len`; both publish by renaming that scratch.
+  the writer. macOS reserves that file with `fcntl(F_PREALLOCATE)` and
+  `set_len`, because libSystem has no `posix_fallocate`. Windows extends
+  the named scratch with `set_len`. Both publish by renaming that scratch.
   The published path is either the previous complete file or the finished
   new one. CON-bin uses the same publish.
 - A text round trip keeps the cell, symbols, coordinates, masses, atom ids,
@@ -407,11 +337,201 @@ All notable changes to this project will be documented in this file. See [conven
   does not keep binary64 bits. CON-bin is published with the same unnamed-file
   rule as a path write.
 
+- A NaN or infinite cell length, angle, or lattice component passed through
+  every constructor and writer that took one. These entry points now refuse
+  it, each with a message that names the field and, when the entry point
+  knows it, the frame, such as `cell field boxl[1] of frame 1 is NaN`:
+  - Rust: the `.con` text readers, the builder, the writers,
+    `set_lattice_vectors`, and CON-bin return `ParseError::NonFiniteValue`.
+    The extended-XYZ, PDB, and rpc paths return it inside
+    `ConvertError::Parse`. Chemfiles import returns
+    `ChemfilesImportError::InvalidFrame` with that error's text.
+  - Python: `readcon.NonFiniteValue`.
+  - C and C++: a NULL builder from `rkr_frame_new`, or a thrown
+    `readcon::Error`, with `RKR_STATUS_PARSE_ERROR` and a
+    `NonFiniteValue: ...` message on the error channel.
+  - Fortran: an invalid builder from `new_builder`, with the same error
+    channel.
+  - Julia: the `ConFrame` constructors throw `ReadCon.NonFiniteValue`.
+    `read_con` does not throw. It returns the frames before the one it cannot
+    read and leaves the `NonFiniteValue` error, with that frame's index, for
+    `ReadCon.last_error()`.
+
+  The `.con` readers in every binding also refuse a non-finite atom
+  coordinate, as before. CON-bin also refuses a cell that is finite in
+  binary64 and infinite in binary32. Reading a finite cell costs nothing, and
+  a finite cell round-trips bit for bit.
+
+- **Rust API:** an atom's velocity and force are rows of the frame's
+  `velocities` and `forces` columns. A write that gave a column a new
+  allocation (copy on write after a clone or an export, a section repack,
+  a dtype projection, `reorder_like`) left the atoms on the old block, so
+  they read stale values or freed memory. Every such path now moves the
+  atoms with the column, and a clone owns its own columns.
+  `ConFrame::unshare_slot_columns` gives the frame a private copy of a
+  column another handle shares, and `ConFrame::with_section_columns` runs
+  an edit that replaces the columns and rebinds the atoms after it.
+- **Python:** editing an atom's velocity or force while a NumPy view of a
+  parsed column (`vel`, `frc`, `velocities_array`, `forces_array`) was
+  alive wrote into the view and left the atom pointing at memory freed with
+  the view. A later edit corrupted the heap. The edit now moves the frame's
+  column and its atoms to a private copy first.
+- **Python:** an atom view edit of a frame backed by the read slab or the
+  owned `xyz` array stores one atomic double instead of writing through a
+  mutable slice of the whole buffer, which raced readers on a
+  free-threaded build. The slab row uses the frame's atom count, as reads
+  do.
+- **C ABI:** `rkr_frame_to_c_frame` and the converting velocity and force
+  DLPack exports read rows from the columns, so they agree with
+  `rkr_frame_velocities_f64` and `rkr_frame_forces_f64`. The borrowed
+  `*_f64` accessors document how long their pointer stays valid.
+- A positions column without one `(x, y, z)` row per atom (not three
+  columns, too few rows, or empty while the frame holds atoms) made the
+  writers, `rkr_frame_to_c_frame`, and `rkr_frame_copy_positions` panic.
+  The Rust writers return `WriteError::Format(ParseError::ValidationError)`,
+  and the C calls return NULL or `RKR_STATUS_VALIDATION_ERROR`. A
+  Fortran-ordered coordinate block writes the same text as a row-major
+  one, and `set_f64_row` writes the right row of it.
+- **Rust API:** setting the velocity of an atom parsed with forces but
+  no velocities dropped its force. `sync_atom_data_from_arrays` wrote
+  through slots a copy on write had left on the other handle, and
+  adopting a float32 velocity or force column left the atoms on the
+  freed float64 buffer. The atoms keep their force, and both paths
+  rebind the atoms to the frame's own columns.
+- **C ABI:** `rkr_frame_copy_masses` and `rkr_frame_copy_atom_ids` read
+  past a column shorter than the atom count, and
+  `rkr_frame_positions_from_dlpack` panicked on a positions column that
+  was not `(N, 3)`. An empty mass or id column now reads the header
+  masses or the atom ids, and the other mismatches return
+  `RKR_STATUS_VALIDATION_ERROR`. `rkr_frame_to_c_frame` returns NULL
+  when the header type counts do not add up to the atoms instead of
+  dropping the rest.
+- **Python:** packing velocities or forces for a frame whose column was
+  not `(N, 3)` panicked. The packer reads the atoms instead.
+
+- **Writer:** a repeat write of two or more frames no longer corrupts memory
+  when the text changed since the frames were priced. The price is keyed by
+  frame address. A store into `positions`, a replaced `positions` column, a
+  header edit, or a Python `read_con` list whose frames were taken out and
+  whose slots were reused by a later list kept the old lengths, and the
+  formatter then grew a buffer over the output mapping (a segfault, or
+  `realloc(): invalid pointer`). Each group is now spelled through a bounded
+  writer. A length that drifted retires the price and the write falls back to
+  the unpriced path, which produces the serial bytes.
+- **metatensor:** the position, velocity, force and energy blocks label
+  samples with `atom_id`, and metatensor labels are `i32`. An id above
+  `i32::MAX` used to be cast with `as i32`, so `2^32` became label `0`, or
+  a row-index label when `0` was already taken. Such an id is now an error naming
+  the atom and the id (`MTS_INVALID_PARAMETER_ERROR` in Rust; the C ABI
+  block exports return `RKR_STATUS_INTERNAL_ERROR`, as for any other
+  metatensor error). Ids up to `i32::MAX` keep their labels.
+- Rust library builds no longer install mimalloc as the process-wide global
+  allocator. The optional `mimalloc-allocator` feature is reserved for final
+  readcon artifacts, and `default-features = false` removes both the mimalloc
+  dependency and allocator symbol. This allows downstream binaries to link
+  minimage's `capi` feature without a duplicate `mi_version` definition. The
+  Python module and C shared library enable the feature with local-dynamic TLS;
+  the C static archive and the compatibility `static_system_alloc` feature
+  continue to use the system allocator.
+
+- A failed `MADV_POPULATE_READ` on the default span prefetch no longer fails
+  `map_file`.
+  The mapping stays in place, and one byte of each page is read before the
+  function returns.
+  When `mmap` itself fails, the file is read into a private mapping and the
+  accessors return the same values.
+- A materialized frame copies its atom list under one critical section.
+  On free-threaded Python 3.13 a nested list lock no longer lets one
+  read mix two writes.
+- Android links libc++, which is what the NDK ships. The libstdc++
+  search stays on Linux, matching meson.
+- Armv7 Android links libc++. The androideabi triple has no android
+  component, and a Linux host does not put its libstdc++ directory on
+  LIBRARY_PATH for an Android cargo target.
+- CON 3 unit symbols are case-sensitive: `MEV`, `Mev`, and `mEV` are rejected,
+  `meV` is millielectronvolt, and `MeV` is megaelectronvolt.
+- CON-bin payload values are written and copied as little-endian.
+  The on-disk bytes of a value no longer follow the host byte order.
+- Meson c_link_args are passed to cargo as rustc link arguments.
+  Flags other than -l are kept on the static archive. A shared
+  soname is still only applied to the cdylib.
+- Meson passes its C compiler on to cargo only when that command is not
+  plain cc. A ccache prefix is left off, extra arguments are kept, and
+  the linker variable is named for the cargo target.
+- On free-threaded Python, threads sharing one `ConFrame`, its `frame.atoms`,
+  its atom views, or an `Atom` from it wait for each other instead of panicking
+  with `Already mutably borrowed`.
+  A call that reenters a frame its own thread is still editing raises
+  `RuntimeError`, as it does with the GIL.
+- On two periodic axes the wrap now Gauss-reduces the periodic pair and
+  searches the 9 neighbours, which can be shorter than the per-axis fractional
+  wrap that three periodic axes still use. A flat 3x3 cell whose periodic pair
+  is non-degenerate now wraps instead of raising SingularCell.
+- Python `ConFrame.atoms.pop()` now removes and returns an atom while keeping
+  the owning frame, storage-backed getters, length, and writes synchronized.
+- Six-decimal coordinate formatting matches the standard formatter. The old
+  scale-and-cast path drifted on short values and on magnitudes past 2^53.
+- The chemfiles scan follows the libstdc++ string ABI of the linked
+  libchemfiles. The prebuilt GCC 4.8 archive uses the old string, so an
+  atom is 80 bytes; a from-source build uses the cxx11 string, 128 bytes.
+  nm chooses the macro. A missing nm, both __cxx11 and ERKSs, or a
+  CXXFLAGS -D_GLIBCXX_USE_CXX11_ABI that disagrees, fails the build.
+- The libstdc++ cmake toolchain file is set for the host build only.
+  A cross build keeps the target C and C++ compilers. MSVC still links
+  with link.exe; cl.exe is not passed as the linker.
+- Zstd and chemfiles builds name libstdc++ on Linux and libc++ on macOS.
+  clang does not search GCC's libstdc++ directory, so the link used to
+  fail with "cannot find -lstdc++". scripts/libstdcxx.cmake adds the
+  directory g++ reports before chemfiles-sys reaches project(). The
+  host g++ is not forced onto a cross compile.
+- A JSON integer above `u64` is `InvalidMetadataJson` only on
+  `con_spec_version`, `con_spec_minor`, and `con_spec_patch`, matched
+  by exact name. The reader, the builder, RPC, and both Python metadata
+  paths reject it, so it is never written, and a Python dict does not
+  replace `con_spec_version` with major 4. `2^64-1` still parses. Any
+  other key is unchanged, including `schema_version` `-1`. An unreserved
+  `1e309` still parses on the reader.
+  `rkr_frame_builder_set_metadata_json` replaces the generic `invalid JSON`
+  text on `rkr_last_error` with the `ParseError` detail whenever the error
+  message contains `duplicate con_spec_minor key`, `number out of range`,
+  or `fits in an unsigned 64-bit integer`. That covers a duplicate
+  top-level `con_spec_minor` key, a `serde_json` number out of range, an
+  integer above `u64` on `con_spec_version`, `con_spec_minor`, or
+  `con_spec_patch`, and any other parsed non-`u64` value on
+  `con_spec_minor` or `con_spec_patch` (such as a negative, `-0`, a
+  fraction, an exponent, a string, a boolean, `null`, an array, or an
+  object). JSON failures whose message contains none of those three
+  phrases keep `invalid JSON`, including syntax errors such as `00`,
+  other `con_spec_version` errors (such as `-1`, `1.5`, `"4"`, or an
+  unsupported major), and other schema errors such as `ids_persistent`.
+- Julia no longer feeds a synthesized `con_spec_version` 1 back into the
+  frame builder. On a spec-version 1 frame whose top-level token is `1`,
+  the rewrite drops that member before
+  `rkr_frame_builder_set_metadata_json`. `con_spec_minor` above `u64` is
+  rejected instead of saturating to `typemax(UInt64)`, and
+  `con_spec_patch` above `u64` is rejected by the builder instead of
+  being stripped on a major below 4.
+
+### Improved Documentation
+
+- The page `conbin-binary-spec` describes the layout that
+  `readcon_core::conbin` writes and reads.
+  It covers the host-page header, the little-endian position and velocity runs,
+  and what each reader checks.
+- `_atom_list_race` and the helpers that drive it are compiled only with
+  the `race-hooks` feature. Release wheels do not export them. The Python
+  CI jobs and `pixi run python-test` enable the feature.
+
+### Deprecations and Removals
+
+- The `paper/` directory moved out of this repository. The CPC paper
+  lives in a separate repository. This tree no longer carries the
+  manuscript, its pixi tasks, or its workflow.
+
 ### Misc
 
 - CI rebuilds the slim cxx archive and fails when the wrap pin does not match
   that tree. A change that touches only `bench/**` does not run the job.
-
 
 ## v0.23.2 - 2026-11-14
 
@@ -1936,8 +2056,7 @@ All notable changes to this project will be documented in this file. See [conven
 - (**version**) v0.1.0 - (fd6972a) - *HaoZeke*
 
 <!-- [[[cog exec(open("scripts/cog_inline.py").read()); emit_changelog_links(cog)]]] -->
-[v0.24.0]: https://github.com/lode-org/readcon-core/compare/v0.23.3...v0.24.0
-[v0.23.3]: https://github.com/lode-org/readcon-core/compare/v0.23.2...v0.23.3
+[v0.25.0]: https://github.com/lode-org/readcon-core/compare/v0.23.2...v0.25.0
 [v0.23.2]: https://github.com/lode-org/readcon-core/compare/v0.23.1...v0.23.2
 [v0.23.1]: https://github.com/lode-org/readcon-core/compare/v0.23.0...v0.23.1
 [v0.23.0]: https://github.com/lode-org/readcon-core/compare/v0.22.0...v0.23.0

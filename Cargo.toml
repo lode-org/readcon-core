@@ -1,11 +1,11 @@
 [package]
 name = "readcon-core"
 # [[[cog exec(open("scripts/cog_inline.py").read()); emit(cog, 'version = "{v}"')]]]
-version = "0.24.0"
+version = "0.25.0"
 # [[[end]]]
 edition = "2024"
 rust-version = "1.88"
-description = "An oxidized single and multiple CON file reader and writer with FFI bindings for ergonomic C/C++ usage. Implements CON spec v3."
+description = "An oxidized single and multiple CON file reader and writer with FFI bindings for ergonomic C/C++ usage. Implements CON spec v4."
 repository = "https://github.com/lode-org/readcon-core"
 homepage = "https://lode-org.github.io/readcon-core/"
 documentation = "https://docs.rs/readcon-core"

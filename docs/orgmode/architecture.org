@@ -113,11 +113,11 @@ Opaque handle pattern:
   =free_c_frame= -> =free_rkr_frame= -> =free_con_frame_iterator=.
 
 Version and spec constants:
-- =#define RKR_CON_SPEC_VERSION 2= :: Compile-time spec version for
+- =#define RKR_CON_SPEC_VERSION 4= :: Compile-time spec version for
   =#if= guards.
 - =rkr_con_spec_version()= :: Runtime library spec version query.
 - =rkr_library_version()= :: Returns library version string (e.g.
-  ="0.5.2"=). The pointer is static. Callers MUST NOT free it.
+  =@READCON_VERSION@=). The pointer is static. Callers MUST NOT free it.
 
 Per-frame metadata accessors:
 - =rkr_frame_spec_version(handle)= :: Returns the spec version stored
