@@ -112,6 +112,7 @@ fi
 assert_unpacked() {
     local tarpath="$1"
     local unpack
+    local leaf=".clib-unpack.tar.gz"
     unpack="$(scratch_dir)"
     # shellcheck disable=SC2064
     trap "rm -rf '$unpack'" RETURN
@@ -121,7 +122,15 @@ assert_unpacked() {
         return
     fi
 
-    if ! tar -xzf "$tarpath" -C "$unpack" 2>/dev/null; then
+    # GNU tar treats a D:/ or D:\ archive operand as host:path. Stage the
+    # archive inside the unpack directory under a name the archive does not
+    # use, then pass that relative name.
+    if ! (
+        cp -a "$tarpath" "$unpack/$leaf" &&
+        cd "$unpack" &&
+        tar -xzf "$leaf" &&
+        rm -f "$leaf"
+    ) 2>/dev/null; then
         die "$tarpath: not a gzip tarball"
         return
     fi

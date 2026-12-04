@@ -114,8 +114,11 @@ jobs:
             fi
           done
           test -n "$TAR"
-          tar -tzf "$TAR" | grep -E 'include/readcon-core\.h$'
-          if tar -tzf "$TAR" | grep -E '(^|/)cbindgen(\.toml)?$'; then
+          # GNU tar treats a D:/ or D:\ archive operand as host:path.
+          tar_dir="$(dirname "$TAR")"
+          tar_leaf="$(basename "$TAR")"
+          ( cd "$tar_dir" && tar -tzf "$tar_leaf" ) | grep -E 'include/readcon-core\.h$'
+          if ( cd "$tar_dir" && tar -tzf "$tar_leaf" ) | grep -E '(^|/)cbindgen(\.toml)?$'; then
             echo "cxx tarball must not ship cbindgen.toml or a cbindgen binary" >&2
             exit 1
           fi
