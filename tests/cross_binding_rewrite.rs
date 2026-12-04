@@ -340,7 +340,6 @@ fn binding_libraries() -> (PathBuf, PathBuf) {
 fn mpi_library() -> Option<PathBuf> {
     for tool in ["mpicxx", "mpifort", "mpirun", "mpicc"] {
         if !tool_runs(tool) {
-            eprintln!("skip MPI cross-binding rewrite: {tool} is not installed");
             return None;
         }
     }
@@ -379,7 +378,6 @@ fn mpi_library() -> Option<PathBuf> {
 fn accepted_corpus_rewrites_are_byte_identical() {
     for tool in ["cc", "gfortran", "julia", "python3", "nm"] {
         if !tool_runs(tool) {
-            eprintln!("skip cross-binding rewrite: {tool} is not installed");
             return;
         }
     }
