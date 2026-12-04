@@ -241,12 +241,18 @@ jobs:
       - name: Read a CON file with the installed free-threaded Python 3.13 wheel
         if: runner.os == 'Linux'
         run: |
-          docker run --rm -v "$PWD:/src:ro" \
-            quay.io/pypa/manylinux_2_28_${{ matrix.target }}:2025.10.10-1 bash -eu -c '
-              /opt/python/cp313-cp313t/bin/python -m venv /tmp/check
-              /tmp/check/bin/pip install --only-binary :all: numpy /src/dist/*-cp313-cp313t-*.whl
-              /tmp/check/bin/python -I -c "import sysconfig, readcon; assert sysconfig.get_config_var(\"Py_GIL_DISABLED\") == 1; assert len(readcon.read_con(\"/src/tests/fixtures/survey_frame.con\")) == 1"
-            '
+          docker run --rm -i -v "$PWD:/src:ro" \
+            quay.io/pypa/manylinux_2_28_${{ matrix.target }}:2025.10.10-1 bash -seu <<'CHECK'
+          /opt/python/cp313-cp313t/bin/python -m venv /tmp/check
+          /tmp/check/bin/pip install --only-binary :all: numpy /src/dist/*-cp313-cp313t-*.whl
+          /tmp/check/bin/python -I - <<'PYTHON'
+          import sysconfig
+          import readcon
+
+          assert sysconfig.get_config_var("Py_GIL_DISABLED") == 1
+          assert len(readcon.read_con("/src/tests/fixtures/survey_frame.con")) == 1
+          PYTHON
+          CHECK
 
       - name: Validate wheels
         if: matrix.target != 'aarch64' || runner.os != 'Linux'

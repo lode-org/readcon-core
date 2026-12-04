@@ -9,6 +9,7 @@ All notable changes to this project will be documented in this file. See [conven
 
 ### Bugfixes
 
+- Build Linux x86-64 and AArch64 wheels for free-threaded CPython 3.13 and exercise each installed wheel with a CON frame.
 - The readcon and readcon-chemfiles source distributions include the vendored
   metatensor-sys dependency so Cargo can resolve the package when installing
   from source.
