@@ -283,7 +283,7 @@ mod tests {
         assert_eq!(
             dir.path().parent(),
             Some(build.as_path()),
-            "convert scratch {} is in the system tempdir",
+            "convert scratch {} parent is not build/",
             dir.path().display()
         );
         assert!(xyz.is_file());
