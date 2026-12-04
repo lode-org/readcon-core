@@ -99,19 +99,30 @@ def test_lockstep_gate_catches_a_mismatched_real_manifest():
 
 
 def test_lockstep_gate_ignores_unrelated_conda_pins():
-    """A conda pin whose version digits equal VERSION is another package."""
+    """A conda pin whose version digits equal VERSION is another package.
+
+    The pin is synthetic rather than a real dependency (e.g. libintl) so
+    this test does not break the next time VERSION happens to drift from
+    that dependency's own version.
+    """
     gate = ROOT / "scripts" / "check_version_sot.sh"
     lock = ROOT / "pixi.lock"
+    original = lock.read_text(encoding="utf-8")
     version = read_version()
-    pin = "libintl " + version + " "
-    assert pin in lock.read_text(encoding="utf-8")
-    result = subprocess.run(
-        ["bash", str(gate)],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
+    lock.write_text(
+        original + "\n- libfoo " + version + " h0_0\n",
+        encoding="utf-8",
     )
+    try:
+        result = subprocess.run(
+            ["bash", str(gate)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        lock.write_text(original, encoding="utf-8")
     assert result.returncode == 0, result.stderr
     assert "pixi.lock" not in result.stdout + result.stderr
 
