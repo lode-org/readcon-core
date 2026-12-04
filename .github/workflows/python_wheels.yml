@@ -241,11 +241,12 @@ jobs:
       - name: Read a CON file with the installed free-threaded Python 3.13 wheel
         if: runner.os == 'Linux'
         run: |
-          docker run --rm -i -v "$PWD:/src:ro" \
+          mkdir -p "$RUNNER_TEMP/cp313t-check"
+          docker run --rm -i -v "$PWD:/src:ro" -v "$RUNNER_TEMP/cp313t-check:/runner-temp" \
             quay.io/pypa/manylinux_2_28_${{ matrix.target }}:2025.10.10-1 bash -seu <<'CHECK'
-          /opt/python/cp313-cp313t/bin/python -m venv /tmp/check
-          /tmp/check/bin/pip install --only-binary :all: numpy /src/dist/*-cp313-cp313t-*.whl
-          /tmp/check/bin/python -I - <<'PYTHON'
+          /opt/python/cp313-cp313t/bin/python -m venv /runner-temp/check
+          /runner-temp/check/bin/pip install --only-binary :all: numpy /src/dist/*-cp313-cp313t-*.whl
+          /runner-temp/check/bin/python -I - <<'PYTHON'
           import sysconfig
           import readcon
 
