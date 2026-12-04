@@ -8,10 +8,9 @@
 #
 # gtar, or a GNU tar, uses --sort=name. BSD tar rejects that flag, so the
 # member list is sorted here and passed with --files-from. Two runs on the
-# same tar produce the same bytes.
+# same tar produce the same bytes. The archive operand is a relative name:
+# GNU tar reads D:/... and D:\... as host:path.
 set -euo pipefail
-# shellcheck source=scripts/scratch.sh
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/scratch.sh"
 
 if [[ $# -ne 4 ]]; then
     echo "usage: $0 SOURCE_ROOT TAR_DIR ARCHIVE_NAME OUT_TGZ" >&2
@@ -94,11 +93,24 @@ elif is_gnu tar; then
     TAR_BIN="tar"
 fi
 
+# GNU tar parses an archive operand like D:/... or D:\... as host:path
+# ("Cannot connect to D: resolve failed"). --force-local is GNU-only;
+# bsdtar rejects it. cd and a relative -f name work for both.
+archive_leaf="$(basename "$tar_path")"
+run_tar() {
+    (
+        cd "$TAR_DIR" || exit 1
+        "$@"
+    )
+    if [[ "${TAR_DIR}/${archive_leaf}" != "$tar_path" ]]; then
+        mv -- "${TAR_DIR}/${archive_leaf}" "$tar_path"
+    fi
+}
+
 # --format=gnu stores mtime only. pax would also store atime and ctime,
 # which differ every run. --numeric-owner leaves uname and gname empty.
 if [[ -n "$TAR_BIN" ]]; then
     gnu_args=(
-        -C "$TAR_DIR"
         --format=gnu
         --sort=name
         --mtime="@${SOURCE_DATE_EPOCH}"
@@ -107,13 +119,15 @@ if [[ -n "$TAR_BIN" ]]; then
     if "$TAR_BIN" --help 2>&1 | grep -F -q -- '--no-xattrs'; then
         gnu_args+=(--no-xattrs)
     fi
-    "$TAR_BIN" "${gnu_args[@]}" -cf "$tar_path" "$ARCHIVE_NAME"
+    run_tar "$TAR_BIN" "${gnu_args[@]}" -cf "$archive_leaf" "$ARCHIVE_NAME"
 else
-    list="$(scratch_file)"
+    # The member list sits next to the archive, not under ARCHIVE_NAME,
+    # and its name is relative so it is not a D:\ path either.
+    list_leaf=".reproducible-tar-files"
     (
-        cd "$TAR_DIR"
+        cd "$TAR_DIR" || exit 1
         find "$ARCHIVE_NAME" -print | LC_ALL=C sort
-    ) > "$list"
+    ) > "${TAR_DIR}/${list_leaf}"
     # macOS bsdtar accepts --mtime. The libarchive build in some Linux
     # packages does not; the tree was stamped above either way.
     # gnutar format keeps long vendor paths and does not store atime/ctime.
@@ -128,43 +142,43 @@ else
         xattr_args=(--no-xattrs)
     fi
     if [[ ${#mtime_args[@]} -gt 0 && ${#xattr_args[@]} -gt 0 ]]; then
-        tar -C "$TAR_DIR" \
+        run_tar tar \
             --format gnutar \
             --no-recursion \
             "${mtime_args[@]}" \
             "${xattr_args[@]}" \
             --uid 0 --gid 0 \
             --uname root --gname root \
-            -cf "$tar_path" \
-            --files-from "$list"
+            -cf "$archive_leaf" \
+            --files-from "$list_leaf"
     elif [[ ${#mtime_args[@]} -gt 0 ]]; then
-        tar -C "$TAR_DIR" \
+        run_tar tar \
             --format gnutar \
             --no-recursion \
             "${mtime_args[@]}" \
             --uid 0 --gid 0 \
             --uname root --gname root \
-            -cf "$tar_path" \
-            --files-from "$list"
+            -cf "$archive_leaf" \
+            --files-from "$list_leaf"
     elif [[ ${#xattr_args[@]} -gt 0 ]]; then
-        tar -C "$TAR_DIR" \
+        run_tar tar \
             --format gnutar \
             --no-recursion \
             "${xattr_args[@]}" \
             --uid 0 --gid 0 \
             --uname root --gname root \
-            -cf "$tar_path" \
-            --files-from "$list"
+            -cf "$archive_leaf" \
+            --files-from "$list_leaf"
     else
-        tar -C "$TAR_DIR" \
+        run_tar tar \
             --format gnutar \
             --no-recursion \
             --uid 0 --gid 0 \
             --uname root --gname root \
-            -cf "$tar_path" \
-            --files-from "$list"
+            -cf "$archive_leaf" \
+            --files-from "$list_leaf"
     fi
-    rm -f "$list"
+    rm -f "${TAR_DIR}/${list_leaf}"
 fi
 
 gzip -n -9 "$tar_path"

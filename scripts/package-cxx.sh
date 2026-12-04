@@ -118,7 +118,16 @@ cargo package --no-verify --package readcon-core
 TARGET_DIR="${CARGO_TARGET_DIR:-$PACKAGE_ROOT/target}"
 CRATE_TAR="$(ls -1 "$TARGET_DIR"/package/readcon-core-"${VERSION}".crate)"
 mkdir -p "${TMP_DIR}/crate"
-tar -C "${TMP_DIR}/crate" -xf "$CRATE_TAR"
+# GNU tar treats a D:/ or D:\ archive operand as host:path. Copy the crate
+# next to the extract directory and pass relative names. bsdtar accepts
+# that form and rejects --force-local.
+crate_leaf="$(basename "$CRATE_TAR")"
+cp -a "$CRATE_TAR" "${TMP_DIR}/${crate_leaf}"
+(
+    cd "$TMP_DIR" || exit 1
+    tar -C crate -xf "$crate_leaf"
+)
+rm -f "${TMP_DIR}/${crate_leaf}"
 CRATE_DIR="$(find "${TMP_DIR}/crate" -mindepth 1 -maxdepth 1 -type d | head -1)"
 
 cp -a "${CRATE_DIR}/." "$DEST/"
