@@ -117,7 +117,7 @@ Version and spec constants:
   =#if= guards.
 - =rkr_con_spec_version()= :: Runtime library spec version query.
 - =rkr_library_version()= :: Returns library version string (e.g.
-  =@READCON_VERSION@=). The pointer is static. Callers MUST NOT free it.
+  ="@READCON_VERSION@"=). The pointer is static. Callers MUST NOT free it.
 
 Per-frame metadata accessors:
 - =rkr_frame_spec_version(handle)= :: Returns the spec version stored
