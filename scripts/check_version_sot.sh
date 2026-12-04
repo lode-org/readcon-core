@@ -198,8 +198,8 @@ allow_exact = {
     # Cargo writes the path dependency's version into this lockfile.
     # A lockfile that omits it is not a lockfile cargo will keep.
     "tests/minimage-link/Cargo.lock",
-    # The release-guard fixtures name the current package version on purpose.
-    "tests/python/test_check_release_artifacts.py",
+    # tests/python/test_check_release_artifacts.py is a fixture of fixed
+    # tags. It does not track VERSION, so it is not required to contain it.
 }
 # Measured campaigns keep the package version they were timed with.
 # A later release must not rewrite that field to VERSION.
@@ -242,6 +242,28 @@ for rel in sorted(recorded_results):
     named = json.loads(build_path.read_text(encoding="utf-8")).get("record")
     if isinstance(named, str):
         measured_campaigns.add(named)
+
+def readcon_core_package_entry(text: str, version: str) -> bool:
+    """True when text declares the readcon-core package at this version.
+
+    Another project's pin can use the same digits. A conda lock line for
+    libintl is not a readcon-core entry. The package name has to sit
+    on the entry: a Cargo package record, a quoted pin, an equality pin,
+    a conda explicit pin, or a hyphenated artifact name.
+    """
+    ver = re.escape(version)
+    brace = r"\{"
+    patterns = (
+        'name = "readcon-core"\nversion = "' + ver + '"',
+        r"readcon-core\s*=\s*(?:" + brace + r"\s*version\s*=\s*)?\"" + ver + '"',
+        r"(?<![A-Za-z0-9_.-])readcon-core\s*==\s*" + ver + r"(?![0-9A-Za-z])",
+        r"(?<![A-Za-z0-9_.-])readcon-core[ \t]+" + ver + r"(?![0-9A-Za-z])",
+        r"(?<![A-Za-z0-9_])readcon-core(?:-[A-Za-z][A-Za-z0-9]*)*-"
+        + ver
+        + r"(?![0-9A-Za-z])",
+    )
+    return any(re.search(pat, text) for pat in patterns)
+
 bad = []
 listed = subprocess.check_output(["git", "ls-files", "-z"])
 for raw in listed.split(b"\0"):
@@ -265,14 +287,11 @@ for raw in listed.split(b"\0"):
         data = path.read_text(encoding="utf-8")
     except (UnicodeDecodeError, OSError):
         continue
-    # A comparison pin such as ``trio>=0.22.0`` is not this package.
-    # A conda build string such as ``libpsl-0.23.1-hd9e3e90_1`` is not either.
-    # A conda upper bound can contain these digits followed by a letter.
-    # Require a version token boundary so that pin is not this package.
-    if re.search(
-        rf"(?<![0-9A-Za-z.>=<~^-]){re.escape(version)}(?![0-9A-Za-z.-])",
-        data,
-    ):
+    # Match a readcon-core package entry. A bare token equal to VERSION
+    # is not enough: pixi.lock pins unrelated conda packages at the same
+    # digits, and a comparison bound such as ``trio>=0.22.0`` is not this
+    # package either.
+    if readcon_core_package_entry(data, version):
         bad.append(rel)
 if bad:
     die("package version embedded outside the allowlist: " + ", ".join(bad))
