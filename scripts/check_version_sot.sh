@@ -249,7 +249,7 @@ def readcon_core_package_entry(text: str, version: str) -> bool:
     Another project's pin can use the same digits. A conda lock line for
     libintl is not a readcon-core entry. The package name has to sit
     on the entry: a Cargo package record (a cog-emitted ``version`` line
-    may sit behind a ``# [[[cog ...]]]`` comment), a quoted pin (plain or
+    may sit behind a leading ``#`` cog comment), a quoted pin (plain or
     an inline table with other keys before ``version``), an equality
     pin, a conda explicit pin, a hyphenated artifact name, or a
     ``[...dependencies.readcon-core]`` table with ``version`` on a

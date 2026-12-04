@@ -157,14 +157,17 @@ def test_lockstep_gate_reports_a_cog_commented_readcon_core_entry():
     lock = ROOT / "pixi.lock"
     original = lock.read_text(encoding="utf-8")
     version = read_version()
+    # Split markers so marker_files() does not treat this test as a cog file.
+    open_mark = "[" * 3
+    close_mark = "]" * 3
     lock.write_text(
         original
         + '\nname = "readcon-core"\n'
-        + '# [[[cog exec(open("scripts/cog_inline.py").read());'
-        + " emit(cog, 'version = \"{v}\"')]]]\n"
+        + f'# {open_mark}cog exec(open("scripts/cog_inline.py").read());'
+        + f" emit(cog, 'version = \"{{v}}\"'){close_mark}\n"
         + 'version = "'
         + version
-        + '"\n# [[[end]]]\n',
+        + f'"\n# {open_mark}end{close_mark}\n',
         encoding="utf-8",
     )
     try:
