@@ -66,7 +66,11 @@ jobs:
           args: --out dist
 
       - name: Validate sdist
-        run: pipx run twine check --strict dist/*
+        run: |
+          pipx run twine check --strict dist/*
+          mkdir "$RUNNER_TEMP/readcon-sdist"
+          tar xzf dist/*.tar.gz --strip-components=1 -C "$RUNNER_TEMP/readcon-sdist"
+          cargo metadata --format-version 1 --manifest-path "$RUNNER_TEMP/readcon-sdist/Cargo.toml" > /dev/null
 
       - uses: actions/upload-artifact@v6
         with:

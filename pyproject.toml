@@ -42,6 +42,7 @@ chemfiles = ["readcon-chemfiles==0.25.0"]
 # [[[end]]]
 
 [tool.maturin]
+include = [{ path = "third_party/metatensor-sys/**/*", format = "sdist" }]
 # `python` pulls `parallel` (Rayon multi-frame parse) via Cargo.toml.
 # `zstd` is on so a `.zst` path writes zstd in the default wheel.
 features = ["python", "zstd", "mimalloc-allocator"]
