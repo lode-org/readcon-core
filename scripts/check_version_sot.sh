@@ -44,6 +44,7 @@ org_pins=(
   docs/orgmode/getting-started.org
   docs/orgmode/bindings.org
   docs/orgmode/chemfiles-howto.org
+  docs/orgmode/howto.org
   docs/orgmode/architecture.org
 )
 for f in "${org_pins[@]}"; do

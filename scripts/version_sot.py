@@ -67,6 +67,7 @@ RENDERED_PINS = (
     "docs/source/getting-started.rst",
     "docs/source/bindings.rst",
     "docs/source/chemfiles-howto.rst",
+    "docs/source/howto.rst",
     "docs/source/chemfiles-tutorial.rst",
     "docs/source/architecture.rst",
 )
