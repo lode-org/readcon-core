@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file. See [conven
 
 <!-- towncrier release notes start -->
 
+## v0.25.1 - 2026-12-04
+
+### Bugfixes
+
+- The readcon and readcon-chemfiles source distributions include the vendored
+  metatensor-sys dependency so Cargo can resolve the package when installing
+  from source.
+
+
 ## v0.25.0 - 2026-12-03
 
 ### Breaking
@@ -2059,6 +2068,7 @@ All notable changes to this project will be documented in this file. See [conven
 - (**version**) v0.1.0 - (fd6972a) - *HaoZeke*
 
 <!-- [[[cog exec(open("scripts/cog_inline.py").read()); emit_changelog_links(cog)]]] -->
+[v0.25.1]: https://github.com/lode-org/readcon-core/compare/v0.25.0...v0.25.1
 [v0.25.0]: https://github.com/lode-org/readcon-core/compare/v0.23.2...v0.25.0
 [v0.23.2]: https://github.com/lode-org/readcon-core/compare/v0.23.1...v0.23.2
 [v0.23.1]: https://github.com/lode-org/readcon-core/compare/v0.23.0...v0.23.1

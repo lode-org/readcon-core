@@ -1727,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "readcon-core"
-version = "0.25.0"
+version = "0.25.1"
 dependencies = [
  "capnp",
  "capnp-rpc",
