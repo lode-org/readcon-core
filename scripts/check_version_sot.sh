@@ -268,8 +268,8 @@ def readcon_core_package_entry(text: str, version: str) -> bool:
         r"(?<![A-Za-z0-9_])readcon-core(?:-[A-Za-z][A-Za-z0-9]*)*-"
         + ver
         + r"(?![0-9A-Za-z])",
-        r"\[[^\n\[\]]*\bdependencies\.readcon-core\]\n"
-        r"(?:[^\n\[][^\n]*\n?)*?version\s*=\s*\""
+        r"(?m)^[ \t]*\[[^\n\[\]]*\bdependencies\.readcon-core\][ \t]*(?:#[^\n]*)?\n"
+        r"(?:(?![ \t]*\[)[^\n]*\n)*?[ \t]*version\s*=\s*\""
         + ver
         + r"\"",
     )

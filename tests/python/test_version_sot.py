@@ -236,6 +236,66 @@ def test_lockstep_gate_reports_a_dependencies_table_entry():
     assert "pixi.lock" in result.stdout + result.stderr
 
 
+def test_lockstep_gate_reports_a_dependencies_table_after_blank_line():
+    """Blank lines inside ``[dependencies.readcon-core]`` stay in the table."""
+    gate = ROOT / "scripts" / "check_version_sot.sh"
+    lock = ROOT / "pixi.lock"
+    original = lock.read_text(encoding="utf-8")
+    version = read_version()
+    lock.write_text(
+        original
+        + '\n[dependencies.readcon-core]\npath = "../.."\n\nversion = "'
+        + version
+        + '"\n',
+        encoding="utf-8",
+    )
+    try:
+        result = subprocess.run(
+            ["bash", str(gate)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        lock.write_text(original, encoding="utf-8")
+    assert result.returncode != 0, "gate missed version after blank line"
+    assert "pixi.lock" in result.stdout + result.stderr
+
+
+def test_lockstep_gate_does_not_backtrack_or_cross_tables():
+    """A path-only ``[dependencies.readcon-core]`` table without ``version``
+    must finish quickly and must not match ``version`` in a following table."""
+    gate = ROOT / "scripts" / "check_version_sot.sh"
+    lock = ROOT / "pixi.lock"
+    original = lock.read_text(encoding="utf-8")
+    version = read_version()
+    lock.write_text(
+        original
+        + "\n[dependencies.readcon-core]\n"
+        + 'path = "../../../../readcon-core"\n'
+        + "default-features = false\n"
+        + "  [dependencies.other]\n"
+        + 'version = "'
+        + version
+        + '"\n',
+        encoding="utf-8",
+    )
+    try:
+        result = subprocess.run(
+            ["bash", str(gate)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    finally:
+        lock.write_text(original, encoding="utf-8")
+    assert result.returncode == 0, result.stderr
+    assert "pixi.lock" not in result.stdout + result.stderr
+
+
 def test_recorded_result_version_must_match_its_source_commit():
     gate = ROOT / "scripts" / "check_version_sot.sh"
     record = ROOT / "bench" / "h2h" / "versions.json"
