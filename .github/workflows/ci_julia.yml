@@ -20,7 +20,7 @@ on:
       - 'resources/conformance/**'
       - '.github/workflows/ci_julia.yml'
   pull_request:
-    branches: [main]
+    branches: [develop, main]
     paths:
       - 'julia/**'
       - 'src/**'
