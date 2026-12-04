@@ -34,21 +34,55 @@ fn llvm_nm() -> PathBuf {
         .lines()
         .find_map(|line| line.strip_prefix("host: "))
         .expect("rustc host");
-    let path = PathBuf::from(String::from_utf8_lossy(&sysroot.stdout).trim())
+    PathBuf::from(String::from_utf8_lossy(&sysroot.stdout).trim())
         .join("lib/rustlib")
         .join(host)
-        .join("bin/llvm-nm");
-    assert!(
-        path.is_file(),
-        "missing {}; install llvm-tools-preview",
-        path.display()
-    );
-    path
+        .join("bin/llvm-nm")
 }
 
+fn env_truthy(var: &str) -> bool {
+    matches!(
+        std::env::var(var)
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+/// `llvm-nm` is the `llvm-tools-preview` rustup component. CI installs it
+/// and sets `CI`. `READCON_REQUIRE_TOOLS=1` is that same requirement.
+fn llvm_tools_required() -> bool {
+    env_truthy("CI") || env_truthy("READCON_REQUIRE_TOOLS")
+}
+
+/// The default rlib must not define a process allocator.
+///
+/// `llvm-nm` comes from the `llvm-tools-preview` rustup component.
+/// When `CI` or `READCON_REQUIRE_TOOLS` is set, a missing `llvm-nm`
+/// fails the test. Otherwise the test skips with a message.
 #[cfg(target_os = "linux")]
 #[test]
 fn default_rlib_defines_no_allocator_shim_or_mimalloc() {
+    let nm = llvm_nm();
+    if !nm.is_file() {
+        if llvm_tools_required() {
+            panic!(
+                "missing {}; install the llvm-tools-preview rustup component \
+                 (required when CI or READCON_REQUIRE_TOOLS is set)",
+                nm.display()
+            );
+        }
+        eprintln!(
+            "SKIP default_rlib_defines_no_allocator_shim_or_mimalloc: missing {}; \
+             install llvm-tools-preview. Set CI=true or READCON_REQUIRE_TOOLS=1 \
+             to fail instead of skipping",
+            nm.display()
+        );
+        return;
+    }
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let target = work_dir("rlib-system-alloc");
     let _ = std::fs::remove_dir_all(&target);
@@ -71,7 +105,7 @@ fn default_rlib_defines_no_allocator_shim_or_mimalloc() {
 
     let rlib = target.join("release").join("libreadcon_core.rlib");
     assert!(rlib.is_file(), "missing {}", rlib.display());
-    let output = Command::new(llvm_nm())
+    let output = Command::new(&nm)
         .args(["-A", "--defined-only"])
         .arg(&rlib)
         .output()

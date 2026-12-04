@@ -223,6 +223,31 @@ jobs:
             -e CARGO_HTTP_TIMEOUT=120
             -e CMAKE_POLICY_VERSION_MINIMUM=3.5
 
+      # The free-threaded Python 3.13 interpreter is present in this image
+      # on both native Linux architectures. Python 3.14t uses the main build.
+      - name: Build the free-threaded Python 3.13 wheel
+        if: runner.os == 'Linux' && hashFiles('dist/*-cp313-cp313t-*.whl') == ''
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          container: quay.io/pypa/manylinux_2_28_${{ matrix.target }}:2025.10.10-1
+          manylinux: '2_28'
+          args: --release --out dist --features ${{ matrix.features }} -i /opt/python/cp313-cp313t/bin/python
+          docker-options: >-
+            -e RUSTFLAGS
+            -e CARGO_ENCODED_RUSTFLAGS
+            -e CMAKE_POLICY_VERSION_MINIMUM=3.5
+
+      - name: Read a CON file with the installed free-threaded Python 3.13 wheel
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$PWD:/src:ro" \
+            quay.io/pypa/manylinux_2_28_${{ matrix.target }}:2025.10.10-1 bash -eu -c '
+              /opt/python/cp313-cp313t/bin/python -m venv /tmp/check
+              /tmp/check/bin/pip install --only-binary :all: numpy /src/dist/*-cp313-cp313t-*.whl
+              /tmp/check/bin/python -I -c "import sysconfig, readcon; assert sysconfig.get_config_var(\"Py_GIL_DISABLED\") == 1; assert len(readcon.read_con(\"/src/tests/fixtures/survey_frame.con\")) == 1"
+            '
+
       - name: Validate wheels
         if: matrix.target != 'aarch64' || runner.os != 'Linux'
         run: pipx run twine check --strict dist/*
