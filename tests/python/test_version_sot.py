@@ -150,6 +150,89 @@ def test_lockstep_gate_reports_a_stray_readcon_core_entry():
     assert "pixi.lock" in result.stdout + result.stderr
 
 
+def test_lockstep_gate_reports_a_cog_commented_readcon_core_entry():
+    """A cog comment between ``name`` and ``version`` (as in Cargo.toml and
+    pixi.toml) must not hide a stray readcon-core entry elsewhere."""
+    gate = ROOT / "scripts" / "check_version_sot.sh"
+    lock = ROOT / "pixi.lock"
+    original = lock.read_text(encoding="utf-8")
+    version = read_version()
+    lock.write_text(
+        original
+        + '\nname = "readcon-core"\n'
+        + '# [[[cog exec(open("scripts/cog_inline.py").read());'
+        + " emit(cog, 'version = \"{v}\"')]]]\n"
+        + 'version = "'
+        + version
+        + '"\n# [[[end]]]\n',
+        encoding="utf-8",
+    )
+    try:
+        result = subprocess.run(
+            ["bash", str(gate)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        lock.write_text(original, encoding="utf-8")
+    assert result.returncode != 0, "gate ignored a cog-commented readcon-core entry"
+    assert "pixi.lock" in result.stdout + result.stderr
+
+
+def test_lockstep_gate_reports_a_path_first_inline_pin():
+    """``version`` need not be the first key of an inline table pin."""
+    gate = ROOT / "scripts" / "check_version_sot.sh"
+    lock = ROOT / "pixi.lock"
+    original = lock.read_text(encoding="utf-8")
+    version = read_version()
+    lock.write_text(
+        original + '\nreadcon-core = { path = "../..", version = "' + version + '" }\n',
+        encoding="utf-8",
+    )
+    try:
+        result = subprocess.run(
+            ["bash", str(gate)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        lock.write_text(original, encoding="utf-8")
+    assert result.returncode != 0, "gate ignored a path-first inline pin"
+    assert "pixi.lock" in result.stdout + result.stderr
+
+
+def test_lockstep_gate_reports_a_dependencies_table_entry():
+    """A ``[dependencies.readcon-core]`` table with ``version`` on a later
+    line is still a readcon-core entry."""
+    gate = ROOT / "scripts" / "check_version_sot.sh"
+    lock = ROOT / "pixi.lock"
+    original = lock.read_text(encoding="utf-8")
+    version = read_version()
+    lock.write_text(
+        original
+        + '\n[dev-dependencies.readcon-core]\npath = "../.."\nversion = "'
+        + version
+        + '"\n',
+        encoding="utf-8",
+    )
+    try:
+        result = subprocess.run(
+            ["bash", str(gate)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        lock.write_text(original, encoding="utf-8")
+    assert result.returncode != 0, "gate ignored a dependencies.readcon-core table"
+    assert "pixi.lock" in result.stdout + result.stderr
+
+
 def test_recorded_result_version_must_match_its_source_commit():
     gate = ROOT / "scripts" / "check_version_sot.sh"
     record = ROOT / "bench" / "h2h" / "versions.json"
