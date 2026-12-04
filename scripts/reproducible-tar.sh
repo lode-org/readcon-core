@@ -102,9 +102,19 @@ run_tar() {
         cd "$TAR_DIR" || exit 1
         "$@"
     )
-    if [[ "${TAR_DIR}/${archive_leaf}" != "$tar_path" ]]; then
-        mv -- "${TAR_DIR}/${archive_leaf}" "$tar_path"
+    local packed="${TAR_DIR}/${archive_leaf}"
+    # A string match is the common case (TAR_DIR + leaf == tar_path).
+    # A trailing slash on TAR_DIR, a ./ segment, or /d/ vs D:/ on Git
+    # Bash can spell the same file two ways; -ef catches that by
+    # device and inode once both paths exist, so mv is never asked
+    # to move a file onto itself under a different name.
+    if [[ "$packed" == "$tar_path" ]]; then
+        return 0
     fi
+    if [[ -e "$tar_path" ]] && [[ "$packed" -ef "$tar_path" ]]; then
+        return 0
+    fi
+    mv -- "$packed" "$tar_path"
 }
 
 # --format=gnu stores mtime only. pax would also store atime and ctime,

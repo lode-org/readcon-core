@@ -392,6 +392,36 @@ class ReproducibleTarTest(unittest.TestCase):
             self.assertEqual(int.from_bytes(raw[4:8], "little"), 0)
 
 
+class ReproducibleTarSameFileGuardTest(unittest.TestCase):
+    """A trailing slash on TAR_DIR spells the packed path differently
+    from OUT even though both name the same file; the guard must not
+    hand that pair to mv (mv then refuses to move a file onto itself).
+    """
+
+    def test_trailing_slash_on_tar_dir_does_not_self_move(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp) / "pkg"
+            _fill(tree, "forward")
+            out = Path(tmp) / "pkg.tar.gz"
+            done = subprocess.run(
+                [
+                    "bash",
+                    str(TAR_SCRIPT),
+                    str(tmp),
+                    f"{tmp}/",
+                    tree.name,
+                    str(out),
+                ],
+                cwd=ROOT,
+                env={**os.environ, "SOURCE_DATE_EPOCH": "1794454673"},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertTrue(out.is_file())
+
+
 class CxxArchiveStabilityTest(unittest.TestCase):
     def test_slim_archive_ignores_directory_and_tag(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
