@@ -280,8 +280,9 @@ mod tests {
             "convert scratch {} is outside build/",
             dir.path().display()
         );
-        assert!(
-            !dir.path().starts_with(&system),
+        assert_eq!(
+            dir.path().parent(),
+            Some(build.as_path()),
             "convert scratch {} is in the system tempdir",
             dir.path().display()
         );
