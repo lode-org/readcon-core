@@ -124,16 +124,20 @@ assert_unpacked() {
 
     # GNU tar treats a D:/ or D:\ archive operand as host:path. Stage the
     # archive inside the unpack directory under a name the archive does not
-    # use, then pass that relative name.
-    if ! (
-        cp -a "$tarpath" "$unpack/$leaf" &&
-        cd "$unpack" &&
-        tar -xzf "$leaf" &&
-        rm -f "$leaf"
-    ) 2>/dev/null; then
-        die "$tarpath: not a gzip tarball"
+    # use, then pass that relative name. The two steps are checked apart so
+    # a staging failure (disk full, permissions) is never reported as the
+    # tarball not being gzip.
+    local stage_err
+    if ! stage_err="$(cp -a "$tarpath" "$unpack/$leaf" 2>&1)"; then
+        die "$tarpath: failed to stage for unpack: $stage_err"
         return
     fi
+    local unpack_err
+    if ! unpack_err="$(cd "$unpack" && tar -xzf "$leaf" 2>&1)"; then
+        die "$tarpath: not a gzip tarball ($unpack_err)"
+        return
+    fi
+    rm -f "$unpack/$leaf"
     local root
     root="$(find "$unpack" -mindepth 1 -maxdepth 1 -type d | head -1)"
     if [[ -z "$root" ]]; then
