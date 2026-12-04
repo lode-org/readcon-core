@@ -4,6 +4,8 @@
 //! declared in `include/readcon-core.h` (plus `rkr_block_range` from
 //! `include/readcon-core-mpi.h`).
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -54,19 +56,6 @@ fn require_external_tools() -> bool {
     env_truthy("CI") || env_truthy("READCON_REQUIRE_TOOLS")
 }
 
-/// Show a skip reason in a default `cargo test` run.
-///
-/// libtest captures `eprintln!` and drops that buffer when the test
-/// passes. There is no stable way to mark a test ignored after it has
-/// started, and a missing tool must still panic when `CI` or
-/// `READCON_REQUIRE_TOOLS` is set. `std::io::stderr` is outside that
-/// capture, so the line is visible without `--nocapture`.
-#[cfg(unix)]
-fn report_skip(message: &str) {
-    use std::io::Write;
-    let _ = writeln!(std::io::stderr(), "{message}");
-}
-
 #[cfg(unix)]
 fn check_or_require_tool(tool: &str, row: &str) -> bool {
     if tool_available(tool) {
@@ -78,7 +67,7 @@ fn check_or_require_tool(tool: &str, row: &str) -> bool {
              (CI or READCON_REQUIRE_TOOLS is set)"
         );
     }
-    report_skip(&format!(
+    common::report_skip(&format!(
         "SKIP capi_symbol_gate row `{row}`: `{tool}` not found on PATH \
          (set CI=true or READCON_REQUIRE_TOOLS=1 to fail instead of skipping)"
     ));

@@ -1,20 +1,9 @@
 //! A default Rust dependency must not install an allocator in its consumer.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-/// Show a skip reason in a default `cargo test` run.
-///
-/// libtest captures `eprintln!` and drops that buffer when the test
-/// passes. There is no stable way to mark a test ignored after it has
-/// started, and a missing `llvm-nm` must still panic when `CI` or
-/// `READCON_REQUIRE_TOOLS` is set. `std::io::stderr` is outside that
-/// capture, so the line is visible without `--nocapture`.
-#[cfg(target_os = "linux")]
-fn report_skip(message: &str) {
-    use std::io::Write;
-    let _ = writeln!(std::io::stderr(), "{message}");
-}
 
 fn work_dir(name: &str) -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -88,7 +77,7 @@ fn default_rlib_defines_no_allocator_shim_or_mimalloc() {
                 nm.display()
             );
         }
-        report_skip(&format!(
+        common::report_skip(&format!(
             "SKIP default_rlib_defines_no_allocator_shim_or_mimalloc: missing {}; \
              install llvm-tools-preview. Set CI=true or READCON_REQUIRE_TOOLS=1 \
              to fail instead of skipping",
