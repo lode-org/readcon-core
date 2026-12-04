@@ -225,14 +225,21 @@ if [[ -n "$PREFIX" ]]; then
         exit 1
     }
 else
+    # The static archive is a second cargo build so it can drop the shared
+    # library's allocator opt-in. It must not use scratch_dir. Chemfiles
+    # records the build directory in the object files, and a fresh scratch
+    # path (`d.<pid>.<random>`) made every Linux x86_64 and aarch64 tarball
+    # differ. macOS links the prebuilt chemfiles and never recorded that
+    # path. This directory is under the crate, so both runs use one path.
+    STATIC_TARGET_DIR="$ROOT_DIR/target/clib-static"
     if [[ "$TARGET" == "$HOST" ]]; then
         LIB_DIR="$ROOT_DIR/target/release"
         CARGO_TARGET_ARGS=()
-        STATIC_LIB_DIR="$TMP_DIR/cargo-static/release"
+        STATIC_LIB_DIR="$STATIC_TARGET_DIR/release"
     else
         LIB_DIR="$ROOT_DIR/target/${TARGET}/release"
         CARGO_TARGET_ARGS=(--target "$TARGET")
-        STATIC_LIB_DIR="$TMP_DIR/cargo-static/${TARGET}/release"
+        STATIC_LIB_DIR="$STATIC_TARGET_DIR/${TARGET}/release"
     fi
 
     if [[ "$NO_BUILD" -eq 0 ]]; then
@@ -269,7 +276,7 @@ else
             static_feature_csv="$(IFS=,; echo "${static_features[*]}")"
             cargo rustc --release --locked --package readcon-core \
                 ${CARGO_TARGET_ARGS[@]+"${CARGO_TARGET_ARGS[@]}"} \
-                --target-dir "$TMP_DIR/cargo-static" \
+                --target-dir "$STATIC_TARGET_DIR" \
                 --features "$static_feature_csv" --lib -- --crate-type=staticlib
             if [[ "$TARGET" != *windows* ]]; then
                 cp -a "$STATIC_LIB_DIR/libreadcon_core.a" "$LIB_DIR/libreadcon_core.a"
