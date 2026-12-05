@@ -76,6 +76,9 @@ extern "C" int rc_chemfiles_scan(
 
 // One slice of a frame. `sym_of` is local to the slice (length end-begin).
 // Callers merge the small kind tables. Same rejection rules as the full scan.
+// `canonical_mass[k]` is 1 when an atom with name == type and a positive
+// mass set kind k's mass. The slice mass then replaces any earlier one, as
+// in the full scan; otherwise it only fills a mass still at 1.0.
 extern "C" int rc_chemfiles_classify_range(
     chemfiles::Frame* frame,
     uint64_t begin,
@@ -83,14 +86,15 @@ extern "C" int rc_chemfiles_classify_range(
     uint32_t* sym_of,
     char names[][kNameCap],
     double* masses,
+    uint8_t* canonical_mass,
     uint32_t max_kinds,
     uint32_t* n_kinds,
     uint32_t* any_extra,
     uint32_t* any_props
 ) {
     if (frame == nullptr || sym_of == nullptr || names == nullptr || masses == nullptr
-        || n_kinds == nullptr || any_extra == nullptr || any_props == nullptr || begin > end
-        || end > frame->size()) {
+        || canonical_mass == nullptr || n_kinds == nullptr || any_extra == nullptr
+        || any_props == nullptr || begin > end || end > frame->size()) {
         return 1;
     }
     *n_kinds = 0;
@@ -120,12 +124,16 @@ extern "C" int rc_chemfiles_classify_range(
                 return 3;
             }
             masses[kinds] = 1.0;
+            canonical_mass[kinds] = 0;
             kinds += 1;
         }
         const bool canonical = name == type_name;
         const double mass = atom.mass();
         if (mass > 0.0 && (masses[kind] == 1.0 || canonical)) {
             masses[kind] = mass;
+        }
+        if (mass > 0.0 && canonical) {
+            canonical_mass[kind] = 1;
         }
         sym_of[index - begin] = kind;
     }
