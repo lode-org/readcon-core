@@ -49,9 +49,12 @@ echo "==> docs (orgbld + sphinx) and lychee"
 pixi r -e docs docbld
 pixi r -e docs linkcheck
 
-echo "==> pin the cxx wrap from the reproducible slim tarball"
-# One build writes the digest, the wrap, and the docs. The vendor
-# archive is not this pin. cxx_tarball.yml refuses a different upload.
+echo "==> pin the cxx wrap"
+# The pin is the sha256 of readcon-core-cxx-$VER.tar.gz for the version
+# in Cargo.toml. When that release asset exists, the script hashes it
+# and checks the published .sha256 sidecar. When the asset is not
+# published yet, the script hashes the local slim archive. The vendor
+# archive is not this pin. The upload refuses a different digest.
 bash scripts/record-cxx-wrap.sh
 
 echo "==> C/C++ distribution gate (no cbindgen required)"

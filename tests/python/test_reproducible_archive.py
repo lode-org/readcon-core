@@ -7,6 +7,8 @@ another user. macOS tar is bsdtar and rejects GNU --sort=name.
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import os
 import shutil
 import stat
@@ -450,13 +452,122 @@ class CxxArchiveStabilityTest(unittest.TestCase):
                 self.assertEqual(_slim_sha(bare, bare_out), pin)
 
 
+_FAKE_CURL = """#!/usr/bin/env python3
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if "-o" not in args:
+    sys.stderr.write("fake curl: missing -o\\n")
+    sys.exit(2)
+dest = Path(args[args.index("-o") + 1])
+url = args[-1]
+if os.environ.get("CXX_WRAP_CURL_MODE", "missing") == "missing":
+    dest.write_bytes(b"")
+    sys.stdout.write("404")
+    sys.exit(0)
+src = Path(os.environ["CXX_WRAP_CURL_FIXTURE"]) / url.rsplit("/", 1)[-1]
+if not src.is_file():
+    dest.write_bytes(b"")
+    sys.stdout.write("404")
+    sys.exit(0)
+dest.write_bytes(src.read_bytes())
+sys.stdout.write("200")
+"""
+
+_STUB_SHA = "ab" * 32
+
+
+def _curl_env(tmp: Path, mode: str, fixture: Path | None = None) -> dict[str, str]:
+    """Point curl at a local stand-in so the pin scripts do not use the network."""
+    bindir = tmp / "bin"
+    bindir.mkdir(exist_ok=True)
+    curl = bindir / "curl"
+    curl.write_text(_FAKE_CURL, encoding="utf-8")
+    curl.chmod(0o755)
+    env = {
+        "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
+        "CXX_WRAP_CURL_MODE": mode,
+    }
+    if fixture is not None:
+        env["CXX_WRAP_CURL_FIXTURE"] = str(fixture)
+    return env
+
+
+def _write_fixture(directory: Path, version: str, sidecar: str | None = None) -> str:
+    directory.mkdir(parents=True, exist_ok=True)
+    payload = gzip.compress(b"readcon-core cxx fixture\n")
+    name = f"readcon-core-cxx-{version}.tar.gz"
+    (directory / name).write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+    text = digest if sidecar is None else sidecar
+    (directory / f"{name}.sha256").write_text(text + "\n", encoding="utf-8")
+    return digest
+
+
+def _replace_package(repo: Path, body: str) -> None:
+    script = repo / "scripts" / "package-cxx.sh"
+    script.write_text(body, encoding="utf-8")
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+
+
+def _stub_package(repo: Path, sha: str) -> None:
+    _replace_package(
+        repo,
+        """#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n "${CXX_WRAP_EPOCH_SEEN:-}" ]]; then
+  printf '%s\\n' "${SOURCE_DATE_EPOCH:-}" > "$CXX_WRAP_EPOCH_SEEN"
+fi
+ver="$(tr -d '[:space:]' < VERSION)"
+mkdir -p "$1"
+printf '%s\\n' "__SHA__" > "$1/readcon-core-cxx-${ver}.tar.gz.sha256"
+""".replace("__SHA__", sha),
+    )
+
+
+def _bomb_package(repo: Path) -> None:
+    _replace_package(
+        repo,
+        """#!/usr/bin/env bash
+if [[ -n "${CXX_WRAP_PACKAGE_MARKER:-}" ]]; then
+  printf 'called\\n' > "$CXX_WRAP_PACKAGE_MARKER"
+fi
+exit 99
+""",
+    )
+
+
+def _pin_text(repo: Path) -> str:
+    return (repo / "packaging" / "wrapdb" / "readcon-core.sha256").read_text(
+        encoding="utf-8"
+    )
+
+
+def _epoch_text(repo: Path) -> str:
+    return (repo / "packaging" / "wrapdb" / "source-date-epoch").read_text(
+        encoding="utf-8"
+    )
+
+
 class CallerEpochTest(unittest.TestCase):
     def test_a_caller_epoch_does_not_move_the_recorded_pin(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp) / "repo"
+            root = Path(tmp)
+            repo = root / "repo"
             _shared_clone(repo)
-            first = _repo_script(repo, "record-cxx-wrap.sh", None)
-            self.assertEqual(first.returncode, 0, first.stderr)
+            seen = root / "epoch-seen"
+            _stub_package(repo, _STUB_SHA)
+            env = _curl_env(root, "missing")
+            env["CXX_WRAP_EPOCH_SEEN"] = str(seen)
+            first = _repo_script(repo, "record-cxx-wrap.sh", None, env)
+            self.assertEqual(first.returncode, 0, first.stderr + first.stdout)
+            self.assertIn("hashing the local archive", first.stderr)
+            pin = _pin_text(repo)
+            epoch = _epoch_text(repo)
+            self.assertEqual(pin.strip(), _STUB_SHA)
+            self.assertEqual(seen.read_text(encoding="utf-8").strip(), epoch.strip())
             _git(
                 repo,
                 "-c",
@@ -465,36 +576,24 @@ class CallerEpochTest(unittest.TestCase):
                 "user.email=test@example.com",
                 "-c",
                 "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgsign=false",
                 "commit",
                 "--quiet",
                 "--allow-empty",
                 "-am",
                 "record the pin",
             )
-            pin = (repo / "packaging" / "wrapdb" / "readcon-core.sha256").read_text(
-                encoding="utf-8"
-            )
-            epoch = (repo / "packaging" / "wrapdb" / "source-date-epoch").read_text(
-                encoding="utf-8"
-            )
-            second = _repo_script(repo, "record-cxx-wrap.sh", "123")
-            self.assertEqual(second.returncode, 0, second.stderr)
-            self.assertEqual(
-                (repo / "packaging" / "wrapdb" / "readcon-core.sha256").read_text(
-                    encoding="utf-8"
-                ),
-                pin,
-            )
-            self.assertEqual(
-                (repo / "packaging" / "wrapdb" / "source-date-epoch").read_text(
-                    encoding="utf-8"
-                ),
-                epoch,
-            )
+            seen.write_text("", encoding="utf-8")
+            second = _repo_script(repo, "record-cxx-wrap.sh", "123", env)
+            self.assertEqual(second.returncode, 0, second.stderr + second.stdout)
+            self.assertEqual(_pin_text(repo), pin)
+            self.assertEqual(_epoch_text(repo), epoch)
             self.assertIn(
                 f"ignoring SOURCE_DATE_EPOCH=123; using the committed epoch {epoch.strip()}",
                 second.stderr,
             )
+            self.assertEqual(seen.read_text(encoding="utf-8").strip(), epoch.strip())
             status = subprocess.run(
                 [
                     "git",
@@ -509,13 +608,86 @@ class CallerEpochTest(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(status.stdout, "")
-            check = _repo_script(repo, "check_cxx_wrap_pin.sh", "123")
-            self.assertEqual(check.returncode, 0, check.stderr)
+            seen.write_text("", encoding="utf-8")
+            check = _repo_script(repo, "check_cxx_wrap_pin.sh", "123", env)
+            self.assertEqual(check.returncode, 0, check.stderr + check.stdout)
             self.assertIn("matches the packaged tree", check.stdout)
+            self.assertIn("is not published", check.stderr)
+            self.assertEqual(seen.read_text(encoding="utf-8").strip(), epoch.strip())
+            other = "cd" * 32
+            (repo / "packaging" / "wrapdb" / "readcon-core.sha256").write_text(
+                other + "\n", encoding="utf-8"
+            )
+            wrap = repo / "packaging" / "wrapdb" / "readcon-core.wrap"
+            wrap.write_text(
+                wrap.read_text(encoding="utf-8").replace(_STUB_SHA, other),
+                encoding="utf-8",
+            )
+            mismatch = _repo_script(repo, "check_cxx_wrap_pin.sh", None, env)
+            self.assertEqual(mismatch.returncode, 1, mismatch.stdout)
+            self.assertIn("does not match the packaged tree", mismatch.stderr)
+
+    def test_strict_check_uses_the_published_asset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            _shared_clone(repo)
+            version = (repo / "VERSION").read_text(encoding="utf-8").strip()
+            digest = _write_fixture(root / "fixture", version)
+            marker = root / "packaged"
+            _bomb_package(repo)
+            env = _curl_env(root, "published", root / "fixture")
+            env["CXX_WRAP_PACKAGE_MARKER"] = str(marker)
+            before_epoch = _epoch_text(repo)
+            done = _repo_script(repo, "record-cxx-wrap.sh", "123", env)
+            self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+            self.assertIn(f"sha256:{digest} (published)", done.stdout)
+            self.assertFalse(marker.exists())
+            self.assertEqual(_pin_text(repo).strip(), digest)
+            self.assertEqual(_epoch_text(repo), before_epoch)
+            check = _repo_script(repo, "check_cxx_wrap_pin.sh", None, env)
+            self.assertEqual(check.returncode, 0, check.stderr + check.stdout)
+            self.assertIn("matches the published asset", check.stdout)
+            self.assertFalse(marker.exists())
+            other = "cd" * 32
+            (repo / "packaging" / "wrapdb" / "readcon-core.sha256").write_text(
+                other + "\n", encoding="utf-8"
+            )
+            wrap = repo / "packaging" / "wrapdb" / "readcon-core.wrap"
+            wrap.write_text(
+                wrap.read_text(encoding="utf-8").replace(digest, other),
+                encoding="utf-8",
+            )
+            bad = _repo_script(repo, "check_cxx_wrap_pin.sh", None, env)
+            self.assertEqual(bad.returncode, 1, bad.stdout)
+            self.assertIn("does not match the published asset", bad.stderr)
+            self.assertFalse(marker.exists())
+
+    def test_published_sidecar_mismatch_does_not_record_a_pin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            _shared_clone(repo)
+            version = (repo / "VERSION").read_text(encoding="utf-8").strip()
+            digest = _write_fixture(root / "fixture", version, sidecar="0" * 64)
+            marker = root / "packaged"
+            _bomb_package(repo)
+            env = _curl_env(root, "published", root / "fixture")
+            env["CXX_WRAP_PACKAGE_MARKER"] = str(marker)
+            before = _pin_text(repo)
+            done = _repo_script(repo, "record-cxx-wrap.sh", None, env)
+            self.assertNotEqual(done.returncode, 0, done.stdout)
+            self.assertIn("asset is", done.stderr)
+            self.assertIn(digest, done.stderr)
+            self.assertEqual(_pin_text(repo), before)
+            self.assertFalse(marker.exists())
 
 
 def _repo_script(
-    repo: Path, script: str, epoch: str | None
+    repo: Path,
+    script: str,
+    epoch: str | None,
+    extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a script of the clone from its root, with SOURCE_DATE_EPOCH set to epoch or unset."""
     env = os.environ.copy()
@@ -524,6 +696,8 @@ def _repo_script(
     env.pop("SOURCE_DATE_EPOCH", None)
     if epoch is not None:
         env["SOURCE_DATE_EPOCH"] = epoch
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
         ["bash", str(repo / "scripts" / script)],
         cwd=repo,

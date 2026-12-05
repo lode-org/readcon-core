@@ -12,14 +12,18 @@ shipped headers, so wrapdb does **not** need a `packagefiles/` meson patch.
 From the repository root, after the version bump:
 
 ```bash
-# Slim archive only. The vendor tarball is a different file and must
-# not be copied into this pin. The script builds once, then writes
-# packaging/wrapdb/readcon-core.sha256, the wrap, and the doc snippets.
+# The pin is the sha256 of readcon-core-cxx-$VERSION.tar.gz for the
+# version in Cargo.toml. When that release asset exists, the script
+# hashes it and checks the published .sha256 sidecar. When the asset
+# is not published yet, the script hashes the local slim archive.
+# The vendor tarball must not supply this pin.
 scripts/record-cxx-wrap.sh
 ```
 
-`scripts/release-prep.sh` runs that step. The cxx release job builds the
-same way and refuses to upload a digest that is not the pin.
+`scripts/release-prep.sh` runs that step before the tag exists, so the
+pin is the local slim archive. The cxx release job uploads that archive
+and refuses a different digest. After the asset is published, a later
+run keeps the published digest.
 
 Attach the tarball to the GitHub Release for `v$VERSION` so `source_url` resolves.
 
