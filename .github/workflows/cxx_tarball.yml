@@ -99,7 +99,7 @@ jobs:
           cp "build-cxx/vendor/readcon-core-cxx-${ver}-vendor.tar.gz.sha256" dist-cxx/
           ls -lh dist-cxx build-cxx/slim build-cxx/vendor
 
-      # Tag push: the packed checkout's readcon-core.sha256 is the only pin.
+      # Tag push: the packed checkout's wrap source_hash is the only pin.
       # workflow_dispatch packs that tag from a newer workflow ref. The
       # script next to the uploader may accept that ref's pin when both
       # trees name the same VERSION and the pin is the archive just built.
