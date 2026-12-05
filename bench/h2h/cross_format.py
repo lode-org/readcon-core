@@ -419,8 +419,10 @@ def serial_threads() -> None:
         "OMP_NUM_THREADS",
         "OPENBLAS_NUM_THREADS",
         "MKL_NUM_THREADS",
+        "BLIS_NUM_THREADS",
         "NUMEXPR_NUM_THREADS",
         "VECLIB_MAXIMUM_THREADS",
+        "OVITO_THREAD_COUNT",
     ):
         os.environ[key] = "1"
 
@@ -1954,7 +1956,7 @@ def write_clock(arm_id: str) -> str:
     if arm_id in ("readcon-con-gz", "readcon-con-zst"):
         return (
             "write_con of frames loaded before the clock, one thread, "
-            "including compression"
+            "one stream, including compression"
         )
     if arm_id == "readcon-chemfiles":
         return "write_con of chemfiles frames loaded before the clock, one thread"
@@ -3077,6 +3079,13 @@ def worker_main() -> None:
 
         threads = job.get("n_threads", 1)
         decode_threads = job.get("decode_threads")
+        parallel = (threads is not None and threads >= 2) or (
+            decode_threads is not None and decode_threads >= 2
+        )
+        if parallel:
+            os.environ.pop("RAYON_NUM_THREADS", None)
+        else:
+            os.environ["RAYON_NUM_THREADS"] = "1"
 
         def once(path=path, arm=arm, threads=threads, decode_threads=decode_threads):
             got = read_arm(
@@ -3102,6 +3111,7 @@ def worker_main() -> None:
         result_line(time.perf_counter() - started, checksum=checksum)
         return
     else:
+        os.environ["RAYON_NUM_THREADS"] = "1"
         spec = load_spec(job["spec"])
         dest = Path(job["dest"])
         arm = job["arm"]
@@ -3199,11 +3209,15 @@ def worker_main() -> None:
                 import readcon
 
                 dest.unlink(missing_ok=True)
+                write_kwargs = (
+                    {"compression_members": 1} if compression is not None else {}
+                )
                 readcon.write_con(
                     os.fspath(dest),
                     con_frames,
                     compression=compression,
                     n_threads=1,
+                    **write_kwargs,
                 )
             else:
                 _timed_write(arm, spec, dest)
@@ -3216,12 +3230,11 @@ def worker_main() -> None:
     started = time.perf_counter()
     once()
     elapsed = time.perf_counter() - started
+    write_rss = peak_rss_bytes()
     # The read-back is not part of the write sample.
     if "n_atoms" in job:
         expect_written_roundtrip(arm, dest, int(job["n_atoms"]), int(job["n_frames"]))
-    extra = {}
-    if child_rss[0]:
-        extra["rss_bytes"] = max(peak_rss_bytes(), child_rss[0])
+    extra = {"rss_bytes": max(write_rss, child_rss[0]) if child_rss[0] else write_rss}
     result_line(elapsed, **extra)
 
 
