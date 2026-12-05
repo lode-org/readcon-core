@@ -14,8 +14,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 VER="${1:?usage: bump-version.sh X.Y.Z}"
 
-python3 -c 'import sys; sys.path.insert(0, "scripts"); from version_sot import accept_version; accept_version(sys.argv[1])' "$VER"
 OLD="$(python3 -c 'import sys; sys.path.insert(0, "scripts"); from version_sot import read_version; print(read_version(), end="")')"
+# Version shape, changelog, every Cargo.lock entry, and every wrap pin
+# are checked before VERSION or any pin is written.
+python3 -c 'import sys; sys.path.insert(0, "scripts"); from version_sot import validate_version_pins; validate_version_pins(sys.argv[1], sys.argv[2])' "$OLD" "$VER"
 
 printf '%s\n' "$VER" > VERSION
 python3 -c 'import sys; sys.path.insert(0, "scripts"); from version_sot import refresh_rendered_pins; refresh_rendered_pins(sys.argv[1], sys.argv[2])' "$OLD" "$VER"
@@ -49,27 +51,14 @@ replacement = f"## v{version} - {datetime.date.today().isoformat()}\n"
 path.write_text(text.replace(heading, replacement, 1), encoding="utf-8")
 PY
 fi
-# stamp-version does not retarget packaging/wrapdb/readcon-core.wrap.
-# That URL stays on the previous archive until record-cxx-wrap.sh has a digest.
+# stamp-version restamps cogapp copies. It does not edit lockfiles or
+# Meson wraps. rewrite_version_pins does: every Cargo.lock readcon-core
+# entry, and the version and revision fields of every wrap that pins
+# readcon-core, including subprojects/*.wrap. source_hash becomes the
+# literal unrecorded. record-cxx-wrap.sh writes a digest only after it
+# has hashed the archive.
 bash "$ROOT/scripts/stamp-version.sh"
 
-python3 - "$VER" <<'PY'
-import re
-import sys
-from pathlib import Path
-
-version = sys.argv[1]
-for path in (Path("Cargo.lock"), Path("fuzz/Cargo.lock")):
-    text = path.read_text(encoding="utf-8")
-    updated, count = re.subn(
-        r'(name = "readcon-core"\nversion = ")[^"]+(")',
-        rf"\g<1>{version}\2",
-        text,
-        count=1,
-    )
-    if count != 1:
-        raise SystemExit(f"{path} is missing the readcon-core package entry")
-    path.write_text(updated, encoding="utf-8")
-PY
+python3 -c 'import sys; sys.path.insert(0, "scripts"); from version_sot import rewrite_version_pins; rewrite_version_pins(sys.argv[1], sys.argv[2])' "$OLD" "$VER"
 
 echo "bump-version: VERSION is ${VER}"

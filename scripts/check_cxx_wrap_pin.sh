@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 # Compare the recorded cxx wrap pin with the tarball for this version.
 #
-# The pin is the sha256 of readcon-core-cxx-$VERSION.tar.gz for the
-# version in Cargo.toml. When that release asset exists, this check
-# hashes the published bytes and requires the .sha256 sidecar to match.
-# A local archive that differs is expected once the tree moves past the
-# tag, and --strict does not fail for that.
+# The pin is every readcon-core wrap source_hash. When that release
+# asset exists, this check hashes those published bytes. A local archive
+# of a later commit is a different file, and this check does not require
+# it to match the published pin.
 #
-# When the asset is not published yet, this check packages the tree with
+# When no release asset is published, this check packages the tree with
 # scripts/package-cxx.sh. It keeps the saved source-date-epoch. --fresh
 # would replace that epoch with the v$VERSION tag date and reject a pin
 # that is already current. A SOURCE_DATE_EPOCH from the caller is ignored
@@ -44,7 +43,7 @@ finish_mismatch() {
     local got="$3"
     local prefix="ERROR"
     if [[ "$mode" == "--pull-request" ]]; then
-        echo "::warning file=packaging/wrapdb/readcon-core.sha256::${message}"
+        echo "::warning file=packaging/wrapdb/readcon-core.wrap::${message}"
         prefix="WARNING"
     fi
     cat >&2 <<EOF
@@ -58,21 +57,16 @@ EOF
     exit 1
 }
 
-recorded="$(tr -d '[:space:]' < packaging/wrapdb/readcon-core.sha256)"
-wrap_hash="$(
-    sed -n 's/^source_hash[[:space:]]*=[[:space:]]*//p' packaging/wrapdb/readcon-core.wrap \
-        | head -1
-)"
-wrap_hash="${wrap_hash#sha256:}"
+recorded="$(
+    python3 - <<'PY'
+import sys
 
-if [[ ! "$recorded" =~ ^[0-9a-f]{64}$ ]]; then
-    structural_error \
-        "recorded cxx pin '${recorded}' is not a 64-character sha256"
-fi
-if [[ "$wrap_hash" != "$recorded" ]]; then
-    structural_error \
-        "wrap hash ${wrap_hash} and sidecar ${recorded} disagree"
-fi
+sys.path.insert(0, "scripts")
+from version_sot import recorded_wrap_digest
+
+sys.stdout.write(recorded_wrap_digest())
+PY
+)"
 
 ver="$(cxx_wrap_version)"
 archive="readcon-core-cxx-${ver}.tar.gz"
@@ -113,7 +107,7 @@ fi
 
 message="cxx wrap pin does not match the packaged tree"
 if [[ "$mode" == "--pull-request" ]]; then
-    echo "::warning file=packaging/wrapdb/readcon-core.sha256::${message}"
+    echo "::warning file=packaging/wrapdb/readcon-core.wrap::${message}"
     prefix="WARNING"
 else
     prefix="ERROR"
