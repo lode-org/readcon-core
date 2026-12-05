@@ -1280,6 +1280,18 @@ fn inflate_unknown(
     Ok(out)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static DEFLATE_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Member encode workers [`encode_parts`] started on this thread since the
+/// last call. Scoped workers have exited by the time a write returns.
+#[cfg(test)]
+pub(crate) fn take_deflate_spawns() -> usize {
+    DEFLATE_SPAWNS.with(|count| count.replace(0))
+}
+
 fn encode_parts<F>(parts: &[&[u8]], threads: usize, encode: F) -> io::Result<Vec<Vec<u8>>>
 where
     F: Fn(&[u8]) -> io::Result<Vec<u8>> + Sync,
@@ -1307,6 +1319,8 @@ where
             let slots = &slots;
             let parts = &parts;
             let encode = &encode;
+            #[cfg(test)]
+            DEFLATE_SPAWNS.with(|count| count.set(count.get() + 1));
             scope.spawn(move || {
                 for index in begin..end {
                     *slots[index].lock().unwrap() = Some(encode(parts[index]));
