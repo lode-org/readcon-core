@@ -3,8 +3,9 @@
 #
 # Resolution order:
 #   1. A caller-supplied SOURCE_DATE_EPOCH (skipped with --fresh).
-#   2. packaging/wrapdb/source-date-epoch in ROOT, the pin from the last
-#      record-cxx-wrap.sh run (skipped with --fresh).
+#   2. packaging/wrapdb/source-date-epoch in ROOT. record-cxx-wrap.sh
+#      writes this when it packages a local archive because the release
+#      asset is not published yet (skipped with --fresh).
 #   3. That same pin next to this script, when ROOT has no pin and both
 #      trees name the same VERSION. A clib backfill checks the tag out
 #      separately from the workflow ref that holds the pin.

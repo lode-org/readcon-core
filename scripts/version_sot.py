@@ -19,9 +19,11 @@ def generated_targets() -> list[tuple[str, str]]:
     """Outputs written with ``python -m cogapp -d -o``, in stamp order.
 
     The Meson wrap is not in this list. ``stamp-version.sh`` runs before
-    ``record-cxx-wrap.sh`` has built the new archive, and rendering the
-    wrap from the existing sidecar would publish the previous digest at
-    the new URL. ``record-cxx-wrap.sh`` writes the wrap after that digest.
+    ``record-cxx-wrap.sh`` has a digest for this version, and rendering
+    the wrap from the existing sidecar would publish the previous digest
+    at the new URL. ``record-cxx-wrap.sh`` writes the wrap after that
+    digest. The digest is the published release asset when that asset
+    exists, and the local slim archive otherwise.
 
     https://cog.readthedocs.io/en/latest/
     """
