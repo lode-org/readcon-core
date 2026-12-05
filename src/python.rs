@@ -5976,6 +5976,65 @@ mod owned_compressed_thread_tests {
         assert_eq!(owned_compressed_threads(Some(0), 8), 8);
         assert_eq!(owned_compressed_threads(Some(4), 8), 4);
     }
+
+    fn owned_frames() -> Vec<Option<crate::types::ConFrame>> {
+        let text = include_str!("../resources/test/tiny_cuh2.con");
+        let frames = crate::iterators::frames_from_text(text, None).expect("frames");
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].header.natm_types > 1);
+        frames.into_iter().map(Some).collect()
+    }
+
+    /// Write through `write_owned_compressed`, returning the file bytes and
+    /// the deflate workers it started on this thread.
+    fn write_counting_spawns(
+        dir: &std::path::Path,
+        frames: &[Option<crate::types::ConFrame>],
+        n_threads: Option<usize>,
+        gzip: bool,
+    ) -> (Vec<u8>, usize) {
+        let path = dir.join(if gzip { "out.con.gz" } else { "out.con.zst" });
+        crate::compression::take_deflate_spawns();
+        super::write_owned_compressed(&path, frames, None, false, n_threads, Some(4), gzip)
+            .expect("write");
+        let spawns = crate::compression::take_deflate_spawns();
+        let read_back = crate::iterators::read_all_frames(&path).expect("read back");
+        assert_eq!(read_back.len(), frames.len());
+        (std::fs::read(&path).expect("bytes"), spawns)
+    }
+
+    /// Two species skip the fused one-block writer, so the count reaches the
+    /// member encoder. Four members keep the bytes the same at every count.
+    fn owned_write_starts_the_requested_deflate_workers(gzip: bool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let frames = owned_frames();
+        let (reference, spawns) = write_counting_spawns(dir.path(), &frames, Some(1), gzip);
+        assert_eq!(spawns, 0, "Some(1) encoded off the calling thread");
+        let default = crate::compression::default_deflate_threads(4);
+        let default_spawns = if default >= 2 { default } else { 0 };
+        for (request, workers) in [
+            (Some(2), 2),
+            (Some(3), 3),
+            (Some(16), 4),
+            (Some(0), default_spawns),
+            (None, default_spawns),
+        ] {
+            let (bytes, spawns) = write_counting_spawns(dir.path(), &frames, request, gzip);
+            assert_eq!(spawns, workers, "{request:?}");
+            assert!(bytes == reference, "{request:?} changed the file bytes");
+        }
+    }
+
+    #[test]
+    fn owned_gzip_write_starts_the_requested_deflate_workers() {
+        owned_write_starts_the_requested_deflate_workers(true);
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn owned_zstd_write_starts_the_requested_deflate_workers() {
+        owned_write_starts_the_requested_deflate_workers(false);
+    }
 }
 
 fn try_fused_owned(

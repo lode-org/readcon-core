@@ -55,6 +55,30 @@ def test_read_chemfiles_all_and_memory(water_xyz: Path):
     assert len(mem[0].atoms) == 3
 
 
+def test_read_chemfiles_wide_frame_is_the_same_at_every_thread_count(tmp_path: Path):
+    # 65536 atoms reaches the multi-worker species scan.
+    n = 65_536
+    symbols = ("O", "H", "H", "Na", "Cl")
+    lines = [str(n), "wide"]
+    lines += [
+        f"{symbols[i % 5]} {(i % 97) * 0.25:.4f} {(i % 89) * 0.5:.4f} {i * 0.001:.4f}"
+        for i in range(n)
+    ]
+    src = tmp_path / "wide.xyz"
+    src.write_text("\n".join(lines) + "\n")
+    outputs = []
+    for n_threads in (None, 0, 1, 3, 1000):
+        frames = readcon.read_chemfiles(str(src), n_threads=n_threads)
+        assert len(frames) == 1
+        assert len(frames[0].atoms) == n
+        out = tmp_path / f"wide_{n_threads}.con"
+        frames[0].write_con(str(out))
+        outputs.append(out.read_bytes())
+    assert all(data == outputs[0] for data in outputs[1:])
+    with pytest.raises(OverflowError):
+        readcon.read_chemfiles(str(src), n_threads=-1)
+
+
 def test_chemfiles_stamps_internal_units(water_xyz: Path):
     frame = readcon.read_chemfiles_first(str(water_xyz))
     units = frame.metadata["units"]

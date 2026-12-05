@@ -703,6 +703,19 @@ fn intern_symbol(kinds: &mut Vec<ImportedKind>, bytes: &[u8]) -> usize {
     kinds.len() - 1
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static SCAN_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count a wide-scan worker on the calling thread. Tests read the count
+/// back, because scoped workers have exited by the time the read returns.
+#[inline(always)]
+fn count_scan_spawn() {
+    #[cfg(test)]
+    SCAN_SPAWNS.with(|count| count.set(count.get() + 1));
+}
+
 fn parallel_uniform(
     handle: *mut chemfiles_sys::CHFL_FRAME,
     positions: &[[f64; 3]],
@@ -746,6 +759,7 @@ fn parallel_uniform(
             if begin >= end {
                 continue;
             }
+            count_scan_spawn();
             scope.spawn(move || {
                 let status = unsafe {
                     rc_chemfiles_matches(
@@ -786,6 +800,7 @@ fn parallel_uniform(
             if begin >= end {
                 continue;
             }
+            count_scan_spawn();
             scope.spawn(move || {
                 let slot_ptr = slot_bits as *mut std::mem::MaybeUninit<AtomDatum>;
                 let xyz = xyz_bits as *mut f64;
@@ -876,6 +891,7 @@ fn parallel_mixed(
             if range.begin >= range.end {
                 continue;
             }
+            count_scan_spawn();
             scope.spawn(move || {
                 let status = unsafe {
                     rc_chemfiles_classify_range(
@@ -1963,6 +1979,104 @@ H -0.240  0.927  0.000
         }
     }
 
+    /// An XYZ frame of `n` atoms cycling through `symbols`.
+    fn write_wide_xyz(path: &Path, n: usize, symbols: &[&str]) {
+        use std::fmt::Write as _;
+        let mut text = String::with_capacity(n * 40);
+        writeln!(text, "{n}\nwide").unwrap();
+        for index in 0..n {
+            let symbol = symbols[index % symbols.len()];
+            let x = (index % 97) as f64 * 0.25;
+            let y = (index % 89) as f64 * 0.5;
+            let z = index as f64 * 0.001;
+            writeln!(text, "{symbol} {x:.4} {y:.4} {z:.4}").unwrap();
+        }
+        std::fs::write(path, text).expect("write");
+    }
+
+    /// Read `path` with `n_threads`, returning the CON bytes and the scan
+    /// workers the read started on this thread.
+    fn read_counting_spawns(path: &Path, n_threads: Option<usize>) -> (Vec<u8>, usize) {
+        read_window_counting_spawns(path, &ChemfilesReadOpts::default(), n_threads)
+    }
+
+    fn read_window_counting_spawns(
+        path: &Path,
+        opts: &ChemfilesReadOpts,
+        n_threads: Option<usize>,
+    ) -> (Vec<u8>, usize) {
+        SCAN_SPAWNS.with(|count| count.set(0));
+        let frames =
+            con_frames_from_trajectory_path_with_threads(path, opts, n_threads).expect("read");
+        let spawns = SCAN_SPAWNS.with(|count| count.replace(0));
+        let bytes = crate::writer::write_frames_to_vec(&frames).expect("con bytes");
+        (bytes, spawns)
+    }
+
+    fn default_scan_threads() -> usize {
+        std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+    }
+
+    /// One species takes `parallel_uniform`, which spawns once per worker for
+    /// the check and once per worker for the fill.
+    #[test]
+    fn a_wide_uniform_read_starts_the_requested_scan_workers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("wide_ar.xyz");
+        write_wide_xyz(&path, 65_536, &["Ar"]);
+        let (reference, spawns) = read_counting_spawns(&path, Some(1));
+        assert_eq!(spawns, 2, "Some(1)");
+        for (request, workers) in [
+            (Some(3), 3),
+            (Some(7), 7),
+            (Some(1000), 64),
+            (Some(0), default_scan_threads()),
+            (None, default_scan_threads()),
+        ] {
+            let (bytes, spawns) = read_counting_spawns(&path, request);
+            assert_eq!(spawns, 2 * workers, "{request:?}");
+            assert!(bytes == reference, "{request:?} changed the CON bytes");
+        }
+        // A bounded window reads through `read_step` instead of `read`.
+        let window = ChemfilesReadOpts {
+            stop: Some(1),
+            ..ChemfilesReadOpts::default()
+        };
+        let (bytes, spawns) = read_window_counting_spawns(&path, &window, Some(3));
+        assert_eq!(spawns, 6, "windowed Some(3)");
+        assert!(
+            bytes == reference,
+            "the windowed read changed the CON bytes"
+        );
+    }
+
+    /// Several species fail the uniform check on every worker, then classify
+    /// on `parallel_mixed` with the same worker count.
+    #[test]
+    fn a_wide_mixed_read_starts_the_requested_scan_workers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("wide_water.xyz");
+        write_wide_xyz(&path, 65_537, &["O", "H", "H", "Na", "Cl"]);
+        let (reference, spawns) = read_counting_spawns(&path, Some(1));
+        assert_eq!(spawns, 2, "Some(1)");
+        for (request, workers) in [
+            (Some(3), 3),
+            (Some(8), 8),
+            (Some(1000), 64),
+            (None, default_scan_threads()),
+        ] {
+            let (bytes, spawns) = read_counting_spawns(&path, request);
+            assert_eq!(spawns, 2 * workers, "{request:?}");
+            assert!(bytes == reference, "{request:?} changed the CON bytes");
+        }
+        let text = String::from_utf8(reference).expect("utf8");
+        let frames = crate::iterators::frames_from_text(&text, None).expect("parse");
+        assert_eq!(frames[0].atom_data.len(), 65_537);
+    }
+
     /// Water with per-atom H masses. With `typed_middle` false every H has an
     /// empty atomic type, so its mass only fills a kind mass still at 1.0.
     fn water_with_masses(n: usize, typed_middle: bool) -> Frame {
@@ -2005,6 +2119,50 @@ H -0.240  0.927  0.000
                 );
             }
         }
+    }
+
+    /// Below 65536 atoms the scan stays on the calling thread at any count.
+    #[test]
+    fn a_frame_below_the_wide_threshold_starts_no_scan_workers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("narrow_ar.xyz");
+        write_wide_xyz(&path, 65_535, &["Ar"]);
+        let (reference, spawns) = read_counting_spawns(&path, Some(4));
+        assert_eq!(spawns, 0);
+        let (bytes, spawns) = read_counting_spawns(&path, None);
+        assert_eq!(spawns, 0);
+        assert!(bytes == reference);
+    }
+
+    /// The C entry maps 0 to the machine default and passes other counts on.
+    #[cfg(feature = "capi")]
+    #[test]
+    fn the_c_read_passes_its_worker_count_to_the_scan() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("wide_ar.xyz");
+        write_wide_xyz(&path, 65_536, &["Ar"]);
+        let path_c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        let read = |n_threads: Option<usize>| {
+            let mut count = 0usize;
+            SCAN_SPAWNS.with(|spawns| spawns.set(0));
+            let handles = unsafe {
+                match n_threads {
+                    Some(n) => {
+                        crate::ffi::rkr_read_chemfiles_n_threads(path_c.as_ptr(), &mut count, n)
+                    }
+                    None => crate::ffi::rkr_read_chemfiles(path_c.as_ptr(), &mut count),
+                }
+            };
+            let spawns = SCAN_SPAWNS.with(|spawns| spawns.replace(0));
+            assert!(!handles.is_null());
+            assert_eq!(count, 1);
+            unsafe { crate::ffi::free_rkr_frame_array(handles, count) };
+            spawns
+        };
+        assert_eq!(read(Some(1)), 2);
+        assert_eq!(read(Some(5)), 10);
+        assert_eq!(read(Some(0)), 2 * default_scan_threads());
+        assert_eq!(read(None), 2 * default_scan_threads());
     }
 
     #[test]

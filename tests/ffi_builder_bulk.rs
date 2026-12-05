@@ -772,6 +772,9 @@ fn ffi_read_first_chemfiles_and_data_ptrs() {
             let mut n = 0usize;
             assert!(rkr_read_chemfiles_memory(ptr::null(), ptr::null(), &mut n).is_null());
             assert!(rkr_read_chemfiles(ptr::null(), &mut n).is_null());
+            assert!(rkr_read_chemfiles_n_threads(ptr::null(), &mut n, 1).is_null());
+            let bad = CString::new("nope.xyz").unwrap();
+            assert!(rkr_read_chemfiles_n_threads(bad.as_ptr(), ptr::null_mut(), 1).is_null());
             assert!(rkr_read_chemfiles_nth(ptr::null(), 0).is_null());
             assert_eq!(rkr_chemfiles_nsteps(ptr::null()), usize::MAX);
         }
