@@ -813,14 +813,16 @@ def _columns(spec: dict) -> dict:
     }
 
 
-def write_readcon(path: Path, spec: dict, compression: str | None) -> None:
+def write_readcon(
+    path: Path, spec: dict, compression: str | None, *, verify_pin: bool = True
+) -> None:
     _guard_spec(spec)
     import readcon
 
     path.unlink(missing_ok=True)
     if compression is None:
         readcon.write_columns(os.fspath(path), _columns(spec), n_threads=1)
-        if _is_million_one_frame(spec, path):
+        if verify_pin and _is_million_one_frame(spec, path):
             try:
                 _require_pinned_million_con(path)
             except SystemExit:
@@ -894,10 +896,14 @@ def read_readcon_conbin(path: str) -> dict:
     }
 
 
-def read_readcon(path: str, n_threads: int | None = 1) -> dict:
+def read_readcon(
+    path: str, n_threads: int | None = 1, decode_threads: int | None = None
+) -> dict:
     import readcon
 
-    cols = readcon.read_con(path, n_threads=n_threads).columns()
+    cols = readcon.read_con(
+        path, n_threads=n_threads, decode_threads=decode_threads
+    ).columns()
     return {
         "positions": np.asarray(cols["positions"], dtype=np.float64),
         "cell": np.asarray(cols["cell"], dtype=np.float64),
@@ -1969,6 +1975,24 @@ def write_clock(arm_id: str) -> str:
     raise KeyError(arm_id)
 
 
+def _one_thread_decode(
+    arm_id: str, n_threads: int | None, decode_threads: int | None
+) -> int | None:
+    if (
+        arm_id in ("readcon-con-gz", "readcon-con-zst")
+        and decode_threads is None
+        and (n_threads is None or n_threads <= 1)
+    ):
+        return 1
+    return decode_threads
+
+
+_SERIAL_READ_NOTE = (
+    "Timed read passes n_threads=1 and decode_threads=1, "
+    "one streaming decoder on the calling thread."
+)
+
+
 def arm_table(n_atoms: int) -> tuple[list[dict], list[str]]:
     """Arms this interpreter can actually run. Nothing is invented."""
     arms = [
@@ -1983,12 +2007,14 @@ def arm_table(n_atoms: int) -> tuple[list[dict], list[str]]:
             "tool": "readcon",
             "format": "con.gz",
             "precision": PRECISION["con"],
+            "notes": _SERIAL_READ_NOTE,
         },
         {
             "id": "readcon-con-zst",
             "tool": "readcon",
             "format": "con.zst",
             "precision": PRECISION["con"],
+            "notes": _SERIAL_READ_NOTE,
         },
     ]
     notes = [
@@ -2760,9 +2786,18 @@ def convert_arm(arm_id: str, spec: dict, directory: Path) -> Path:
     raise SystemExit(f"unknown arm {arm_id}")
 
 
-def read_arm(arm_id: str, path: str, n_threads: int | None = 1) -> dict:
+def read_arm(
+    arm_id: str,
+    path: str,
+    n_threads: int | None = 1,
+    decode_threads: int | None = None,
+) -> dict:
     if arm_id in ("readcon-con", "readcon-con-gz", "readcon-con-zst"):
-        got = read_readcon(path, n_threads=n_threads)
+        got = read_readcon(
+            path,
+            n_threads=n_threads,
+            decode_threads=_one_thread_decode(arm_id, n_threads, decode_threads),
+        )
     else:
         got = _dispatch_read(arm_id, path)
     if got.get("cell") is None:
@@ -2977,7 +3012,7 @@ def _timed_read(arm_id: str, path: str) -> float:
 
 def _timed_write(arm_id: str, spec: dict, dest: Path) -> None:
     if arm_id == "readcon-con":
-        write_readcon(dest, spec, None)
+        write_readcon(dest, spec, None, verify_pin=False)
     elif arm_id == "chemfiles-con":
         raise SystemExit("chemfiles has no CON writer")
     elif arm_id == "chemfiles-xyz":
@@ -3041,9 +3076,15 @@ def worker_main() -> None:
         cache = job.get("cache", "warm")
 
         threads = job.get("n_threads", 1)
+        decode_threads = job.get("decode_threads")
 
-        def once(path=path, arm=arm, threads=threads):
-            got = read_arm(arm, path, n_threads=threads)
+        def once(path=path, arm=arm, threads=threads, decode_threads=decode_threads):
+            got = read_arm(
+                arm,
+                path,
+                n_threads=threads,
+                decode_threads=decode_threads,
+            )
             if "n_atoms" in job:
                 expect_full_read(got, int(job["n_atoms"]), int(job["n_frames"]), arm)
             return float(got["checksum"])
@@ -3632,20 +3673,21 @@ def run(
         timed = {}
         if "read" in ops:
             for cache in ("warm", "cold"):
-                read_jobs = [
-                    {
-                        "id": arm["id"],
-                        "job": {
-                            "op": "read",
-                            "arm": arm["id"],
-                            "path": os.fspath(arm["path"]),
-                            "cache": cache,
-                            "n_atoms": n_atoms,
-                            "n_frames": n_frames,
-                        },
+                read_jobs = []
+                for arm in usable:
+                    job = {
+                        "op": "read",
+                        "arm": arm["id"],
+                        "path": os.fspath(arm["path"]),
+                        "cache": cache,
+                        "n_atoms": n_atoms,
+                        "n_frames": n_frames,
                     }
-                    for arm in usable
-                ]
+                    # Every gz and zst campaign read sets n_threads=1 and decode_threads=1.
+                    if arm["id"] in ("readcon-con-gz", "readcon-con-zst"):
+                        job["n_threads"] = 1
+                        job["decode_threads"] = _one_thread_decode(arm["id"], 1, None)
+                    read_jobs.append({"id": arm["id"], "job": job})
                 print(f"cross {label} read {cache}", flush=True)
                 timed[cache] = _interleave(
                     read_jobs,
