@@ -5953,6 +5953,31 @@ fn owned_is_wide(frames: &[Option<ConFrame>], compression_members: Option<usize>
         || compression_members.is_some_and(|count| count > 1)
 }
 
+/// Deflate workers for an owned compressed write.
+///
+/// `Some(n)` with `n >= 1` is that many workers, so an explicit 1 stays
+/// serial. `None` and `Some(0)` use `default_threads`.
+fn owned_compressed_threads(n_threads: Option<usize>, default_threads: usize) -> usize {
+    n_threads
+        .filter(|count| *count >= 1)
+        .unwrap_or(default_threads)
+}
+
+#[cfg(test)]
+mod owned_compressed_thread_tests {
+    use super::owned_compressed_threads;
+
+    /// `Some(1)` must stay 1 when the unset default is wider than one worker.
+    /// A filter of `>= 2` returns that default instead.
+    #[test]
+    fn explicit_one_thread_is_serial() {
+        assert_eq!(owned_compressed_threads(Some(1), 8), 1);
+        assert_eq!(owned_compressed_threads(None, 8), 8);
+        assert_eq!(owned_compressed_threads(Some(0), 8), 8);
+        assert_eq!(owned_compressed_threads(Some(4), 8), 4);
+    }
+}
+
 fn try_fused_owned(
     path: &Path,
     frames: &[Option<ConFrame>],
@@ -6022,9 +6047,10 @@ fn write_owned_compressed(
         }
         let members = compression_members
             .unwrap_or_else(|| crate::compression::compression_workers(plain.len()));
-        let threads = n_threads
-            .filter(|count| *count >= 2)
-            .unwrap_or_else(|| crate::compression::default_deflate_threads(members));
+        let threads = owned_compressed_threads(
+            n_threads,
+            crate::compression::default_deflate_threads(members),
+        );
         if gzip {
             crate::compression::write_gzip_members_limited(path, &plain, members, threads)
                 .map_err(crate::writer::WriteError::Io)?;
