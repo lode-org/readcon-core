@@ -43,6 +43,12 @@ def test_read_chemfiles_first_xyz(water_xyz: Path, tmp_path: Path):
 def test_read_chemfiles_all_and_memory(water_xyz: Path):
     frames = readcon.read_chemfiles(str(water_xyz))
     assert len(frames) == 1
+    serial = readcon.read_chemfiles(str(water_xyz), n_threads=1)
+    assert len(serial) == 1
+    assert [atom.symbol for atom in serial[0].atoms] == [
+        atom.symbol for atom in frames[0].atoms
+    ]
+    assert [atom.x for atom in serial[0].atoms] == [atom.x for atom in frames[0].atoms]
     data = water_xyz.read_text()
     mem = readcon.read_chemfiles_memory(data, "XYZ")
     assert len(mem) == 1

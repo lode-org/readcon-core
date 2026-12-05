@@ -2815,6 +2815,21 @@ struct RKRConFrame **rkr_read_chemfiles(const char *path_c,
                                         uintptr_t *num_frames);
 
 /**
+ * Like [`rkr_read_chemfiles`], with an explicit worker count for the
+ * wide-frame species scan.
+ *
+ * `n_threads == 0` uses `available_parallelism` clamped to 1..=8.
+ * `n_threads == 1` scans on one worker. `n_threads >= 2` uses that
+ * many workers, and never more workers than atoms.
+ *
+ * # Safety
+ * Same contract as [`rkr_read_chemfiles`].
+ */
+struct RKRConFrame **rkr_read_chemfiles_n_threads(const char *path_c,
+                                                  uintptr_t *num_frames,
+                                                  uintptr_t n_threads);
+
+/**
  * Read step `index` via chemfiles `Trajectory::read_step`.
  * Returns NULL on error, out of range, or without the `chemfiles` feature.
  *

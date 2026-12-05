@@ -6773,13 +6773,40 @@ pub unsafe extern "C" fn rkr_read_chemfiles(
     path_c: *const c_char,
     num_frames: *mut usize,
 ) -> *mut *mut RKRConFrame {
+    unsafe { rkr_read_chemfiles_n_threads(path_c, num_frames, 0) }
+}
+
+/// Like [`rkr_read_chemfiles`], with an explicit worker count for the
+/// wide-frame species scan.
+///
+/// `n_threads == 0` uses `available_parallelism` clamped to 1..=8.
+/// `n_threads == 1` scans on one worker. `n_threads >= 2` uses that
+/// many workers, and never more workers than atoms.
+///
+/// # Safety
+/// Same contract as [`rkr_read_chemfiles`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rkr_read_chemfiles_n_threads(
+    path_c: *const c_char,
+    num_frames: *mut usize,
+    n_threads: usize,
+) -> *mut *mut RKRConFrame {
     if path_c.is_null() || num_frames.is_null() {
         return null_err::<_>(RKRStatus::RKR_STATUS_NULL_POINTER);
     }
     let Ok(path_str) = unsafe { CStr::from_ptr(path_c) }.to_str() else {
         return null_err::<_>(RKRStatus::RKR_STATUS_NULL_POINTER);
     };
-    match crate::chemfiles_import::con_frames_from_trajectory_path(path_str) {
+    let threads = if n_threads == 0 {
+        None
+    } else {
+        Some(n_threads)
+    };
+    match crate::chemfiles_import::con_frames_from_trajectory_path_with_threads(
+        path_str,
+        &crate::chemfiles_import::ChemfilesReadOpts::default(),
+        threads,
+    ) {
         Ok(frames) => pack_frame_handles(frames, num_frames),
         Err(_) => null_err::<_>(RKRStatus::RKR_STATUS_NULL_POINTER),
     }

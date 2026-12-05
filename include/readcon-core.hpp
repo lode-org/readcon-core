@@ -1315,6 +1315,18 @@ inline std::vector<ConFrame> read_chemfiles(const std::filesystem::path &path) {
     return adopt_frame_handles(handles, num_frames, path);
 }
 
+/// Read every chemfiles step with an explicit worker count.
+///
+/// `n_threads == 0` uses the machine count, capped at 8. `n_threads == 1`
+/// scans a wide frame on one worker.
+inline std::vector<ConFrame>
+read_chemfiles(const std::filesystem::path &path, std::size_t n_threads) {
+    size_t num_frames = 0;
+    RKRConFrame **handles = rkr_read_chemfiles_n_threads(
+        path.string().c_str(), &num_frames, n_threads);
+    return adopt_frame_handles(handles, num_frames, path);
+}
+
 inline std::vector<ConFrame>
 read_chemfiles_range(const std::filesystem::path &path, std::size_t start,
                      std::size_t step, std::size_t stop,

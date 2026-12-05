@@ -208,6 +208,7 @@ rkr_read_all_frames_n_threads
 rkr_read_chemfiles
 rkr_read_chemfiles_first
 rkr_read_chemfiles_memory
+rkr_read_chemfiles_n_threads
 rkr_read_chemfiles_nth
 rkr_read_chemfiles_range
 rkr_read_first_frame
