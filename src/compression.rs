@@ -1287,7 +1287,7 @@ std::thread_local! {
 
 /// Member encode workers [`encode_parts`] started on this thread since the
 /// last call. Scoped workers have exited by the time a write returns.
-#[cfg(test)]
+#[cfg(all(test, feature = "python"))]
 pub(crate) fn take_deflate_spawns() -> usize {
     DEFLATE_SPAWNS.with(|count| count.replace(0))
 }
