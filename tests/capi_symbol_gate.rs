@@ -1,6 +1,6 @@
 //! Default and non-`capi` feature builds must not export unmangled C ABI
 //! symbols (`rkr_*` or legacy C entry points); `--features capi` builds must
-//! export the exact 238-symbol C ABI manifest in `tests/capi_symbols.txt` and
+//! export the exact 239-symbol C ABI manifest in `tests/capi_symbols.txt` and
 //! declared in `include/readcon-core.h` (plus `rkr_block_range` from
 //! `include/readcon-core-mpi.h`).
 
@@ -158,8 +158,8 @@ fn expected_capi_symbols() -> BTreeSet<String> {
         .collect();
     assert_eq!(
         syms.len(),
-        238,
-        "tests/capi_symbols.txt must list all 238 C ABI symbols (found {})",
+        239,
+        "tests/capi_symbols.txt must list all 239 C ABI symbols (found {})",
         syms.len()
     );
     syms
@@ -527,7 +527,7 @@ fn mpi_header_declares_exact_mpi_capi_symbols() {
     let declared_all = declared_header_symbols(true);
     assert_eq!(
         declared_all, expected_all,
-        "combined shipped headers must declare all 242 capi+mpi symbols"
+        "combined shipped headers must declare all 243 capi+mpi symbols"
     );
 }
 

@@ -55,6 +55,28 @@ impl ChemfilesReadOpts {
     }
 }
 
+/// Workers for a wide chemfiles species scan.
+///
+/// `Some(n)` with `n >= 1` is that many workers, so an explicit 1 stays
+/// serial. `None` and `Some(0)` use `machine_threads` clamped to `1..=8`.
+#[cfg(any(test, feature = "chemfiles"))]
+fn resolve_chemfiles_threads(n_threads: Option<usize>, machine_threads: usize) -> usize {
+    if let Some(count) = n_threads.filter(|count| *count >= 1) {
+        count
+    } else {
+        machine_threads.clamp(1, 8)
+    }
+}
+
+/// [`resolve_chemfiles_threads`] with this process's `available_parallelism`.
+#[cfg(feature = "chemfiles")]
+fn chemfiles_scan_threads(n_threads: Option<usize>) -> usize {
+    let machine = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1);
+    resolve_chemfiles_threads(n_threads, machine)
+}
+
 /// Chemfiles internal unit system after a successful read
 /// (<https://chemfiles.org/chemfiles/latest/overview.html#units>).
 ///
@@ -187,6 +209,17 @@ mod stubs {
         disabled()
     }
 
+    /// [`con_frames_from_trajectory_path_with`] with a worker count.
+    ///
+    /// Stub without the `chemfiles` feature — always returns [`ChemfilesImportError::FeatureDisabled`].
+    pub fn con_frames_from_trajectory_path_with_threads<P: AsRef<std::path::Path>>(
+        _path: P,
+        _opts: &super::ChemfilesReadOpts,
+        _n_threads: Option<usize>,
+    ) -> Result<Vec<ConFrame>, ChemfilesImportError> {
+        disabled()
+    }
+
     /// Same as [`con_frames_from_memory`] with skip / stride / `guess_bonds`.
     pub fn con_frames_from_memory_with(
         _data: &str,
@@ -246,6 +279,25 @@ mod stub_tests {
         assert!(matches!(err, ChemfilesImportError::FeatureDisabled));
         let err = con_frame_from_trajectory_path_nth("nope.xyz", 1).unwrap_err();
         assert!(matches!(err, ChemfilesImportError::FeatureDisabled));
+        let err = con_frames_from_trajectory_path_with_threads(
+            "nope.xyz",
+            &ChemfilesReadOpts::default(),
+            Some(1),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ChemfilesImportError::FeatureDisabled));
+    }
+
+    /// `Some(1)` must stay 1 when the machine default is wider than one worker.
+    /// Ignoring the request and clamping `available_parallelism` returns 8.
+    #[test]
+    fn explicit_one_chemfiles_thread_is_serial() {
+        assert_eq!(resolve_chemfiles_threads(Some(1), 8), 1);
+        assert_eq!(resolve_chemfiles_threads(None, 8), 8);
+        assert_eq!(resolve_chemfiles_threads(None, 32), 8);
+        assert_eq!(resolve_chemfiles_threads(None, 0), 1);
+        assert_eq!(resolve_chemfiles_threads(Some(0), 4), 4);
+        assert_eq!(resolve_chemfiles_threads(Some(3), 8), 3);
     }
 
     #[test]

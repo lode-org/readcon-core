@@ -10568,12 +10568,14 @@ fn read_pdb<'py>(
 /// ``skip`` / ``step`` / ``stop`` map to chemfiles ``Trajectory.read_step``.
 /// ``topology`` is a companion topology file (``set_topology_file``).
 /// ``guess_bonds`` calls chemfiles bond guessing when the frame has none.
+/// ``n_threads`` of ``None`` or ``0`` keeps the machine worker count, capped
+/// at 8. ``1`` scans a wide frame on one worker.
 ///
 /// Raises ``RuntimeError`` if this wheel was built without chemfiles (install
 /// ``readcon-chemfiles``), ``OSError`` on I/O failure, ``ValueError`` on bad frames.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (path, *, skip=0, step=1, stop=None, topology=None, format=None, guess_bonds=false))]
+#[pyo3(signature = (path, *, skip=0, step=1, stop=None, topology=None, format=None, guess_bonds=false, n_threads=None))]
 fn read_chemfiles(
     py: Python<'_>,
     path: &str,
@@ -10583,12 +10585,15 @@ fn read_chemfiles(
     topology: Option<&str>,
     format: Option<&str>,
     guess_bonds: bool,
+    n_threads: Option<usize>,
 ) -> PyResult<Vec<PyConFrame>> {
-    use crate::chemfiles_import::con_frames_from_trajectory_path_with;
+    use crate::chemfiles_import::con_frames_from_trajectory_path_with_threads;
     let opts = chemfiles_opts_from_kwargs(skip, step, stop, topology, format, guess_bonds);
     let path_owned = path.to_owned();
     let frames = py
-        .detach(|| con_frames_from_trajectory_path_with(Path::new(&path_owned), &opts))
+        .detach(|| {
+            con_frames_from_trajectory_path_with_threads(Path::new(&path_owned), &opts, n_threads)
+        })
         .map_err(chemfiles_err_to_py)?;
     // Move the frames. Cloning would box a coordinate triple per atom.
     frames

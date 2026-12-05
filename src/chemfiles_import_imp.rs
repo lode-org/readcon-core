@@ -409,7 +409,7 @@ fn frame_velocities(frame: &Frame) -> Result<&[[f64; 3]], ChemfilesImportError> 
 /// infinity, naming the field (`boxl[i]` or `angles[i]`), and for a
 /// structural problem.
 pub fn con_frame_from_chemfiles(frame: &Frame) -> Result<ConFrame, ChemfilesImportError> {
-    con_frame_from_chemfiles_at(frame, None)
+    con_frame_from_chemfiles_at(frame, None, None)
 }
 
 /// [`con_frame_from_chemfiles`] for frame `index` of a trajectory, which a
@@ -417,6 +417,7 @@ pub fn con_frame_from_chemfiles(frame: &Frame) -> Result<ConFrame, ChemfilesImpo
 fn con_frame_from_chemfiles_at(
     frame: &Frame,
     index: Option<usize>,
+    n_threads: Option<usize>,
 ) -> Result<ConFrame, ChemfilesImportError> {
     let n = frame.size();
     let positions = frame_positions(frame)?;
@@ -442,7 +443,7 @@ fn con_frame_from_chemfiles_at(
         None
     };
 
-    let geometry = import_geometry(frame, positions, velocities)?;
+    let geometry = import_geometry(frame, positions, velocities, n_threads)?;
 
     let mut metadata = BTreeMap::new();
     for (key, prop) in frame.properties() {
@@ -704,6 +705,7 @@ fn intern_symbol(kinds: &mut Vec<ImportedKind>, bytes: &[u8]) -> usize {
 fn parallel_uniform(
     handle: *mut chemfiles_sys::CHFL_FRAME,
     positions: &[[f64; 3]],
+    n_threads: Option<usize>,
 ) -> Result<Option<ImportedGeometry>, ChemfilesImportError> {
     let n = positions.len();
     let mut name_buf = vec![0u8; 32];
@@ -731,10 +733,7 @@ fn parallel_uniform(
     let stored_mass = if mass > 0.0 { mass } else { 1.0 };
     let mut symbol_c = vec![0u8; symbol_bytes.len() + 1];
     symbol_c[..symbol_bytes.len()].copy_from_slice(symbol_bytes);
-    let threads = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1)
-        .clamp(1, 8);
+    let threads = super::chemfiles_scan_threads(n_threads).min(n.max(1));
     let mut flags = vec![0u32; threads];
     let chunk = n.div_ceil(threads);
     let handle_bits = handle as usize;
@@ -846,12 +845,10 @@ struct RangeKinds {
 fn parallel_mixed(
     handle: *mut chemfiles_sys::CHFL_FRAME,
     positions: &[[f64; 3]],
+    n_threads: Option<usize>,
 ) -> Result<Option<ImportedGeometry>, ChemfilesImportError> {
     let n = positions.len();
-    let threads = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1)
-        .clamp(1, 8);
+    let threads = super::chemfiles_scan_threads(n_threads).min(n.max(1));
     let chunk = n.div_ceil(threads);
     let mut sym_of = vec![0u32; n];
     let mut ranges = Vec::with_capacity(threads);
@@ -1035,6 +1032,7 @@ fn scan_uniform(
     handle: *mut chemfiles_sys::CHFL_FRAME,
     positions: &[[f64; 3]],
     velocities: Option<&[[f64; 3]]>,
+    n_threads: Option<usize>,
 ) -> Result<Option<ImportedGeometry>, ChemfilesImportError> {
     let n = positions.len();
     if n == 0 {
@@ -1043,10 +1041,10 @@ fn scan_uniform(
     // The allocation bound is measured on a few thousand atoms, on one thread.
     // A million-atom frame is checked in disjoint ranges.
     if velocities.is_none() && n >= 65_536 {
-        if let Some(geometry) = parallel_uniform(handle, positions)? {
+        if let Some(geometry) = parallel_uniform(handle, positions, n_threads)? {
             return Ok(Some(geometry));
         }
-        if let Some(geometry) = parallel_mixed(handle, positions)? {
+        if let Some(geometry) = parallel_mixed(handle, positions, n_threads)? {
             return Ok(Some(geometry));
         }
     }
@@ -1132,10 +1130,11 @@ fn import_geometry(
     frame: &Frame,
     positions: &[[f64; 3]],
     velocities: Option<&[[f64; 3]]>,
+    n_threads: Option<usize>,
 ) -> Result<ImportedGeometry, ChemfilesImportError> {
     let n = positions.len();
     let handle = frame_c_handle(frame);
-    if let Some(geometry) = scan_uniform(handle, positions, velocities)? {
+    if let Some(geometry) = scan_uniform(handle, positions, velocities, n_threads)? {
         return Ok(geometry);
     }
     let mut kinds: Vec<ImportedKind> = Vec::new();
@@ -1323,10 +1322,25 @@ pub fn con_frames_from_trajectory_path<P: AsRef<Path>>(
 /// Open a trajectory with skip / stride / topology / `guess_bonds`.
 ///
 /// Uses sequential [`Trajectory::read`] for the dense `start=0, step=1, stop=None`
-/// path. Any other window uses [`Trajectory::read_step`].
+/// path. Any other window uses [`Trajectory::read_step`]. The species scan
+/// uses the machine worker count.
 pub fn con_frames_from_trajectory_path_with<P: AsRef<Path>>(
     path: P,
     opts: &ChemfilesReadOpts,
+) -> Result<Vec<ConFrame>, ChemfilesImportError> {
+    con_frames_from_trajectory_path_with_threads(path, opts, None)
+}
+
+/// [`con_frames_from_trajectory_path_with`] with a worker count for the
+/// wide-frame species scan.
+///
+/// `n_threads` of `None` or `Some(0)` uses `available_parallelism` clamped
+/// to `1..=8`. `Some(1)` scans on one worker. `Some(n)` with `n >= 2`
+/// uses `n` workers, and never more workers than atoms.
+pub fn con_frames_from_trajectory_path_with_threads<P: AsRef<Path>>(
+    path: P,
+    opts: &ChemfilesReadOpts,
+    n_threads: Option<usize>,
 ) -> Result<Vec<ConFrame>, ChemfilesImportError> {
     let path = path.as_ref();
     let stride = opts.stride().map_err(ChemfilesImportError::InvalidFrame)?;
@@ -1347,14 +1361,22 @@ pub fn con_frames_from_trajectory_path_with<P: AsRef<Path>>(
             traj.read(&mut chfl_frame)?;
             apply_guess_bonds(&mut chfl_frame, opts.guess_bonds)?;
             let index = frames.len();
-            frames.push(con_frame_from_chemfiles_at(&chfl_frame, Some(index))?);
+            frames.push(con_frame_from_chemfiles_at(
+                &chfl_frame,
+                Some(index),
+                n_threads,
+            )?);
         }
     } else {
         let mut i = start;
         while i < end {
             traj.read_step(i, &mut chfl_frame)?;
             apply_guess_bonds(&mut chfl_frame, opts.guess_bonds)?;
-            frames.push(con_frame_from_chemfiles_at(&chfl_frame, Some(i))?);
+            frames.push(con_frame_from_chemfiles_at(
+                &chfl_frame,
+                Some(i),
+                n_threads,
+            )?);
             i = i.saturating_add(stride);
         }
     }
@@ -1383,7 +1405,7 @@ pub fn con_frame_from_trajectory_path_nth<P: AsRef<Path>>(
     }
     let mut chfl_frame = Frame::new();
     traj.read_step(index, &mut chfl_frame)?;
-    con_frame_from_chemfiles_at(&chfl_frame, Some(index))
+    con_frame_from_chemfiles_at(&chfl_frame, Some(index), None)
 }
 
 /// Number of steps in a chemfiles trajectory ([`Trajectory::nsteps`]).
@@ -1422,7 +1444,7 @@ pub fn con_frames_from_memory_with(
             continue;
         }
         apply_guess_bonds(&mut chfl_frame, opts.guess_bonds)?;
-        frames.push(con_frame_from_chemfiles_at(&chfl_frame, Some(i))?);
+        frames.push(con_frame_from_chemfiles_at(&chfl_frame, Some(i), None)?);
     }
     Ok(frames)
 }
@@ -1902,6 +1924,37 @@ H  5.0 0.0 0.0
 
         let err = con_frame_from_trajectory_path_nth(&path, 99).unwrap_err();
         assert!(err.to_string().contains("out of range"), "{err}");
+    }
+
+    #[test]
+    fn an_explicit_one_thread_matches_the_default_read() {
+        let xyz = "\
+3
+water
+O  0.000  0.000  0.000
+H  0.957  0.000  0.000
+H -0.240  0.927  0.000
+";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("water.xyz");
+        std::fs::write(&path, xyz).expect("write");
+        let auto = con_frames_from_trajectory_path(&path).expect("default");
+        let serial = con_frames_from_trajectory_path_with_threads(
+            &path,
+            &ChemfilesReadOpts::default(),
+            Some(1),
+        )
+        .expect("one thread");
+        assert_eq!(serial.len(), auto.len());
+        let left = &serial[0];
+        let right = &auto[0];
+        assert_eq!(left.atom_data.len(), right.atom_data.len());
+        for index in 0..left.atom_data.len() {
+            assert_eq!(left.atom_data[index].symbol, right.atom_data[index].symbol);
+            assert_eq!(left.x_at(index), right.x_at(index));
+            assert_eq!(left.y_at(index), right.y_at(index));
+            assert_eq!(left.z_at(index), right.z_at(index));
+        }
     }
 
     #[test]
