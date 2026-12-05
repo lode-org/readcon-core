@@ -938,7 +938,9 @@ fn gzip_member_starts(bytes: &[u8]) -> Option<MemberPlan> {
     None
 }
 
-/// `0` uses one worker per member. `1` stays on the calling thread.
+/// `0` is an unset budget on the indexed inflate worker limit: up to
+/// one worker per available core, and each worker takes a span of
+/// members. `1` uses one streaming decoder on the calling thread.
 pub(crate) fn decode_thread_budget() -> usize {
     DECODE_THREADS.with(|flag| flag.get())
 }
@@ -947,10 +949,13 @@ std::thread_local! {
     static DECODE_THREADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Run `body` with indexed members inflated on at most `threads` workers.
+/// Run `body` with the decode budget set to `threads`.
 ///
-/// `threads < 2` is the calling thread. The previous budget is restored
-/// when `body` returns, including on unwind.
+/// An unset budget (`0`) inflates indexed members on up to one worker
+/// per available core, and each worker takes a span of members. `1`
+/// uses one streaming decoder on the calling thread. A count of 2 or
+/// more inflates on at most that many workers. The previous budget is
+/// restored when `body` returns, including on unwind.
 pub fn with_decode_threads<T>(threads: usize, body: impl FnOnce() -> T) -> T {
     let previous = DECODE_THREADS.with(|flag| flag.replace(threads));
     struct Reset(usize);
@@ -988,7 +993,16 @@ fn gunzip_all(bytes: &[u8]) -> io::Result<Vec<u8>> {
 fn worker_limit_from_budget(members: usize) -> usize {
     let members = members.max(1);
     match decode_thread_budget() {
-        0 => members,
+        // One context per member oversubscribes a million-atom file,
+        // which splits into a few dozen members, and each context keeps
+        // an allocator arena. The same cap bounds the deflate default.
+        0 => {
+            let cores = std::thread::available_parallelism()
+                .map(|count| count.get())
+                .unwrap_or(1)
+                .max(1);
+            members.min(cores)
+        }
         budget => budget.min(members).max(1),
     }
 }

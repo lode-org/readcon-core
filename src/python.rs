@@ -5026,12 +5026,17 @@ fn read_all_frames(
 /// Read frames from a .con or .convel file path.
 ///
 /// `n_threads` is `None`, `0`, or `1` for the calling thread, and
-/// `n >= 2` for a Rayon pool of that size. A one-thread read inflates
-/// a multi-member gzip or zstd file on that same thread unless
-/// `decode_threads` says otherwise. A plain file of 64 KiB or more
-/// stays mapped. `.gz` and `.zst` are chosen from the extension and
-/// from the magic bytes. A pipe, including `/dev/stdin`, is read
-/// through the same open: it is not mapped.
+/// `n >= 2` for a Rayon pool of that size. For a one-thread read, for
+/// Rust `stream_frames`, and for C reads, an unset decode budget
+/// inflates indexed members on up to one worker per available core,
+/// and each worker takes a span of members. On a one-thread compressed
+/// read, `decode_threads=1` uses one streaming decoder on the calling
+/// thread. When `decode_threads` is set and at least 2, and
+/// `n_threads` is set, the parse count is the maximum of the two. A
+/// plain file of 64 KiB or more stays mapped. `.gz` and `.zst` are
+/// chosen from the extension and from the magic bytes. A pipe,
+/// including `/dev/stdin`, is read through the same open and stays
+/// unmapped.
 ///
 /// With `comm` (an mpi4py communicator, needs the `mpi` build feature)
 /// this is collective and returns only this rank's block of frames;
@@ -5052,22 +5057,15 @@ fn read_con(
     }
     // The GIL stays released across the map, the scan, and the parse.
     // Python frame objects are built on first use.
-    // `decode_threads=1` inflates a multi-member file on this thread.
-    // A larger count inflates that many members at once and, when it
-    // exceeds `n_threads`, parses the wide frame on the same workers.
-    // Omitting `decode_threads` on a one-thread read does the same.
-    // The unset budget is one decoder per member, and a million-atom
-    // gzip file has 32 members. Each decoder thread keeps an allocator
-    // arena, which was the gap between that read's peak and a plain read.
+    // When `decode_threads` is set and at least 2, and `n_threads` is
+    // set, the parse count is `max(n_threads, decode_threads)` and
+    // that decode count is the budget. Otherwise the parse count stays
+    // `n_threads`. `decode_threads` of 1 sets a serial decode budget.
     let parse_threads = match (n_threads, decode_threads) {
         (Some(parse), Some(decode)) if decode >= 2 => Some(parse.max(decode)),
         (parse, _) => parse,
     };
-    let serial_decode = match decode_threads {
-        Some(1) => true,
-        None => matches!(n_threads, Some(0) | Some(1)),
-        _ => false,
-    };
+    let serial_decode = decode_threads == Some(1);
     let run = || read_con_lazy(py, path, parse_threads);
     if serial_decode {
         crate::compression::with_serial_decode(run)
