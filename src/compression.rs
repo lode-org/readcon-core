@@ -1815,6 +1815,41 @@ mod tests {
         assert!(gzip_into(&member, &mut short).is_err());
     }
 
+    /// The unset decode budget (the thread-local default) is the budget a
+    /// one-thread compressed read leaves in place, since only
+    /// `decode_threads=1` or `decode_threads>=2` touch it. It must cap
+    /// inflate workers at the available cores, not at the member count,
+    /// and it must still inflate a many-member file to the exact bytes a
+    /// serial decode gives.
+    #[test]
+    fn unset_decode_budget_caps_inflate_workers_at_available_cores() {
+        assert_eq!(decode_thread_budget(), 0);
+        let cores = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1)
+            .max(1);
+        assert_eq!(worker_limit_from_budget(1), 1);
+        assert_eq!(worker_limit_from_budget(cores.saturating_mul(8)), cores);
+        assert!(worker_limit_from_budget(500) <= cores);
+
+        let plain = b"0123456789\n".repeat(400);
+        let members = cores.saturating_mul(4).max(8);
+        let gzip = codec_deflate(&plain, members, 4, true).unwrap();
+        assert_eq!(decode_thread_budget(), 0);
+        let mut out = Vec::new();
+        inflate_gzip(&gzip, &mut out).unwrap();
+        assert_eq!(out, plain);
+
+        #[cfg(feature = "zstd")]
+        {
+            let zstd_bytes = codec_deflate(&plain, members, 4, false).unwrap();
+            assert_eq!(decode_thread_budget(), 0);
+            let mut zout = Vec::new();
+            inflate_zstd(&zstd_bytes, &mut zout).unwrap();
+            assert_eq!(zout, plain);
+        }
+    }
+
     /// A member concatenated after an indexed stream is part of the file.
     /// The parallel reader used to stop at the index and drop it.
     #[test]
