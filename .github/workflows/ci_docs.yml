@@ -7,8 +7,10 @@ on:
       - "fix/**"
       - "feat/**"
       - "ci/**"
+      - develop
+      - "bench/**"
   pull_request:
-    branches: [main]
+    branches: [main, develop]
   workflow_dispatch:
 
 permissions:
