@@ -105,6 +105,7 @@ if ! grep -q 'dist-clib-rebuild' .github/workflows/c_lib_tarball.yml \
     || ! grep -q -- '--format=gnu' scripts/reproducible-tar.sh \
     || ! grep -q 'COPYFILE_DISABLE' scripts/reproducible-tar.sh \
     || ! grep -q 'target/clib-static' scripts/package-clib.sh \
+    || ! grep -Fq 'cygpath -w "$STATIC_TARGET_DIR"' scripts/package-clib.sh \
     || grep -q 'cargo-static' scripts/package-clib.sh; then
     die "clib archives must be reproducible and a backfill must warn instead of overwriting"
 fi

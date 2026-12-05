@@ -8,6 +8,7 @@ import os
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,6 +16,144 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "check_release_artifacts.py"
 TOOLCHAIN = Path("/usr/local/rustup/toolchains/1.88.0-x86_64-unknown-linux-gnu/bin")
+_WINDOWS_TARGET = "x86_64-pc-windows-msvc"
+
+
+def _rustc_host() -> str:
+    text = subprocess.check_output(["rustc", "-vV"], text=True)
+    for line in text.splitlines():
+        if line.startswith("host: "):
+            return line.split(": ", 1)[1].strip()
+    raise RuntimeError(f"rustc -vV has no host line:\n{text}")
+
+
+def _write_executable(path: Path, body: str) -> None:
+    path.write_text(body, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+
+
+def _package_windows_clib(work: Path, *, convert: bool) -> dict:
+    """Run package-clib.sh for the Windows triple with cargo mocked out."""
+    work.mkdir(parents=True)
+    crate = work / "crate"
+    out = work / "out"
+    bin_dir = work / "bin"
+    crate.mkdir()
+    out.mkdir()
+    bin_dir.mkdir()
+    include = crate / "include"
+    include.mkdir()
+    for header in (
+        "readcon-core.h",
+        "readcon-core.hpp",
+        "readcon-core-version.h",
+        "readcon-metatensor.h",
+    ):
+        (include / header).write_bytes((ROOT / "include" / header).read_bytes())
+    (crate / "LICENSE").write_text("license\n", encoding="utf-8")
+    (crate / "VERSION").write_text(
+        (ROOT / "VERSION").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (crate / "Cargo.toml").write_text(
+        '[package]\nname = "readcon-core"\nversion = "0.0.0"\nedition = "2021"\n',
+        encoding="utf-8",
+    )
+    host = _rustc_host()
+    if host == _WINDOWS_TARGET:
+        dll_dir = crate / "target" / "release"
+        static_dir = crate / "target" / "clib-static" / "release"
+    else:
+        dll_dir = crate / "target" / _WINDOWS_TARGET / "release"
+        static_dir = crate / "target" / "clib-static" / _WINDOWS_TARGET / "release"
+    cargo_log = work / "cargo-argv.txt"
+    _write_executable(
+        bin_dir / "cargo",
+        "#!/usr/bin/env python3\n"
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "log = Path(os.environ['CARGO_ARGV_LOG'])\n"
+        "with log.open('a', encoding='utf-8') as fh:\n"
+        "    fh.write('\\0'.join(sys.argv[1:]) + '\\n')\n"
+        "dll = Path(os.environ['MOCK_DLL_DIR'])\n"
+        "lib = Path(os.environ['MOCK_LIB_DIR'])\n"
+        "dll.mkdir(parents=True, exist_ok=True)\n"
+        "lib.mkdir(parents=True, exist_ok=True)\n"
+        "(dll / 'readcon_core.dll').write_bytes(b'dll')\n"
+        "(dll / 'readcon_core.dll.lib').write_bytes(b'implib')\n"
+        "(lib / 'readcon_core.lib').write_bytes(b'staticlib')\n",
+    )
+    if convert:
+        _write_executable(
+            bin_dir / "cygpath",
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "path = sys.argv[-1]\n"
+            "log = os.environ.get('CYGPATH_LOG', '')\n"
+            "if log:\n"
+            "    with open(log, 'a', encoding='utf-8') as fh:\n"
+            "        fh.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "marker = 'target/clib-static'\n"
+            "normalized = path.replace('\\\\', '/')\n"
+            "if normalized.endswith(marker) or normalized.endswith(marker + '/'):\n"
+            "    print(os.environ['CYGPATH_SENTINEL'])\n"
+            "else:\n"
+            "    print(path)\n",
+        )
+    env = os.environ.copy()
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    env["SOURCE_DATE_EPOCH"] = "1700000000"
+    env["CARGO_ARGV_LOG"] = str(cargo_log)
+    env["MOCK_DLL_DIR"] = str(dll_dir)
+    env["MOCK_LIB_DIR"] = str(static_dir)
+    env["CYGPATH_SENTINEL"] = "D:/clib-static-sentinel"
+    env["CYGPATH_LOG"] = str(work / "cygpath.txt")
+    done = subprocess.run(
+        [
+            "bash",
+            "scripts/package-clib.sh",
+            str(out),
+            "--root",
+            str(crate),
+            "--target",
+            _WINDOWS_TARGET,
+            "--features",
+            "capi",
+        ],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if done.returncode != 0:
+        raise AssertionError(
+            f"package-clib.sh failed ({done.returncode})\n"
+            f"stdout:\n{done.stdout}\nstderr:\n{done.stderr}"
+        )
+    invocations = [
+        line.split("\0")
+        for line in cargo_log.read_text(encoding="utf-8").splitlines()
+        if line
+    ]
+    build_args = next(args for args in invocations if args and args[0] == "build")
+    rustc_args = next(args for args in invocations if args and args[0] == "rustc")
+    target_index = rustc_args.index("--target-dir")
+    archive = next(out.glob("readcon-core-clib-*.tar.gz"))
+    members: dict[str, bytes] = {}
+    with tarfile.open(archive, "r:gz") as tar:
+        for item in tar.getmembers():
+            if not item.isfile():
+                continue
+            name = item.name.split("/", 1)[1]
+            extracted = tar.extractfile(item)
+            assert extracted is not None
+            members[name] = extracted.read()
+    return {
+        "crate": crate,
+        "build_args": build_args,
+        "static_target_dir": rustc_args[target_index + 1],
+        "members": members,
+    }
 
 
 def run(
@@ -396,6 +535,28 @@ class ReleaseArtifactGuard(unittest.TestCase):
                 argv_log.read_text(encoding="utf-8").splitlines()[0],
                 version_path,
             )
+
+    def test_windows_static_target_dir_is_a_cygpath_when_present(self) -> None:
+        # MSYS path conversion is off while cargo runs, so a Git Bash
+        # /d/a/... --target-dir is rooted on the current drive. The static
+        # cargo rustc must receive cygpath -w output. Without cygpath the
+        # argument stays the POSIX directory the Linux and macOS jobs use.
+        with tempfile.TemporaryDirectory() as tmp:
+            converted = _package_windows_clib(Path(tmp) / "converted", convert=True)
+        self.assertEqual(converted["static_target_dir"], "D:/clib-static-sentinel")
+        self.assertNotIn("--target-dir", converted["build_args"])
+        member = converted["members"]["lib/libreadcon_core.lib"]
+        self.assertEqual(member, b"staticlib")
+        self.assertIn("bin/readcon_core.dll", converted["members"])
+        self.assertNotIn("lib/libreadcon_core.a", converted["members"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plain = _package_windows_clib(Path(tmp) / "plain", convert=False)
+        self.assertEqual(
+            plain["static_target_dir"],
+            str(plain["crate"] / "target" / "clib-static"),
+        )
+        self.assertNotIn("--target-dir", plain["build_args"])
 
     def test_clib_nested_checkout_accepts_the_julia_manifest(self) -> None:
         yml = (ROOT / ".github/workflows/c_lib_tarball.yml").read_text(encoding="utf-8")

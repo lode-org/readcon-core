@@ -274,9 +274,21 @@ else
             done
             static_features+=(static_system_alloc)
             static_feature_csv="$(IFS=,; echo "${static_features[*]}")"
+            # Git Bash `pwd` is /d/a/... . reproducible_rustflags disables
+            # MSYS path conversion so link-arg=/Brepro stays intact. Cargo
+            # then sees --target-dir /d/a/.../target/clib-static as a rooted
+            # path with no drive prefix and joins it onto the current drive,
+            # so readcon_core.lib lands in D:\d\a\...\target\clib-static\release
+            # instead of the directory copied below. cygpath -w is
+            # D:\a\...\target\clib-static, which cargo keeps. Linux and macOS
+            # have no cygpath, so their --target-dir is unchanged.
+            static_target_arg="$STATIC_TARGET_DIR"
+            if command -v cygpath >/dev/null 2>&1; then
+                static_target_arg="$(cygpath -w "$STATIC_TARGET_DIR")"
+            fi
             cargo rustc --release --locked --package readcon-core \
                 ${CARGO_TARGET_ARGS[@]+"${CARGO_TARGET_ARGS[@]}"} \
-                --target-dir "$STATIC_TARGET_DIR" \
+                --target-dir "$static_target_arg" \
                 --features "$static_feature_csv" --lib -- --crate-type=staticlib
             if [[ "$TARGET" != *windows* ]]; then
                 cp -a "$STATIC_LIB_DIR/libreadcon_core.a" "$LIB_DIR/libreadcon_core.a"
