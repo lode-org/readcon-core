@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 import sys
@@ -102,12 +103,28 @@ def test_nested_example_mutation_fails_the_guard(tmp_path: Path) -> None:
     assert _example_guard(tmp_path) == ["sub_probe"]
 
 
+def _load(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
 def test_non_example_timed_build_routes_select_benchmark() -> None:
     asv = json.loads((ROOT / "asv.conf.json").read_text(encoding="utf-8"))
     asv_builds = [
-        command for command in asv["build_command"] if "maturin build" in command
+        command for command in asv["build_command"] if "asv_maturin_build.py" in command
     ]
-    assert asv_builds and all("benchmark" in command for command in asv_builds)
+    assert len(asv_builds) == 1
+    assert "--features" not in asv_builds[0]
+    probe = _load("asv_maturin_build", ROOT / "scripts" / "asv_maturin_build.py")
+    manifest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+    assert probe.selected_features(manifest) == [
+        "python",
+        "chemfiles-from-sources",
+        "benchmark",
+    ]
 
     pixi = tomllib.loads((ROOT / "pixi.toml").read_text(encoding="utf-8"))
     assert "benchmark" in pixi["tasks"]["bench"]
