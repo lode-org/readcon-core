@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file. See [conven
 
 <!-- towncrier release notes start -->
 
+## v0.26.0 - 2026-12-05
+
+### Features
+
+- read_chemfiles takes n_threads, and rkr_read_chemfiles_n_threads and a C++
+  read_chemfiles overload take the same count. It sets the species-scan workers
+  for a frame of at least 65536 atoms without velocities. None or 0 uses the
+  machine count capped at 8, 1 is one worker, and a larger count is capped at
+  64.
+
+### Bugfixes
+
+- A Python gzip or zstd write with n_threads=1 compresses its members on the
+  calling thread. It used to treat 1 as unset and start one deflate worker per
+  core. None and 0 still use the machine default.
+- A chemfiles frame of at least 65536 atoms gets the same kind masses at every
+  scan worker count. When atoms of one symbol had different masses and an empty
+  atomic type, a later scan range could replace the mass that the serial scan
+  keeps.
+- A one-thread compressed read inflates indexed gzip and zstd members in
+  parallel again. An unset decode budget caps inflate workers at the available
+  cores for a one-thread read, for Rust stream_frames, and for C reads. On a
+  one-thread compressed read, decode_threads=1 uses one streaming decoder on
+  the calling thread. When decode_threads is set and at least 2, and n_threads
+  is set, the parse count is the maximum of the two.
+
+
 ## v0.25.1 - 2026-12-04
 
 ### Bugfixes
@@ -2069,6 +2096,7 @@ All notable changes to this project will be documented in this file. See [conven
 - (**version**) v0.1.0 - (fd6972a) - *HaoZeke*
 
 <!-- [[[cog exec(open("scripts/cog_inline.py").read()); emit_changelog_links(cog)]]] -->
+[v0.26.0]: https://github.com/lode-org/readcon-core/compare/v0.25.1...v0.26.0
 [v0.25.1]: https://github.com/lode-org/readcon-core/compare/v0.25.0...v0.25.1
 [v0.25.0]: https://github.com/lode-org/readcon-core/compare/v0.23.2...v0.25.0
 [v0.23.2]: https://github.com/lode-org/readcon-core/compare/v0.23.1...v0.23.2

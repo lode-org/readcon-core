@@ -1,1 +1,0 @@
-A chemfiles frame of at least 65536 atoms gets the same kind masses at every scan worker count. When atoms of one symbol had different masses and an empty atomic type, a later scan range could replace the mass that the serial scan keeps.

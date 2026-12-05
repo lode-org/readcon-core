@@ -4,7 +4,7 @@
   "name": "readcon-core",
   "description": "A CON/convel reader/writer with a shipped C ABI and bindings for C++, Python, Julia, and Fortran.",
   "version": "@VERSION@",
-  "datePublished": "2026-12-03",
+  "datePublished": "2026-12-05",
   "license": "https://spdx.org/licenses/MIT",
   "codeRepository": "https://github.com/lode-org/readcon-core",
   "url": "https://lode-org.github.io/readcon-core",
