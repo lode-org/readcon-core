@@ -83,7 +83,7 @@ Python
     import readcon
 
     # Library version
-    print(readcon.__version__)       # e.g. "0.25.1"
+    print(readcon.__version__)       # e.g. "0.26.0"
     print(readcon.CON_SPEC_VERSION)  # 4
 
     # Per-frame version (from parsed file)
