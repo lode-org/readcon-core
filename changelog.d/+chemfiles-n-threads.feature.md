@@ -1,0 +1,1 @@
+read_chemfiles takes n_threads, and rkr_read_chemfiles_n_threads and a C++ read_chemfiles overload take the same count. It sets the species-scan workers for a frame of at least 65536 atoms without velocities. None or 0 uses the machine count capped at 8, 1 is one worker, and a larger count is capped at 64.
