@@ -613,6 +613,7 @@ unsafe extern "C" {
         sym_of: *mut u32,
         names: *mut [u8; 16],
         masses: *mut f64,
+        canonical_mass: *mut u8,
         max_kinds: u32,
         n_kinds: *mut u32,
         any_extra: *mut u32,
@@ -834,6 +835,7 @@ fn parallel_uniform(
 struct RangeKinds {
     names: [[u8; 16]; 64],
     masses: [f64; 64],
+    canonical_mass: [u8; 64],
     n_kinds: u32,
     any_extra: u32,
     any_props: u32,
@@ -858,6 +860,7 @@ fn parallel_mixed(
         ranges.push(RangeKinds {
             names: [[0; 16]; 64],
             masses: [0.0; 64],
+            canonical_mass: [0; 64],
             n_kinds: 0,
             any_extra: 0,
             any_props: 0,
@@ -882,6 +885,7 @@ fn parallel_mixed(
                         (sym_bits as *mut u32).add(range.begin),
                         range.names.as_mut_ptr(),
                         range.masses.as_mut_ptr(),
+                        range.canonical_mass.as_mut_ptr(),
                         64,
                         &mut range.n_kinds,
                         &mut range.any_extra,
@@ -913,10 +917,11 @@ fn parallel_mixed(
                 .unwrap_or(0);
             let text = std::str::from_utf8(&range.names[local][..end]).unwrap_or("X");
             let global = kinds.iter().position(|kind| kind.symbol.as_ref() == text);
+            // The full scan's mass after this range: a canonical mass in the
+            // range wins, and otherwise the range only fills a mass at 1.0.
             let global = if let Some(global) = global {
-                let mass = range.masses[local];
-                if mass > 0.0 && (kinds[global].mass == 1.0 || mass != 1.0) {
-                    kinds[global].mass = mass;
+                if range.canonical_mass[local] != 0 || kinds[global].mass == 1.0 {
+                    kinds[global].mass = range.masses[local];
                 }
                 global
             } else {
@@ -1955,6 +1960,50 @@ H -0.240  0.927  0.000
             assert_eq!(left.x_at(index), right.x_at(index));
             assert_eq!(left.y_at(index), right.y_at(index));
             assert_eq!(left.z_at(index), right.z_at(index));
+        }
+    }
+
+    /// Water with per-atom H masses. With `typed_middle` false every H has an
+    /// empty atomic type, so its mass only fills a kind mass still at 1.0.
+    fn water_with_masses(n: usize, typed_middle: bool) -> Frame {
+        let middle_h = (n / 2) | 1;
+        let last_h = if n.is_multiple_of(2) { n - 1 } else { n - 2 };
+        let mut frame = Frame::new();
+        for index in 0..n {
+            let hydrogen = index % 2 == 1;
+            let mut atom = Atom::new(if hydrogen { "H" } else { "O" });
+            if hydrogen && !(typed_middle && index == middle_h) {
+                atom.set_atomic_type("");
+                atom.set_mass(0.0);
+            }
+            if index == 1 {
+                atom.set_mass(2.0);
+            }
+            if index == last_h {
+                atom.set_mass(3.0);
+            }
+            frame.add_atom(&atom, [index as f64 * 0.001, 0.0, 0.0], None);
+        }
+        frame.set_cell(&UnitCell::new([100.0, 100.0, 100.0]));
+        frame
+    }
+
+    /// Kind masses from the wide scan match the serial scan at every split.
+    #[test]
+    fn a_wide_mixed_read_keeps_the_serial_kind_masses_at_every_count() {
+        for typed_middle in [false, true] {
+            let narrow = water_with_masses(65_535, typed_middle);
+            let serial = con_frame_from_chemfiles_at(&narrow, None, None).unwrap();
+            let expected = serial.header.masses_per_type.clone();
+            assert_eq!(expected[1], if typed_middle { 1.008 } else { 2.0 });
+            let wide = water_with_masses(65_537, typed_middle);
+            for request in [Some(1), Some(2), Some(3), Some(8), None] {
+                let frame = con_frame_from_chemfiles_at(&wide, None, request).unwrap();
+                assert_eq!(
+                    frame.header.masses_per_type, expected,
+                    "typed_middle={typed_middle} {request:?}"
+                );
+            }
         }
     }
 
