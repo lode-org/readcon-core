@@ -6777,11 +6777,12 @@ pub unsafe extern "C" fn rkr_read_chemfiles(
 }
 
 /// Like [`rkr_read_chemfiles`], with an explicit worker count for the
-/// wide-frame species scan.
+/// species scan of a frame with at least 65536 atoms and no velocities.
+/// Smaller frames scan on the calling thread.
 ///
 /// `n_threads == 0` uses `available_parallelism` clamped to 1..=8.
 /// `n_threads == 1` scans on one worker. `n_threads >= 2` uses that
-/// many workers, and never more workers than atoms.
+/// many workers, at most 64 and never more workers than atoms.
 ///
 /// # Safety
 /// Same contract as [`rkr_read_chemfiles`].

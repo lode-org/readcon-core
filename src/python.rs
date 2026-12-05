@@ -10569,7 +10569,8 @@ fn read_pdb<'py>(
 /// ``topology`` is a companion topology file (``set_topology_file``).
 /// ``guess_bonds`` calls chemfiles bond guessing when the frame has none.
 /// ``n_threads`` of ``None`` or ``0`` keeps the machine worker count, capped
-/// at 8. ``1`` scans a wide frame on one worker.
+/// at 8. ``1`` scans a frame of at least 65536 atoms on one worker. A larger
+/// count is capped at 64.
 ///
 /// Raises ``RuntimeError`` if this wheel was built without chemfiles (install
 /// ``readcon-chemfiles``), ``OSError`` on I/O failure, ``ValueError`` on bad frames.

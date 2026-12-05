@@ -1332,11 +1332,12 @@ pub fn con_frames_from_trajectory_path_with<P: AsRef<Path>>(
 }
 
 /// [`con_frames_from_trajectory_path_with`] with a worker count for the
-/// wide-frame species scan.
+/// species scan of a frame with at least 65536 atoms and no velocities.
+/// Smaller frames scan on the calling thread.
 ///
 /// `n_threads` of `None` or `Some(0)` uses `available_parallelism` clamped
 /// to `1..=8`. `Some(1)` scans on one worker. `Some(n)` with `n >= 2`
-/// uses `n` workers, and never more workers than atoms.
+/// uses `n` workers, at most 64 and never more workers than atoms.
 pub fn con_frames_from_trajectory_path_with_threads<P: AsRef<Path>>(
     path: P,
     opts: &ChemfilesReadOpts,

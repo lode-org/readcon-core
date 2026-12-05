@@ -1318,7 +1318,8 @@ inline std::vector<ConFrame> read_chemfiles(const std::filesystem::path &path) {
 /// Read every chemfiles step with an explicit worker count.
 ///
 /// `n_threads == 0` uses the machine count, capped at 8. `n_threads == 1`
-/// scans a wide frame on one worker.
+/// scans a frame of at least 65536 atoms on one worker. A larger count is
+/// capped at 64.
 inline std::vector<ConFrame>
 read_chemfiles(const std::filesystem::path &path, std::size_t n_threads) {
     size_t num_frames = 0;
