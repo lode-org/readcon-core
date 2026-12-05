@@ -7,6 +7,8 @@ on:
       - "fix/**"
       - "feat/**"
       - "ci/**"
+      - develop
+      - "bench/**"
     paths:
       - 'src/**'
       - 'tests/python/**'
@@ -46,7 +48,7 @@ on:
       - 'pyproject.toml'
       - '.github/workflows/ci_python.yml'
   pull_request:
-    branches: [main]
+    branches: [main, develop]
     paths:
       - 'src/**'
       - 'tests/python/**'

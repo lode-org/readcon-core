@@ -19,6 +19,8 @@ on:
       - "fix/**"
       - "feat/**"
       - "ci/**"
+      - develop
+      - "bench/**"
   pull_request:
   workflow_dispatch:
 

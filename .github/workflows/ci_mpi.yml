@@ -8,8 +8,10 @@ on:
       - "feat/**"
       - "perf/**"
       - "ci/**"
+      - develop
+      - "bench/**"
   pull_request:
-    branches: [main]
+    branches: [main, develop]
   workflow_dispatch:
 
 jobs:
