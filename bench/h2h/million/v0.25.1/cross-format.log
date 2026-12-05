@@ -1,0 +1,1386 @@
+note OVITO 3.17.2 reads extended XYZ periodicity and an out-of-cell second frame without wrapping or repeating frame 0.
+note A timed write is rejected unless its file is non-empty, inside that format's size range, and reads back at the full atom count. That check runs after the clock stops.
+note Every write sample, including 1M readcon-con, is the interleaved fresh-process measurement from this session. The sample count is 12 for every structure, for every tool. The clock is serialize and store of a structure that already exists: see each row's Clock note. Chemfiles has no CON writer, so its write cell is 'no writer'.
+commit b9482f1bc9ca48f2da71c87b83ef4190d02b547d
+versions {"MDAnalysis": "2.11.0", "ase": "3.29.0", "chemfiles": "0.10.4", "extxyz": "0.4.6", "extxyz-ng": "not installed: 0.0.2 replaces the extxyz 0.4.6 import; extxyz 0.4.6 kept", "gemmi": "not installed", "h5py": "not installed", "mdcompress": "not installed", "mdtraj": "1.11.2", "numpy": "2.5.4", "ovito": "3.17.2", "readcon": "0.25.1"}
+ovito-extxyz {"drift_max_abs": 0.0, "file_frame1": [1.2, 6.4, -0.3], "file_pbc": [true, true, false], "frames": 2, "ovito": "3.17.2", "pbc_matches": true, "read_frame1": [1.2, 6.4, -0.3], "read_pbc": [[true, true, false], [true, true, false]], "stuck_on_frame0": false, "wrapped_into_cell": false}
+warmup 1 percentile type7 serial 1 samples 1k=12 100k=12 1M=12 traj=12
+fresh process per sample, taskset -c 0,1,2,3,4,5,6,7, rotate order each sample
+loadavg 0.22 0.67 0.44 1/299 14512
+governor {"0": "absent", "1": "absent", "2": "absent", "3": "absent", "4": "absent", "5": "absent", "6": "absent", "7": "absent"}
+cpu_mhz 2400.0
+warm reads the file once before the clock; cold drops the page cache after warmup
+every timed read copies positions and the cell into numpy and checks the sum
+loadavg-shard 1M 0.53
+frames 1M n_frames 1 unique 1
+note chemfiles has no native CON format; the chemfiles-con row copies positions and the cell out of a chemfiles Frame filled from readcon.
+note chemfiles compression library (bundled) opens {"bz2": true, "gz": true, "trr": true, "xz": true}
+note mda-h5md omitted; MDAnalysis 2.11.0 H5MDReader needs h5py, which is not installed.
+note mda-mmcif omitted; MDAnalysis 2.11.0 MMCIFReader needs gemmi, which is not installed.
+note MDAnalysis 2.11.0 on DCD, XTC, NetCDF, TRR, XYZ, PDB, H5MD and mmCIF where those readers import. Cells are orthogonal, so the 2.11 triclinic wrap does not apply.
+note extxyz-ng 0.0.2 was not added. Installing that wheel on the default path replaces the extxyz 0.4.6 module (same import name, no read_dicts). extxyz 0.4.6 stays. The side prefix build/bench/extxyz-ng-0.0.2 was not present, so there is no read arm. bench/h2h/install_extxyz_ng.sh installs the hashed wheel there.
+note mdcompress 1.0.0 is not on PyPI. The refresh-bio binary and its in-memory reader were not both available, so the row is omitted.
+unsupported 1M mda-pdb unsupported: PDB atom serial is five digits (max 99999 atoms)
+read warm 1M readcon-con-fresh-ncpu 0.128064 0.009549 n 12
+sample 0.122622671
+sample 0.126746515
+sample 0.122432030
+sample 0.131073549
+sample 0.130339100
+sample 0.135276696
+sample 0.154550650
+sample 0.116154544
+sample 0.143675462
+sample 0.118354465
+sample 0.125392727
+sample 0.129382111
+read warm 1M readcon-con-fresh-serial 0.139601 0.006343 n 12
+sample 0.157705921
+sample 0.164046382
+sample 0.159005254
+sample 0.139586535
+sample 0.137836383
+sample 0.139555134
+sample 0.139615035
+sample 0.137009804
+sample 0.136713146
+sample 0.141249307
+sample 0.141284315
+sample 0.139449931
+note 1M readcon-con fresh-process read: readcon-con-fresh-ncpu at 8 workers 0.1281 s; readcon-con-fresh-serial at 1 worker 0.1396 s. The table row is the interleaved serial measurement. Each arm passes its worker count to read_con explicitly (a plain CON read stays single-threaded unless the count is >= 2), same warmup and sample count (12). Each median is the type-7 median of the recorded samples.
+order read-warm 1M 0 readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-con chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz
+order read-warm 1M 1 readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-con chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con
+order read-warm 1M 2 readcon-con-zst readcon-chemfiles chemfiles-con chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz
+order read-warm 1M 3 readcon-chemfiles chemfiles-con chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst
+order read-warm 1M 4 chemfiles-con chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles
+order read-warm 1M 5 chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-con
+order read-warm 1M 6 chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-con chemfiles-xyz
+order read-warm 1M 7 chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-con chemfiles-xyz chemfiles-xyz-gz
+order read-warm 1M 8 chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-con chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz
+order read-warm 1M 9 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-con chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2
+order read-warm 1M 10 chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-con chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr
+order read-warm 1M 11 chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-con chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf
+order read-cold 1M 0 readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-con chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz
+order read-cold 1M 1 readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-con chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con
+order read-cold 1M 2 readcon-con-zst readcon-chemfiles chemfiles-con chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz
+order read-cold 1M 3 readcon-chemfiles chemfiles-con chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst
+order read-cold 1M 4 chemfiles-con chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles
+order read-cold 1M 5 chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-con
+order read-cold 1M 6 chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-con chemfiles-xyz
+order read-cold 1M 7 chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-con chemfiles-xyz chemfiles-xyz-gz
+order read-cold 1M 8 chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-con chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz
+order read-cold 1M 9 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-con chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2
+order read-cold 1M 10 chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-con chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr
+order read-cold 1M 11 chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-con chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf
+order write 1M 0 readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz
+order write 1M 1 readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con
+order write 1M 2 readcon-con-zst readcon-chemfiles chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz
+order write 1M 3 readcon-chemfiles chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst
+order write 1M 4 chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles
+order write 1M 5 chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-xyz
+order write 1M 6 chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-xyz chemfiles-xyz-gz
+order write 1M 7 chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz
+order write 1M 8 chemfiles-trr chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2
+order write 1M 9 chemfiles-ncdf chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr
+order write 1M 10 chemfiles-dcd chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf
+order write 1M 11 chemfiles-xtc chemfiles-pdb chemfiles-gro chemfiles-pdb-gz chemfiles-gro-gz chemfiles-pdb-xz chemfiles-gro-xz ase-extxyz ase-extxyz-gz mda-xyz readcon-conbin mda-dcd mda-xtc mda-ncdf mda-trr mdtraj-ncdf mdtraj-dcd mdtraj-xtc ovito-xyz ovito-xyz-gz readcon-con readcon-con-gz readcon-con-zst readcon-chemfiles chemfiles-xyz chemfiles-xyz-gz chemfiles-xyz-xz chemfiles-xyz-bz2 chemfiles-trr chemfiles-ncdf chemfiles-dcd
+checksum warm 1M readcon-con expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M readcon-con 0.146926 0.009169 rss 352966656 bytes 85299767 loses none
+sample 0.138428796
+sample 0.138640847
+sample 0.136079802
+sample 0.149347624
+sample 0.179352073
+sample 0.149360982
+sample 0.159526898
+sample 0.145955898
+sample 0.147896831
+sample 0.142738558
+sample 0.140696157
+sample 0.149150658
+checksum cold 1M readcon-con expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M readcon-con 0.155999 0.007409 rss 353024000 bytes 85299767 loses none
+sample 0.176111497
+sample 0.156077546
+sample 0.157866513
+sample 0.155920910
+sample 0.160020333
+sample 0.155353497
+sample 0.151609670
+sample 0.166341088
+sample 0.144444367
+sample 0.151494659
+sample 0.147112552
+sample 0.158647057
+write 1M readcon-con 0.311864 0.008594 rss 613537792 bytes 85299767 loses none
+sample 0.306702775
+sample 0.304666869
+sample 0.318664514
+sample 0.308501120
+sample 0.311417289
+sample 0.304003389
+sample 0.321182048
+sample 0.315973100
+sample 0.313680817
+sample 0.331165876
+sample 0.312021002
+sample 0.311706301
+checksum warm 1M readcon-con-gz expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M readcon-con-gz 0.287731 0.018703 rss 411521024 bytes 29614353 loses none
+sample 0.285600453
+sample 0.318988146
+sample 0.265388610
+sample 0.285371562
+sample 0.302751052
+sample 0.303324053
+sample 0.289668703
+sample 0.285793373
+sample 0.303714886
+sample 0.271685181
+sample 0.280648554
+sample 0.293476088
+checksum cold 1M readcon-con-gz expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M readcon-con-gz 0.303689 0.036375 rss 411553792 bytes 29614353 loses none
+sample 0.323147425
+sample 0.303718023
+sample 0.302634751
+sample 0.303659583
+sample 0.335457776
+sample 0.332181948
+sample 0.287062609
+sample 0.321412828
+sample 0.323314962
+sample 0.286067422
+sample 0.285603315
+sample 0.280276900
+write 1M readcon-con-gz 0.403571 0.035528 rss 700526592 bytes 29614353 loses none
+sample 0.401247919
+sample 0.431883097
+sample 0.406393020
+sample 0.405893628
+sample 0.452768825
+sample 0.380317904
+sample 0.448500097
+sample 0.396751691
+sample 0.397730581
+sample 0.436407393
+sample 0.383958954
+sample 0.400205416
+checksum warm 1M readcon-con-zst expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M readcon-con-zst 0.242149 0.011208 rss 426489856 bytes 28262749 loses none
+sample 0.234944238
+sample 0.276048030
+sample 0.236085431
+sample 0.248044370
+sample 0.252251709
+sample 0.243847557
+sample 0.243265358
+sample 0.239371670
+sample 0.259146076
+sample 0.228123308
+sample 0.238488747
+sample 0.241033533
+checksum cold 1M readcon-con-zst expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M readcon-con-zst 0.255078 0.026031 rss 426598400 bytes 28262749 loses none
+sample 0.263238050
+sample 0.260956738
+sample 0.260057533
+sample 0.279418329
+sample 0.263197659
+sample 0.250098020
+sample 0.276647020
+sample 0.249062528
+sample 0.231726149
+sample 0.238993627
+sample 0.228975520
+sample 0.229659978
+write 1M readcon-con-zst 0.285327 0.005492 rss 779616256 bytes 28262749 loses none
+sample 0.282355233
+sample 0.286184773
+sample 0.280314670
+sample 0.283737636
+sample 0.277933349
+sample 0.285719774
+sample 0.302089885
+sample 0.291040788
+sample 0.290885110
+sample 0.284934404
+sample 0.286231784
+sample 0.280547256
+checksum warm 1M readcon-chemfiles expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M readcon-chemfiles 0.221936 0.017197 rss 311701504 bytes 26758136 loses velocities,constraints,precision
+sample 0.218456671
+sample 0.261407947
+sample 0.207578441
+sample 0.194949137
+sample 0.221620271
+sample 0.222252691
+sample 0.227519362
+sample 0.234081135
+sample 0.229364489
+sample 0.202186087
+sample 0.227127117
+sample 0.211852503
+checksum cold 1M readcon-chemfiles expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M readcon-chemfiles 0.226051 0.016791 rss 311674880 bytes 26758136 loses velocities,constraints,precision
+sample 0.237286283
+sample 0.234113358
+sample 0.269704292
+sample 0.229231858
+sample 0.266190299
+sample 0.225381570
+sample 0.219868251
+sample 0.226719850
+sample 0.206811762
+sample 0.221956492
+sample 0.212858689
+sample 0.201986912
+write 1M readcon-chemfiles 0.186989 0.003135 rss 514177024 bytes 44255076 loses velocities,constraints,precision
+sample 0.186747053
+sample 0.184761432
+sample 0.183975249
+sample 0.185478842
+sample 0.185822358
+sample 0.189238555
+sample 0.191054705
+sample 0.187246895
+sample 0.189669606
+sample 0.188166410
+sample 0.184435112
+sample 0.187230721
+checksum warm 1M chemfiles-con expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M chemfiles-con 0.168397 0.011831 rss 346296320 bytes 85299767 loses masses,velocities,constraints
+sample 0.159315078
+sample 0.167309489
+sample 0.157934090
+sample 0.153610275
+sample 0.170832626
+sample 0.178707890
+sample 0.169834377
+sample 0.167023539
+sample 0.169483732
+sample 0.159547442
+sample 0.172784502
+sample 0.182130160
+checksum cold 1M chemfiles-con expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M chemfiles-con 0.175993 0.012269 rss 346378240 bytes 85299767 loses masses,velocities,constraints
+sample 0.205608987
+sample 0.180032268
+sample 0.173221257
+sample 0.177591395
+sample 0.180075636
+sample 0.177634079
+sample 0.165098180
+sample 0.180309475
+sample 0.165865491
+sample 0.174394154
+sample 0.166768715
+sample 0.168109182
+write 1M chemfiles-con no writer
+checksum warm 1M chemfiles-xyz expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M chemfiles-xyz 0.219293 0.015674 rss 243953664 bytes 26758136 loses masses,velocities,constraints,precision
+sample 0.206221133
+sample 0.216522601
+sample 0.202849597
+sample 0.199753698
+sample 0.219883187
+sample 0.224549939
+sample 0.219279134
+sample 0.220208484
+sample 0.219306763
+sample 0.223581895
+sample 0.227137409
+sample 0.201907489
+checksum cold 1M chemfiles-xyz expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M chemfiles-xyz 0.236684 0.021119 rss 243947520 bytes 26758136 loses masses,velocities,constraints,precision
+sample 0.252095571
+sample 0.236547754
+sample 0.236821050
+sample 0.245712261
+sample 0.240765402
+sample 0.241813709
+sample 0.216129689
+sample 0.243334022
+sample 0.222950604
+sample 0.221216171
+sample 0.220652548
+sample 0.211445079
+write 1M chemfiles-xyz 0.337117 0.008783 rss 532561920 bytes 26758136 loses masses,velocities,constraints,precision
+sample 0.334444330
+sample 0.335080908
+sample 0.335464104
+sample 0.342676550
+sample 0.338130177
+sample 0.337674603
+sample 0.350311935
+sample 0.348757451
+sample 0.348701097
+sample 0.335595596
+sample 0.335208169
+sample 0.336559290
+checksum warm 1M chemfiles-xyz-gz expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M chemfiles-xyz-gz 0.415360 0.020206 rss 244199424 bytes 8707015 loses masses,velocities,constraints,precision
+sample 0.400821583
+sample 0.425960488
+sample 0.397550945
+sample 0.390212193
+sample 0.416643871
+sample 0.441314371
+sample 0.423717698
+sample 0.416342201
+sample 0.419040406
+sample 0.402486988
+sample 0.414377161
+sample 0.395625535
+checksum cold 1M chemfiles-xyz-gz expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M chemfiles-xyz-gz 0.421601 0.014976 rss 244195328 bytes 8707015 loses masses,velocities,constraints,precision
+sample 0.479710274
+sample 0.419876862
+sample 0.412680257
+sample 0.423324364
+sample 0.424148888
+sample 0.431156566
+sample 0.424388730
+sample 0.431975830
+sample 0.413433474
+sample 0.406379872
+sample 0.400527351
+sample 0.404355246
+write 1M chemfiles-xyz-gz 3.771780 0.066459 rss 532883456 bytes 8707015 loses masses,velocities,constraints,precision
+sample 3.730550143
+sample 3.730659345
+sample 3.745024927
+sample 3.762897622
+sample 3.731878464
+sample 4.032922870
+sample 3.832256953
+sample 3.878726432
+sample 3.788900576
+sample 3.748046499
+sample 3.780662877
+sample 3.800177566
+checksum warm 1M chemfiles-xyz-xz expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M chemfiles-xyz-xz 1.051682 0.042545 rss 252526592 bytes 7168148 loses masses,velocities,constraints,precision
+sample 1.019408855
+sample 1.063569748
+sample 1.019130177
+sample 1.013219616
+sample 1.123565433
+sample 1.063977958
+sample 1.060018298
+sample 1.064532922
+sample 1.043346125
+sample 1.079252621
+sample 1.022292459
+sample 1.039138096
+checksum cold 1M chemfiles-xyz-xz expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M chemfiles-xyz-xz 1.068871 0.024408 rss 252551168 bytes 7168148 loses masses,velocities,constraints,precision
+sample 1.278922936
+sample 1.058759259
+sample 1.061148809
+sample 1.069021047
+sample 1.078239205
+sample 1.075475816
+sample 1.074769469
+sample 1.130691529
+sample 1.068721167
+sample 1.029674011
+sample 1.029843653
+sample 1.030755062
+write 1M chemfiles-xyz-xz 19.345793 1.372446 rss 541145088 bytes 7168148 loses masses,velocities,constraints,precision
+sample 18.487293842
+sample 19.054202055
+sample 17.691237376
+sample 19.360984827
+sample 17.418683586
+sample 19.654618619
+sample 18.232109474
+sample 19.330601629
+sample 19.485475224
+sample 20.673543158
+sample 20.219918924
+sample 22.646741943
+checksum warm 1M chemfiles-xyz-bz2 expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M chemfiles-xyz-bz2 1.568010 0.031953 rss 246597632 bytes 6947617 loses masses,velocities,constraints,precision
+sample 1.632931897
+sample 1.577824444
+sample 1.544057104
+sample 1.528250903
+sample 1.588507942
+sample 1.650378329
+sample 1.551681709
+sample 1.550036899
+sample 1.565304195
+sample 1.570714997
+sample 1.528822808
+sample 1.573955336
+checksum cold 1M chemfiles-xyz-bz2 expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M chemfiles-xyz-bz2 1.604661 0.069743 rss 246542336 bytes 6947617 loses masses,velocities,constraints,precision
+sample 1.697761152
+sample 1.651669569
+sample 1.606144254
+sample 1.612621084
+sample 1.603177480
+sample 1.629302180
+sample 1.531322764
+sample 1.564460127
+sample 1.634080857
+sample 1.549634275
+sample 1.546187723
+sample 1.582471243
+write 1M chemfiles-xyz-bz2 1.737579 0.078354 rss 535183360 bytes 6947617 loses masses,velocities,constraints,precision
+sample 1.760111068
+sample 1.785099516
+sample 1.707511040
+sample 1.739020594
+sample 1.808016451
+sample 1.722779173
+sample 1.707725229
+sample 1.907170103
+sample 1.736137688
+sample 1.714057567
+sample 1.706831930
+sample 1.876294626
+checksum warm 1M chemfiles-trr expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M chemfiles-trr 0.095802 0.009823 rss 280772608 bytes 24000120 loses masses,constraints,precision
+sample 0.098573013
+sample 0.096858287
+sample 0.083228794
+sample 0.083407484
+sample 0.094744965
+sample 0.103833084
+sample 0.101282422
+sample 0.101610301
+sample 0.092872142
+sample 0.097759459
+sample 0.079325641
+sample 0.091433386
+checksum cold 1M chemfiles-trr expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M chemfiles-trr 0.115027 0.007684 rss 280784896 bytes 24000120 loses masses,constraints,precision
+sample 0.116818294
+sample 0.113428847
+sample 0.115791390
+sample 0.123834471
+sample 0.119192914
+sample 0.110965272
+sample 0.116361517
+sample 0.101920779
+sample 0.106014468
+sample 0.093938249
+sample 0.153819797
+sample 0.114262574
+write 1M chemfiles-trr 0.074074 0.009612 rss 593192960 bytes 24000120 loses masses,constraints,precision
+sample 0.072713305
+sample 0.066979362
+sample 0.057979889
+sample 0.072804735
+sample 0.077070185
+sample 0.079803198
+sample 0.070011391
+sample 0.081180692
+sample 0.079995693
+sample 0.075342539
+sample 0.078561240
+sample 0.067003738
+checksum warm 1M chemfiles-ncdf expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M chemfiles-ncdf 0.083875 0.006726 rss 280053760 bytes 24000800 loses masses,constraints,precision
+sample 0.081459118
+sample 0.081671471
+sample 0.073714710
+sample 0.068928893
+sample 0.087690007
+sample 0.094144008
+sample 0.086844448
+sample 0.090308828
+sample 0.083854470
+sample 0.083143156
+sample 0.083895818
+sample 0.092624735
+checksum cold 1M chemfiles-ncdf expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M chemfiles-ncdf 0.108166 0.009613 rss 280088576 bytes 24000800 loses masses,constraints,precision
+sample 0.118666853
+sample 0.115477639
+sample 0.113558442
+sample 0.106435431
+sample 0.115975477
+sample 0.121127763
+sample 0.108852684
+sample 0.087696882
+sample 0.107478942
+sample 0.106624258
+sample 0.104651077
+sample 0.099504184
+write 1M chemfiles-ncdf 0.049534 0.005265 rss 592527360 bytes 24000800 loses masses,constraints,precision
+sample 0.051056905
+sample 0.044496006
+sample 0.048719047
+sample 0.050349467
+sample 0.046925002
+sample 0.055478821
+sample 0.048507547
+sample 0.061728463
+sample 0.050626719
+sample 0.046243908
+sample 0.068884947
+sample 0.046814656
+checksum warm 1M chemfiles-dcd expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M chemfiles-dcd 0.067574 0.007899 rss 199960576 bytes 12000196 loses masses,velocities,constraints,precision; interval unit: AKMA
+sample 0.062043709
+sample 0.071386194
+sample 0.057915470
+sample 0.057139565
+sample 0.068421580
+sample 0.070102466
+sample 0.068504906
+sample 0.073794350
+sample 0.066726905
+sample 0.065594859
+sample 0.069470410
+sample 0.060786479
+checksum cold 1M chemfiles-dcd expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M chemfiles-dcd 0.077456 0.006246 rss 200060928 bytes 12000196 loses masses,velocities,constraints,precision; interval unit: AKMA
+sample 0.086454394
+sample 0.087336845
+sample 0.080253611
+sample 0.075834493
+sample 0.078359223
+sample 0.090438255
+sample 0.074727448
+sample 0.066594868
+sample 0.076143387
+sample 0.068050111
+sample 0.076552803
+sample 0.079444624
+write 1M chemfiles-dcd 0.028449 0.004693 rss 492462080 bytes 12000196 loses masses,velocities,constraints,precision; interval unit: AKMA
+sample 0.026001209
+sample 0.028558481
+sample 0.032075939
+sample 0.022250370
+sample 0.029787089
+sample 0.024439989
+sample 0.025975375
+sample 0.033807041
+sample 0.029247953
+sample 0.028340232
+sample 0.022921364
+sample 0.031776725
+checksum warm 1M chemfiles-xtc expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M chemfiles-xtc 0.090322 0.007033 rss 203925504 bytes 3720100 loses masses,velocities,constraints,precision
+sample 0.088370978
+sample 0.088753637
+sample 0.078262928
+sample 0.076533521
+sample 0.095063125
+sample 0.098414057
+sample 0.092766540
+sample 0.093210678
+sample 0.088118592
+sample 0.091890569
+sample 0.091930698
+sample 0.079023757
+checksum cold 1M chemfiles-xtc expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M chemfiles-xtc 0.098240 0.011619 rss 204068864 bytes 3720100 loses masses,velocities,constraints,precision
+sample 0.106295466
+sample 0.104943968
+sample 0.100455294
+sample 0.099247834
+sample 0.103376577
+sample 0.100599695
+sample 0.094882138
+sample 0.082650651
+sample 0.097232612
+sample 0.083399473
+sample 0.090460579
+sample 0.087317250
+write 1M chemfiles-xtc 0.038599 0.005062 rss 492462080 bytes 3720100 loses masses,velocities,constraints,precision
+sample 0.036228421
+sample 0.038395082
+sample 0.040078462
+sample 0.035703751
+sample 0.041917607
+sample 0.040984524
+sample 0.038803519
+sample 0.042046793
+sample 0.033917034
+sample 0.035936677
+sample 0.037614359
+sample 0.049139501
+checksum warm 1M chemfiles-pdb expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M chemfiles-pdb 2.099071 0.049706 rss 1348575232 bytes 79000093 loses masses,velocities,constraints,precision
+sample 2.021753845
+sample 2.089342077
+sample 2.042493173
+sample 2.082696082
+sample 2.141321587
+sample 2.186567444
+sample 2.141779169
+sample 2.109533525
+sample 2.084084852
+sample 2.117119251
+sample 2.108800855
+sample 2.045765205
+checksum cold 1M chemfiles-pdb expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M chemfiles-pdb 2.131351 0.089984 rss 1348595712 bytes 79000093 loses masses,velocities,constraints,precision
+sample 2.348488618
+sample 2.155181204
+sample 2.228637237
+sample 2.222704106
+sample 2.096150439
+sample 2.146394305
+sample 2.130238952
+sample 2.085561110
+sample 2.132462414
+sample 2.056058298
+sample 2.071628611
+sample 2.036784788
+write 1M chemfiles-pdb 1.053388 0.030756 rss 1632233472 bytes 79000093 loses masses,velocities,constraints,precision
+sample 1.022400784
+sample 1.032527257
+sample 1.025554031
+sample 1.071942183
+sample 1.058861744
+sample 1.090509928
+sample 1.051248329
+sample 1.177126226
+sample 1.045562545
+sample 1.055527165
+sample 1.055800804
+sample 1.027923524
+checksum warm 1M chemfiles-gro expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M chemfiles-gro 0.442961 0.032278 rss 415297536 bytes 69000069 loses masses,constraints,precision
+sample 0.427592355
+sample 0.496956145
+sample 0.426765438
+sample 0.484943255
+sample 0.464529925
+sample 0.449589583
+sample 0.465852419
+sample 0.439546709
+sample 0.446376025
+sample 0.432708964
+sample 0.432523123
+sample 0.432602153
+checksum cold 1M chemfiles-gro expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M chemfiles-gro 0.451708 0.021821 rss 415369216 bytes 69000069 loses masses,constraints,precision
+sample 0.499670286
+sample 0.495333495
+sample 0.476640762
+sample 0.450508464
+sample 0.451528647
+sample 0.459398500
+sample 0.445178830
+sample 0.466012331
+sample 0.451887172
+sample 0.447195769
+sample 0.428913315
+sample 0.445805145
+write 1M chemfiles-gro 0.590111 0.027889 rss 721242112 bytes 69000069 loses masses,constraints,precision
+sample 0.577299567
+sample 0.593904752
+sample 0.576227358
+sample 0.595429154
+sample 0.605377127
+sample 0.618179655
+sample 0.578372491
+sample 0.731331665
+sample 0.581461419
+sample 0.583361840
+sample 0.586317761
+sample 0.629053193
+checksum warm 1M chemfiles-pdb-gz expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M chemfiles-pdb-gz 2.362738 0.049253 rss 1348773888 bytes 13689094 loses masses,velocities,constraints,precision
+sample 2.366086632
+sample 2.325298659
+sample 2.297239920
+sample 2.430816823
+sample 2.359388500
+sample 2.407959488
+sample 2.401460054
+sample 2.390217765
+sample 2.355534948
+sample 2.389385988
+sample 2.349934639
+sample 2.303968978
+checksum cold 1M chemfiles-pdb-gz expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M chemfiles-pdb-gz 2.427659 0.098523 rss 1348806656 bytes 13689094 loses masses,velocities,constraints,precision
+sample 2.630713185
+sample 2.431481535
+sample 2.435057555
+sample 2.576935985
+sample 2.370419228
+sample 2.376046823
+sample 2.592010419
+sample 2.389345521
+sample 2.423837184
+sample 2.438571782
+sample 2.279153271
+sample 2.288782581
+write 1M chemfiles-pdb-gz 4.095705 0.218498 rss 1632448512 bytes 13689094 loses masses,velocities,constraints,precision
+sample 4.238449358
+sample 4.104255233
+sample 3.983430835
+sample 4.238712553
+sample 4.028941040
+sample 4.128656695
+sample 3.955415707
+sample 4.548512840
+sample 4.195822264
+sample 3.979387177
+sample 3.989497961
+sample 4.087155498
+checksum warm 1M chemfiles-gro-gz expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M chemfiles-gro-gz 0.574405 0.011057 rss 415496192 bytes 5911400 loses masses,constraints,precision
+sample 0.651541544
+sample 0.564450356
+sample 0.553954022
+sample 0.555993091
+sample 0.586933406
+sample 0.575373675
+sample 0.581751221
+sample 0.574734431
+sample 0.574074776
+sample 0.581651905
+sample 0.572676372
+sample 0.573069918
+checksum cold 1M chemfiles-gro-gz expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M chemfiles-gro-gz 0.586906 0.028556 rss 415531008 bytes 5911400 loses masses,constraints,precision
+sample 0.628207378
+sample 0.570789083
+sample 0.594236349
+sample 0.591636588
+sample 0.577437617
+sample 0.602859363
+sample 0.608916589
+sample 0.582175374
+sample 0.626012246
+sample 0.559143045
+sample 0.578321491
+sample 0.570959806
+write 1M chemfiles-gro-gz 2.187178 0.106284 rss 721494016 bytes 5911400 loses masses,constraints,precision
+sample 2.162432475
+sample 2.154431017
+sample 2.198347578
+sample 2.400203426
+sample 2.326322524
+sample 2.152743515
+sample 2.160530469
+sample 2.435730455
+sample 2.244944980
+sample 2.153297080
+sample 2.176007459
+sample 2.237771564
+checksum warm 1M chemfiles-pdb-xz expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M chemfiles-pdb-xz 3.110978 0.068410 rss 1357197312 bytes 6924244 loses masses,velocities,constraints,precision
+sample 3.045483774
+sample 3.164185490
+sample 3.033618983
+sample 3.119301127
+sample 3.102654061
+sample 3.190741586
+sample 3.138172640
+sample 3.086526964
+sample 3.090459189
+sample 3.010017494
+sample 3.137036893
+sample 3.215179109
+checksum cold 1M chemfiles-pdb-xz expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M chemfiles-pdb-xz 3.140953 0.074939 rss 1357144064 bytes 6924244 loses masses,velocities,constraints,precision
+sample 3.534063714
+sample 3.193280432
+sample 3.123053056
+sample 3.157943088
+sample 3.115184275
+sample 3.217036986
+sample 3.138685634
+sample 3.067336191
+sample 3.143219664
+sample 3.104316483
+sample 3.185447819
+sample 3.042472103
+write 1M chemfiles-pdb-xz 38.876809 1.730767 rss 1640781824 bytes 6924244 loses masses,velocities,constraints,precision
+sample 38.679108320
+sample 38.377867030
+sample 36.976595120
+sample 39.865063698
+sample 37.961920299
+sample 37.211835434
+sample 36.342126703
+sample 42.502142251
+sample 41.575197185
+sample 39.125314503
+sample 39.074509980
+sample 39.385199901
+checksum warm 1M chemfiles-gro-xz expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M chemfiles-gro-xz 0.915010 0.052033 rss 425035776 bytes 3804516 loses masses,constraints,precision
+sample 0.904399412
+sample 0.878574758
+sample 0.874692856
+sample 0.923136406
+sample 0.895410285
+sample 0.954109040
+sample 0.906883764
+sample 0.923799245
+sample 0.960349800
+sample 0.868958274
+sample 0.939843196
+sample 0.953407932
+checksum cold 1M chemfiles-gro-xz expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M chemfiles-gro-xz 0.904613 0.031073 rss 425086976 bytes 3804516 loses masses,constraints,precision
+sample 1.019007511
+sample 0.909851373
+sample 0.903692609
+sample 0.911097540
+sample 0.940915635
+sample 0.993976625
+sample 0.905534300
+sample 0.885417350
+sample 0.888220326
+sample 0.888166305
+sample 0.884145574
+sample 0.865749859
+write 1M chemfiles-gro-xz 28.983541 3.664373 rss 737073152 bytes 3804516 loses masses,constraints,precision
+sample 27.147337838
+sample 29.134911660
+sample 27.993060226
+sample 28.126217552
+sample 28.479555899
+sample 28.720772328
+sample 29.976340917
+sample 32.515807904
+sample 32.663884556
+sample 28.832169351
+sample 32.292439450
+sample 31.976646215
+checksum warm 1M ase-extxyz expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M ase-extxyz 2.106441 0.057940 rss 675614720 bytes 125000140 loses none
+sample 2.216297936
+sample 2.073600834
+sample 2.096235378
+sample 2.081731542
+sample 2.142731068
+sample 2.180667337
+sample 2.128016570
+sample 2.101816051
+sample 2.174003091
+sample 2.039169474
+sample 2.103436239
+sample 2.109446226
+checksum cold 1M ase-extxyz expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M ase-extxyz 2.103301 0.108287 rss 675629056 bytes 125000140 loses none
+sample 2.356937693
+sample 2.164153226
+sample 2.107396722
+sample 2.181888253
+sample 2.159874696
+sample 2.058539637
+sample 2.071479181
+sample 2.099204823
+sample 2.151986454
+sample 2.027354519
+sample 2.035010497
+sample 2.001293430
+write 1M ase-extxyz 4.487361 0.410881 rss 877754368 bytes 125000140 loses none
+sample 4.301802702
+sample 4.472005559
+sample 4.502717294
+sample 4.318190483
+sample 4.520148036
+sample 4.242447585
+sample 4.270686598
+sample 4.700442256
+sample 5.087690542
+sample 4.320833660
+sample 4.798569497
+sample 4.811707276
+checksum warm 1M ase-extxyz-gz expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M ase-extxyz-gz 2.740862 0.050258 rss 676280320 bytes 18087223 loses none
+sample 3.341222567
+sample 2.704069857
+sample 2.725044352
+sample 2.762685126
+sample 2.738317260
+sample 2.810077094
+sample 2.708864838
+sample 2.743407605
+sample 2.773771016
+sample 2.684378183
+sample 2.723887431
+sample 2.769262594
+checksum cold 1M ase-extxyz-gz expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M ase-extxyz-gz 2.701619 0.057225 rss 676216832 bytes 18087223 loses none
+sample 3.136067834
+sample 2.781886193
+sample 2.704915041
+sample 2.746959339
+sample 2.739589979
+sample 2.698322525
+sample 2.720765447
+sample 2.677113459
+sample 2.686571822
+sample 2.688546623
+sample 2.613607449
+sample 2.623859613
+write 1M ase-extxyz-gz 17.801780 0.539359 rss 877752320 bytes 18087223 loses none
+sample 17.657271477
+sample 17.858226466
+sample 17.916294361
+sample 19.717232012
+sample 17.719130377
+sample 17.684296546
+sample 18.011358425
+sample 18.965047820
+sample 17.745121593
+sample 17.745333553
+sample 19.573845246
+sample 17.646693288
+checksum warm 1M mda-xyz expected 1.485e+08 got 1.485e+08 1.485e+08 1.485e+08 1.485e+08 1.485e+08 1.485e+08 1.485e+08 1.485e+08 1.485e+08 1.485e+08 1.485e+08 1.485e+08 ok True
+read warm 1M mda-xyz 5.656523 0.323215 rss 610222080 bytes 43000068 loses masses,velocities,constraints,cell,precision
+sample 5.475980627
+sample 5.392700904
+sample 5.504012425
+sample 5.692767535
+sample 6.051955578
+sample 6.046217741
+sample 6.022465588
+sample 5.752804256
+sample 5.684877706
+sample 5.460059391
+sample 5.522269392
+sample 5.628169023
+checksum cold 1M mda-xyz expected 1.485e+08 got 1.485e+08 1.485e+08 1.485e+08 1.485e+08 1.485e+08 1.485e+08 1.485e+08 1.485e+08 1.485e+08 1.485e+08 1.485e+08 1.485e+08 ok True
+read cold 1M mda-xyz 5.923611 0.682981 rss 610179072 bytes 43000068 loses masses,velocities,constraints,cell,precision
+sample 7.161244809
+sample 6.039353434
+sample 5.988080122
+sample 6.221348298
+sample 6.182316916
+sample 5.950716224
+sample 5.896506373
+sample 5.626604955
+sample 5.235213994
+sample 5.406847922
+sample 5.347910526
+sample 5.055839087
+write 1M mda-xyz 2.411040 0.108042 rss 798889984 bytes 43000068 loses masses,velocities,constraints,cell,precision
+sample 2.379629850
+sample 2.416834757
+sample 2.526785700
+sample 2.403743343
+sample 2.484916718
+sample 2.430234937
+sample 2.389912178
+sample 2.879561827
+sample 2.377376102
+sample 2.405245971
+sample 2.815078070
+sample 2.346181386
+checksum warm 1M readcon-conbin expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M readcon-conbin 0.009955 0.001059 rss 161736704 bytes 65004144 loses none
+sample 0.009366945
+sample 0.009675756
+sample 0.010503486
+sample 0.010293152
+sample 0.011158868
+sample 0.009968685
+sample 0.009647071
+sample 0.011628619
+sample 0.011032581
+sample 0.009942215
+sample 0.009209774
+sample 0.009051605
+checksum cold 1M readcon-conbin expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M readcon-conbin 0.032357 0.002327 rss 161748992 bytes 65004144 loses none
+sample 0.036627126
+sample 0.032366920
+sample 0.031869134
+sample 0.033532257
+sample 0.032664283
+sample 0.035494269
+sample 0.032348068
+sample 0.029842916
+sample 0.029927183
+sample 0.034068592
+sample 0.031809488
+sample 0.028871840
+write 1M readcon-conbin 0.028442 0.003762 rss 319590400 bytes 65004144 loses none
+sample 0.027864250
+sample 0.025285529
+sample 0.026499067
+sample 0.030865520
+sample 0.027174803
+sample 0.025132525
+sample 0.029020693
+sample 0.039303094
+sample 0.030781741
+sample 0.029992921
+sample 0.030351003
+sample 0.026762536
+checksum warm 1M mda-dcd expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M mda-dcd 0.027105 0.000816 rss 185147392 bytes 12000436 loses masses,velocities,constraints,precision
+sample 0.026345691
+sample 0.026194929
+sample 0.027739709
+sample 0.027054369
+sample 0.027867956
+sample 0.027380446
+sample 0.027155755
+sample 0.026181209
+sample 0.027222049
+sample 0.027486993
+sample 0.026930673
+sample 0.026672308
+checksum cold 1M mda-dcd expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M mda-dcd 0.034707 0.002833 rss 185329664 bytes 12000436 loses masses,velocities,constraints,precision
+sample 0.037147916
+sample 0.034639387
+sample 0.036479321
+sample 0.039518342
+sample 0.036701477
+sample 0.034774530
+sample 0.035416779
+sample 0.033810991
+sample 0.032806408
+sample 0.034198343
+sample 0.032077790
+sample 0.033373789
+write 1M mda-dcd 0.026446 0.002048 rss 381743104 bytes 12000436 loses masses,velocities,constraints,precision
+sample 0.025092826
+sample 0.025245108
+sample 0.026552201
+sample 0.025523357
+sample 0.026520847
+sample 0.025661857
+sample 0.029178783
+sample 0.031107245
+sample 0.026348155
+sample 0.027174271
+sample 0.030953220
+sample 0.026371246
+checksum warm 1M mda-xtc expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M mda-xtc 0.079702 0.002458 rss 153241600 bytes 3720100 loses masses,velocities,constraints,precision
+sample 0.077753639
+sample 0.077906008
+sample 0.079717472
+sample 0.080173224
+sample 0.084619065
+sample 0.082201003
+sample 0.079686345
+sample 0.079016650
+sample 0.079143550
+sample 0.080861745
+sample 0.077817583
+sample 0.083081835
+checksum cold 1M mda-xtc expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M mda-xtc 0.087105 0.005772 rss 153165824 bytes 3720100 loses masses,velocities,constraints,precision
+sample 0.091216726
+sample 0.096458012
+sample 0.087289151
+sample 0.087770974
+sample 0.085609079
+sample 0.088118699
+sample 0.086920630
+sample 0.096343764
+sample 0.083883645
+sample 0.080834718
+sample 0.080061632
+sample 0.077875581
+write 1M mda-xtc 0.043568 0.001801 rss 349601792 bytes 3720100 loses masses,velocities,constraints,precision
+sample 0.041432727
+sample 0.043245242
+sample 0.045199778
+sample 0.042762666
+sample 0.044328842
+sample 0.041726428
+sample 0.043812538
+sample 0.044642029
+sample 0.042879177
+sample 0.043324285
+sample 0.050606591
+sample 0.044678049
+checksum warm 1M mda-ncdf expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M mda-ncdf 0.026224 0.002396 rss 209059840 bytes 24000964 loses masses,constraints,precision
+sample 0.026091186
+sample 0.023816833
+sample 0.024377400
+sample 0.024950145
+sample 0.027303040
+sample 0.026357653
+sample 0.028270332
+sample 0.026761329
+sample 0.027165521
+sample 0.024771450
+sample 0.024814812
+sample 0.029588149
+checksum cold 1M mda-ncdf expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M mda-ncdf 0.036879 0.006283 rss 209004544 bytes 24000964 loses masses,constraints,precision
+sample 0.037581111
+sample 0.033986987
+sample 0.038234962
+sample 0.063876612
+sample 0.036822434
+sample 0.036936222
+sample 0.031596747
+sample 0.037605322
+sample 0.031127298
+sample 0.059597563
+sample 0.029881082
+sample 0.030007859
+write 1M mda-ncdf 0.055372 0.004328 rss 417486848 bytes 24000964 loses masses,constraints,precision
+sample 0.050871097
+sample 0.054281923
+sample 0.056900263
+sample 0.053562611
+sample 0.054548418
+sample 0.050565792
+sample 0.063975235
+sample 0.059385316
+sample 0.054544673
+sample 0.058111804
+sample 0.072674219
+sample 0.056195522
+checksum warm 1M mda-trr expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M mda-trr 0.233195 0.007424 rss 221487104 bytes 24000120 loses masses,constraints,precision
+sample 0.230560095
+sample 0.225235089
+sample 0.223966693
+sample 0.232958331
+sample 0.299379753
+sample 0.232853419
+sample 0.246769686
+sample 0.233368858
+sample 0.236368879
+sample 0.233020506
+sample 0.241393528
+sample 0.239140749
+checksum cold 1M mda-trr expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M mda-trr 0.240898 0.017119 rss 233248768 bytes 24000120 loses masses,constraints,precision
+sample 0.238908823
+sample 0.242886516
+sample 0.243713854
+sample 0.251237654
+sample 0.246669863
+sample 0.236079906
+sample 0.249185672
+sample 0.278290230
+sample 0.223996871
+sample 0.232240400
+sample 0.222524072
+sample 0.219315305
+write 1M mda-trr 0.112735 0.007695 rss 442007552 bytes 24000120 loses masses,constraints,precision
+sample 0.106700379
+sample 0.106171187
+sample 0.111661604
+sample 0.108808646
+sample 0.114501491
+sample 0.106265321
+sample 0.120400609
+sample 0.120789182
+sample 0.112922028
+sample 0.113604538
+sample 0.134464165
+sample 0.112548845
+checksum warm 1M mdtraj-ncdf expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M mdtraj-ncdf 0.010896 0.000438 rss 129196032 bytes 12000900 loses masses,velocities,constraints,precision
+sample 0.010452085
+sample 0.009980131
+sample 0.011098898
+sample 0.010813356
+sample 0.013159305
+sample 0.011276578
+sample 0.010981679
+sample 0.010979166
+sample 0.010705694
+sample 0.010622186
+sample 0.011196539
+sample 0.010726734
+checksum cold 1M mdtraj-ncdf expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M mdtraj-ncdf 0.016665 0.002537 rss 129265664 bytes 12000900 loses masses,velocities,constraints,precision
+sample 0.017258966
+sample 0.022435356
+sample 0.017888596
+sample 0.016979859
+sample 0.014949500
+sample 0.018246882
+sample 0.015234393
+sample 0.017637355
+sample 0.014162987
+sample 0.015687748
+sample 0.016349227
+sample 0.013987797
+write 1M mdtraj-ncdf 0.013723 0.001131 rss 460027904 bytes 12000900 loses masses,velocities,constraints,precision
+sample 0.013588757
+sample 0.011897188
+sample 0.013602826
+sample 0.020126738
+sample 0.013843587
+sample 0.012946373
+sample 0.014933558
+sample 0.014337442
+sample 0.012963414
+sample 0.014394783
+sample 0.026610876
+sample 0.013543782
+checksum warm 1M mdtraj-dcd expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M mdtraj-dcd 0.013392 0.000836 rss 103327744 bytes 12000356 loses masses,velocities,constraints,precision
+sample 0.013255344
+sample 0.011589304
+sample 0.012870897
+sample 0.013497292
+sample 0.015649939
+sample 0.013111148
+sample 0.013876633
+sample 0.013928705
+sample 0.014351995
+sample 0.013515301
+sample 0.013287557
+sample 0.012882580
+checksum cold 1M mdtraj-dcd expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M mdtraj-dcd 0.017043 0.003235 rss 103245824 bytes 12000356 loses masses,velocities,constraints,precision
+sample 0.017384308
+sample 0.020890576
+sample 0.017544633
+sample 0.019728273
+sample 0.017678531
+sample 0.016700897
+sample 0.016596044
+sample 0.019435815
+sample 0.013528215
+sample 0.014126219
+sample 0.014875587
+sample 0.014885175
+write 1M mdtraj-dcd 0.004043 0.003448 rss 456372224 bytes 12000356 loses masses,velocities,constraints,precision
+sample 0.003949311
+sample 0.003743956
+sample 0.007142777
+sample 0.007228202
+sample 0.003822085
+sample 0.003817468
+sample 0.004075751
+sample 0.007591455
+sample 0.003820349
+sample 0.007392688
+sample 0.030740899
+sample 0.004010361
+checksum warm 1M mdtraj-xtc expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M mdtraj-xtc 0.035276 0.001511 rss 103999488 bytes 3720100 loses masses,velocities,constraints,precision
+sample 0.034373352
+sample 0.032570617
+sample 0.033908298
+sample 0.034749156
+sample 0.045218033
+sample 0.035345245
+sample 0.035239174
+sample 0.035667275
+sample 0.036070141
+sample 0.035313172
+sample 0.033094785
+sample 0.037049693
+checksum cold 1M mdtraj-xtc expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M mdtraj-xtc 0.039750 0.004143 rss 103985152 bytes 3720100 loses masses,velocities,constraints,precision
+sample 0.045375131
+sample 0.041397247
+sample 0.042235581
+sample 0.040392349
+sample 0.041374497
+sample 0.039107158
+sample 0.037180062
+sample 0.044081169
+sample 0.037557935
+sample 0.035474275
+sample 0.038708871
+sample 0.035638340
+write 1M mdtraj-xtc 0.023704 0.001131 rss 447657984 bytes 3720100 loses masses,velocities,constraints,precision
+sample 0.021907793
+sample 0.024243094
+sample 0.023051857
+sample 0.023977886
+sample 0.023138425
+sample 0.023839557
+sample 0.023231373
+sample 0.027634079
+sample 0.025080772
+sample 0.024260449
+sample 0.022208309
+sample 0.023569276
+checksum warm 1M ovito-xyz expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M ovito-xyz 0.208537 0.005868 rss 283490304 bytes 64269032 loses constraints
+sample 0.226709207
+sample 0.195714848
+sample 0.194767867
+sample 0.209552965
+sample 0.220527491
+sample 0.207762406
+sample 0.208119424
+sample 0.208953948
+sample 0.207564889
+sample 0.205909160
+sample 0.211748338
+sample 0.216831608
+checksum cold 1M ovito-xyz expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M ovito-xyz 0.214271 0.009832 rss 283412480 bytes 64269032 loses constraints
+sample 0.227683404
+sample 0.208791129
+sample 0.214784834
+sample 0.219505131
+sample 0.215004253
+sample 0.213757183
+sample 0.216834127
+sample 0.231163182
+sample 0.201978768
+sample 0.208676908
+sample 0.204649284
+sample 0.196079225
+write 1M ovito-xyz 0.618819 0.022407 rss 475979776 bytes 64269032 loses constraints
+sample 0.599418869
+sample 0.599064464
+sample 0.614539603
+sample 0.631274251
+sample 0.632248472
+sample 0.606689386
+sample 0.621506573
+sample 0.634302053
+sample 0.636466863
+sample 0.616131204
+sample 0.628201636
+sample 0.609918483
+checksum warm 1M ovito-xyz-gz expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read warm 1M ovito-xyz-gz 0.405088 0.027675 rss 287918080 bytes 19443373 loses constraints
+sample 0.509812409
+sample 0.398002935
+sample 0.387637331
+sample 0.401277340
+sample 0.430914893
+sample 0.404597391
+sample 0.405578312
+sample 0.399135329
+sample 0.408093003
+sample 0.425065026
+sample 0.395641352
+sample 0.439959267
+checksum cold 1M ovito-xyz-gz expected 1.48501e+08 got 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 1.48501e+08 ok True
+read cold 1M ovito-xyz-gz 0.407946 0.006403 rss 285065216 bytes 19443373 loses constraints
+sample 0.405504350
+sample 0.410138938
+sample 0.408271809
+sample 0.410590515
+sample 0.415636345
+sample 0.407620124
+sample 0.406666159
+sample 0.464961375
+sample 0.401328746
+sample 0.400851735
+sample 0.435066626
+sample 0.405284732
+write 1M ovito-xyz-gz 7.027063 0.116111 rss 476479488 bytes 19443373 loses constraints
+sample 6.921862268
+sample 7.021637384
+sample 7.092548299
+sample 7.059306534
+sample 7.070428071
+sample 6.908360296
+sample 7.161122958
+sample 7.005121879
+sample 7.032488545
+sample 7.041562342
+sample 6.954014338
+sample 6.914453521
