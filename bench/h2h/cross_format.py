@@ -1956,7 +1956,7 @@ def write_clock(arm_id: str) -> str:
     if arm_id in ("readcon-con-gz", "readcon-con-zst"):
         return (
             "write_con of frames loaded before the clock, one thread, "
-            "one stream, including compression"
+            "including compression"
         )
     if arm_id == "readcon-chemfiles":
         return "write_con of chemfiles frames loaded before the clock, one thread"
@@ -3209,15 +3209,11 @@ def worker_main() -> None:
                 import readcon
 
                 dest.unlink(missing_ok=True)
-                write_kwargs = (
-                    {"compression_members": 1} if compression is not None else {}
-                )
                 readcon.write_con(
                     os.fspath(dest),
                     con_frames,
                     compression=compression,
                     n_threads=1,
-                    **write_kwargs,
                 )
             else:
                 _timed_write(arm, spec, dest)
