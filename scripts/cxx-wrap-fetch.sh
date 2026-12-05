@@ -84,7 +84,7 @@ cxx_wrap_published_sha() {
         sidecar="${tmp}/${archive}.sha256"
         curl_status=0
         http_code="$(curl -sS -L --connect-timeout 20 --max-time 180 -o "$asset" -w '%{http_code}' "$url")" || curl_status=$?
-        if [[ "$http_code" == "404" ]]; then
+        if [[ "$curl_status" -eq 0 && "$http_code" == "404" ]]; then
             exit 2
         fi
         if [[ "$curl_status" -ne 0 || "$http_code" != "200" ]]; then

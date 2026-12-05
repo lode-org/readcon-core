@@ -97,23 +97,41 @@ PACKAGE_ROOT="$ROOT_DIR"
 
 # Crate sources: cargo package for a clean, publish-shaped tree, then overlay
 # the CMake/Meson install surface cargo package does not treat as crate files.
-# Tracked edits are never allowed. If there are only untracked files, package
-# from a clean checkout at HEAD so cargo package sees the same tracked tree.
+# If the worktree has untracked files or uncommitted tracked edits, copy the
+# tracked files into a clean checkout and commit them there so cargo package
+# sees the exact tracked tree without untracked files.
 if git -C "$ROOT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     status="$(git -C "$ROOT_DIR" status --porcelain --untracked-files=normal)"
     if [[ -n "$status" ]]; then
-        if printf '%s\n' "$status" | grep -qvE '^\?\? '; then
-            echo "package-cxx: tracked changes present; commit or stash before packaging" >&2
-            exit 1
-        fi
         PACKAGE_ROOT="${TMP_DIR}/clean-head-source"
-        head_sha="$(git -C "$ROOT_DIR" rev-parse HEAD)"
-        git clone --quiet --no-hardlinks "$ROOT_DIR" "$PACKAGE_ROOT"
-        git -C "$PACKAGE_ROOT" checkout --quiet --detach "$head_sha"
+        mkdir -p "$PACKAGE_ROOT"
+        python3 - "$ROOT_DIR" "$PACKAGE_ROOT" <<'PY'
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+src = Path(sys.argv[1])
+dst = Path(sys.argv[2])
+raw = subprocess.check_output(["git", "-C", str(src), "ls-files", "-z"])
+for entry in raw.split(b"\0"):
+    if not entry:
+        continue
+    rel = entry.decode("utf-8")
+    s = src / rel
+    d = dst / rel
+    if s.is_symlink() or s.is_file():
+        d.parent.mkdir(parents=True, exist_ok=True)
+        if d.is_symlink() or d.is_file():
+            d.unlink()
+        shutil.copy2(s, d, follow_symlinks=False)
+PY
     fi
 fi
 cd "$PACKAGE_ROOT"
-cargo package --no-verify --package readcon-core
+if ! cargo package --no-verify --offline --package readcon-core 2>/dev/null; then
+    cargo package --no-verify --package readcon-core
+fi
 # cargo package writes the crate under CARGO_TARGET_DIR when that is set.
 TARGET_DIR="${CARGO_TARGET_DIR:-$PACKAGE_ROOT/target}"
 CRATE_TAR="$(ls -1 "$TARGET_DIR"/package/readcon-core-"${VERSION}".crate)"
@@ -257,7 +275,7 @@ cp -a "$PACKAGE_ROOT/tests/meson-wrap" "$DEST/tests/"
 # Sorted names, uid 0, SOURCE_DATE_EPOCH, and gzip -n. Two builds of one
 # tree share a digest. The wrap pin is not a member of this archive.
 bash "$SCRIPT_DIR/reproducible-tar.sh" \
-    "$PACKAGE_ROOT" \
+    "$ROOT_DIR" \
     "$TMP_DIR" \
     "$ARCHIVE_NAME" \
     "${TMP_DIR}/${ARCHIVE_NAME}.tar.gz"

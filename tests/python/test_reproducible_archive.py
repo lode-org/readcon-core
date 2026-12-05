@@ -10,6 +10,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -22,7 +23,6 @@ ROOT = Path(__file__).resolve().parents[2]
 EPOCH_SCRIPT = ROOT / "scripts" / "source-date-epoch.sh"
 PIN_SCRIPT = ROOT / "scripts" / "accept-cxx-wrap-pin.sh"
 TAR_SCRIPT = ROOT / "scripts" / "reproducible-tar.sh"
-CXX_PIN = ROOT / "packaging" / "wrapdb" / "readcon-core.sha256"
 PIN = (
     (ROOT / "packaging" / "wrapdb" / "source-date-epoch")
     .read_text(encoding="utf-8")
@@ -243,11 +243,7 @@ class AcceptCxxWrapPinTest(unittest.TestCase):
         self.assertNotIn("workflow-ref pin matches", done.stdout)
 
     def test_workflow_ref_pin_when_the_versions_match(self) -> None:
-        pin = (
-            (ROOT / "packaging" / "wrapdb" / "readcon-core.sha256")
-            .read_text(encoding="utf-8")
-            .strip()
-        )
+        pin = _wrap_digest(ROOT)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "tag"
             _write_pin(root, VERSION, "1" * 64)
@@ -256,11 +252,7 @@ class AcceptCxxWrapPinTest(unittest.TestCase):
         self.assertIn("workflow-ref pin matches this build", done.stdout)
 
     def test_workflow_ref_pin_is_not_used_for_another_version(self) -> None:
-        pin = (
-            (ROOT / "packaging" / "wrapdb" / "readcon-core.sha256")
-            .read_text(encoding="utf-8")
-            .strip()
-        )
+        pin = _wrap_digest(ROOT)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "old"
             _write_pin(root, "9.9.9", "1" * 64)
@@ -284,12 +276,38 @@ class AcceptCxxWrapPinTest(unittest.TestCase):
         self.assertIn("does not match this build either", done.stderr)
 
 
+def _wrap_digest(root: Path) -> str:
+    text = (root / "packaging" / "wrapdb" / "readcon-core.wrap").read_text(
+        encoding="utf-8"
+    )
+    found = re.search(r"(?m)^source_hash\s*=\s*(\S+)\s*$", text)
+    if found is None:
+        raise AssertionError(f"{root} wrap has no source_hash")
+    return found.group(1)
+
+
 def _write_pin(root: Path, version: str, digest: str) -> None:
     root.mkdir(parents=True)
     (root / "VERSION").write_text(version + "\n", encoding="utf-8")
     pin = root / "packaging" / "wrapdb"
     pin.mkdir(parents=True)
-    (pin / "readcon-core.sha256").write_text(digest + "\n", encoding="utf-8")
+    (pin / "readcon-core.wrap").write_text(
+        "\n".join(
+            [
+                "[wrap-file]",
+                f"directory = readcon-core-cxx-{version}",
+                "source_url = https://github.com/lode-org/readcon-core/releases/download/"
+                f"v{version}/readcon-core-cxx-{version}.tar.gz",
+                f"source_filename = readcon-core-cxx-{version}.tar.gz",
+                f"source_hash = {digest}",
+                "",
+                "[provide]",
+                "dependency_names = readcon-core",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
 
 
 def _fill(root: Path, order: str) -> None:
@@ -448,7 +466,7 @@ class CxxArchiveStabilityTest(unittest.TestCase):
                 _slim_sha(bare, bare_out),
             )
             if _head_is_release():
-                pin = CXX_PIN.read_text(encoding="utf-8").strip()
+                pin = _wrap_digest(ROOT)
                 self.assertEqual(_slim_sha(bare, bare_out), pin)
 
 
@@ -540,9 +558,7 @@ exit 99
 
 
 def _pin_text(repo: Path) -> str:
-    return (repo / "packaging" / "wrapdb" / "readcon-core.sha256").read_text(
-        encoding="utf-8"
-    )
+    return _wrap_digest(repo) + "\n"
 
 
 def _epoch_text(repo: Path) -> str:
@@ -615,9 +631,6 @@ class CallerEpochTest(unittest.TestCase):
             self.assertIn("is not published", check.stderr)
             self.assertEqual(seen.read_text(encoding="utf-8").strip(), epoch.strip())
             other = "cd" * 32
-            (repo / "packaging" / "wrapdb" / "readcon-core.sha256").write_text(
-                other + "\n", encoding="utf-8"
-            )
             wrap = repo / "packaging" / "wrapdb" / "readcon-core.wrap"
             wrap.write_text(
                 wrap.read_text(encoding="utf-8").replace(_STUB_SHA, other),
@@ -650,9 +663,6 @@ class CallerEpochTest(unittest.TestCase):
             self.assertIn("matches the published asset", check.stdout)
             self.assertFalse(marker.exists())
             other = "cd" * 32
-            (repo / "packaging" / "wrapdb" / "readcon-core.sha256").write_text(
-                other + "\n", encoding="utf-8"
-            )
             wrap = repo / "packaging" / "wrapdb" / "readcon-core.wrap"
             wrap.write_text(
                 wrap.read_text(encoding="utf-8").replace(digest, other),

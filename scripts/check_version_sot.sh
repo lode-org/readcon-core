@@ -56,7 +56,7 @@ for f in "${org_pins[@]}"; do
   fi
   rst="docs/source/$(basename "$f" .org).rst"
   org_count="$( { grep -o '@READCON_VERSION@' "$f" || true; } | wc -l | tr -d ' ')"
-  rst_count="$( { grep -o -F "$ver" "$rst" || true; } | wc -l | tr -d ' ')"
+  rst_count="$(python3 -c 'import sys; sys.path.insert(0, "scripts"); from pathlib import Path; from version_sot import version_tokens; ver, p = sys.argv[1], Path(sys.argv[2]); print(sum(1 for t in version_tokens(p.read_text(encoding="utf-8")) if t == ver), end="")' "$ver" "$rst")"
   if [[ "$org_count" != "$rst_count" ]]; then
     die "$f has ${org_count} placeholders but $rst has ${rst_count} copies"
   else
@@ -64,8 +64,8 @@ for f in "${org_pins[@]}"; do
   fi
 done
 
-tutorial_org="$(grep -o -F "$ver" docs/orgmode/chemfiles-tutorial.org | wc -l | tr -d ' ')"
-tutorial_rst="$(grep -o -F "$ver" docs/source/chemfiles-tutorial.rst | wc -l | tr -d ' ')"
+tutorial_org="$(python3 -c 'import sys; sys.path.insert(0, "scripts"); from pathlib import Path; from version_sot import version_tokens; ver, p = sys.argv[1], Path(sys.argv[2]); print(sum(1 for t in version_tokens(p.read_text(encoding="utf-8")) if t == ver), end="")' "$ver" "docs/orgmode/chemfiles-tutorial.org")"
+tutorial_rst="$(python3 -c 'import sys; sys.path.insert(0, "scripts"); from pathlib import Path; from version_sot import version_tokens; ver, p = sys.argv[1], Path(sys.argv[2]); print(sum(1 for t in version_tokens(p.read_text(encoding="utf-8")) if t == ver), end="")' "$ver" "docs/source/chemfiles-tutorial.rst")"
 if [[ "$tutorial_org" != "$tutorial_rst" || "$tutorial_org" == 0 ]]; then
   die "chemfiles-tutorial pin count org=${tutorial_org} rst=${tutorial_rst}"
 else
@@ -77,7 +77,7 @@ else
   ok "fortran/README.md VER= line"
 fi
 
-python3 - "$ver" <<'PY'
+if ! python3 - "$ver" <<'PY'
 import json
 import pathlib
 import re
@@ -85,7 +85,15 @@ import subprocess
 import sys
 
 sys.path.insert(0, "scripts")
-from version_sot import changelog_headings
+from version_sot import (
+    changelog_headings,
+    marker_files,
+    render_codemeta,
+    render_zenodo,
+    version_pin_paths,
+    version_pin_report,
+    version_tokens,
+)
 
 version = sys.argv[1]
 root = pathlib.Path(".")
@@ -126,14 +134,12 @@ if aff_name != "TurtleTech ehf":
 else:
     print("OK: codemeta.json affiliation")
 
-lock = (root / "Cargo.lock").read_text(encoding="utf-8")
-if not re.search(
-    rf'name = "readcon-core"\nversion = "{re.escape(version)}"',
-    lock,
-):
-    die("Cargo.lock readcon-core version does not match VERSION")
-else:
-    print("OK: Cargo.lock readcon-core entry")
+ok_lines, pin_errors = version_pin_report(version)
+for line in ok_lines:
+    print(line)
+for line in pin_errors:
+    die(line)
+owned_pins = set(version_pin_paths())
 
 changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
 headings = changelog_headings(changelog)
@@ -290,6 +296,7 @@ for raw in listed.split(b"\0"):
         continue
     if (
         rel in allow_exact
+        or rel in owned_pins
         or rel in recorded_results
         or rel in measured_campaigns
         or rel.startswith("docs/source/") and rel.endswith(".rst")
@@ -452,14 +459,38 @@ for rel in sorted(recorded_results):
                 print(f"OK: {named} records measured readcon {recorded} via {rel}")
 for rel in required:
     data = (root / rel).read_text(encoding="utf-8")
-    if version not in data:
+    tokens = version_tokens(data)
+    if version not in tokens:
         die(f"{rel} does not contain {version}")
     else:
         print(f"OK: {rel} contains {version}")
 
+for rel in marker_files():
+    if rel == "CHANGELOG.md":
+        continue
+    data = (root / rel).read_text(encoding="utf-8")
+    blocks = re.findall(r"\[\[\[cog.*?\]\]\](.*?)\[\[\[end\]\]\]", data, re.S)
+    block_tokens = [tok for block in blocks for tok in version_tokens(block)]
+    if not block_tokens or any(tok != version for tok in block_tokens):
+        die(f"{rel} cog block pins {block_tokens}, expected {version}")
+
+if (root / ".zenodo.json").read_text(encoding="utf-8") != render_zenodo():
+    die(".zenodo.json does not match render_zenodo()")
+if (root / "codemeta.json").read_text(encoding="utf-8") != render_codemeta():
+    die("codemeta.json does not match render_codemeta()")
+
 if fail:
     sys.exit(1)
 PY
+then
+  fail=1
+fi
+
+if [[ "$fail" -eq 0 ]]; then
+  if ! bash "$ROOT/scripts/check_cxx_wrap_pin.sh" --strict; then
+    die "check_cxx_wrap_pin.sh failed"
+  fi
+fi
 
 if [[ "$fail" -ne 0 ]]; then
   echo "check_version_sot: FAILED" >&2

@@ -18,12 +18,12 @@ VERSION_RE = re.compile(VERSION_PATTERN)
 def generated_targets() -> list[tuple[str, str]]:
     """Outputs written with ``python -m cogapp -d -o``, in stamp order.
 
-    The Meson wrap is not in this list. ``stamp-version.sh`` runs before
-    ``record-cxx-wrap.sh`` has a digest for this version, and rendering
-    the wrap from the existing sidecar would publish the previous digest
-    at the new URL. ``record-cxx-wrap.sh`` writes the wrap after that
-    digest. The digest is the published release asset when that asset
-    exists, and the local slim archive otherwise.
+    The Meson wrap is not in this list. Its digest is the sha256 of the
+    cxx archive, and that archive does not exist until
+    ``record-cxx-wrap.sh`` downloads the published asset or builds the
+    slim tarball. ``bump-version.sh`` retargets the wrap and sets
+    ``source_hash`` to ``unrecorded``. ``record-cxx-wrap.sh`` writes the
+    digest after it has hashed those bytes.
 
     https://cog.readthedocs.io/en/latest/
     """
@@ -39,7 +39,7 @@ def marker_files() -> list[str]:
     Generator inputs under ``scripts/cog/`` are applied with ``-o`` and are
     not part of this list.
     """
-    skip_parts = {".git", "target", ".pixi", "bbdir", "builddir", "docs"}
+    skip_parts = _SKIP_PARTS | {"docs"}
     found: list[str] = []
     for path in ROOT.rglob("*"):
         if not path.is_file():
@@ -75,6 +75,21 @@ RENDERED_PINS = (
 )
 
 
+def _replace_version_token(text: str, old: str, new: str) -> tuple[str, int]:
+    """Replace exact package-version tokens equal to ``old`` with ``new``."""
+    count = 0
+
+    def _sub(match: re.Match[str]) -> str:
+        nonlocal count
+        if match.group(1) != old:
+            return match.group(0)
+        count += 1
+        prefix = "v" if match.group(0).startswith("v") else ""
+        return f"{prefix}{new}"
+
+    return _VERSION_TOKEN.sub(_sub, text), count
+
+
 def refresh_rendered_pins(old: str, new: str) -> None:
     """Rewrite exported pages that embed the previous package version."""
     if old == new:
@@ -84,14 +99,59 @@ def refresh_rendered_pins(old: str, new: str) -> None:
     for rel in RENDERED_PINS:
         path = ROOT / rel
         text = path.read_text(encoding="utf-8")
-        if old not in text:
+        updated, count = _replace_version_token(text, old, new)
+        if count == 0:
             raise SystemExit(f"{rel} does not contain the previous version {old}")
-        path.write_text(text.replace(old, new), encoding="utf-8")
+        path.write_text(updated, encoding="utf-8")
+
+
+# ``8.8.8-rc1`` is a release. ``8.8.8-rc1.tar.gz`` is an archive name that
+# the dotted pattern would otherwise accept because ``.`` is allowed.
+_ARCHIVE_SUFFIX = re.compile(
+    r"(?:-vendor)?\.(?:tar(?:\.gz|\.bz2|\.xz)?|tgz|zip|crate)$",
+    re.IGNORECASE,
+)
+_STRICT_VERSION_RE = re.compile(
+    r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?"
+)
+# A token stops before ``.tar.gz``. ``1.0.0-alpha.1`` keeps its dot.
+# A leading ``v`` is the tag prefix, not part of the version.
+_VERSION_TOKEN = re.compile(
+    r"(?<![0-9A-Za-z.])v?"
+    r"(\d+\.\d+\.\d+"
+    r"(?:[-+](?!vendor\b)[0-9A-Za-z]+(?:\.(?!tar\b|tgz\b|zip\b|crate\b)[0-9A-Za-z]+)*)?)"
+)
+_LOCK_ENTRY = re.compile(r'(?m)^name = "readcon-core"\nversion = "([^"]+)"')
+_REQUIRED_LOCKS = {
+    "Cargo.lock",
+    "fuzz/Cargo.lock",
+    "tests/minimage-link/Cargo.lock",
+}
+_DOC_HASH_FILES = (
+    "docs/source/getting-started.rst",
+    "docs/source/bindings.rst",
+    "docs/orgmode/getting-started.org",
+    "docs/orgmode/bindings.org",
+)
+_SKIP_PARTS = {
+    ".git",
+    "target",
+    ".pixi",
+    "bbdir",
+    "builddir",
+    "docs",
+    ".venv",
+    "work",
+}
 
 
 def accept_version(text: str) -> str:
-    """Return text when it matches VERSION_PATTERN."""
-    if VERSION_RE.fullmatch(text) is None:
+    """Return text when it is a release version and not an archive name."""
+    if (
+        VERSION_RE.fullmatch(text) is None
+        or _STRICT_VERSION_RE.fullmatch(text) is None
+        or _ARCHIVE_SUFFIX.search(text)
+    ):
         raise SystemExit(f"version is not a dotted release: {text}")
     return text
 
@@ -190,41 +250,401 @@ def render_zenodo() -> str:
     return text
 
 
-def render_wrap() -> str:
-    """Return the wrap file from wrap.in, VERSION, and the sha256 sidecar.
+def render_wrap(sha: str | None = None) -> str:
+    """Return the wrap file from wrap.in, VERSION, and a sha256 digest.
 
-    A sidecar that still names the previous archive must not be paired
-    with this VERSION. ``record-cxx-wrap.sh`` replaces the sidecar before
-    it calls this function.
+    Without ``sha``, the digest is the one already recorded in the wrap.
+    ``unrecorded`` is not a digest. This does not claim the digest matches
+    an archive; ``record-cxx-wrap.sh`` passes the digest it just hashed.
     """
     version = read_version()
-    sha_path = ROOT / "packaging/wrapdb/readcon-core.sha256"
-    sha = sha_path.read_text(encoding="utf-8").strip()
-    if not re.fullmatch(r"[0-9a-f]{64}", sha):
+    if sha is None:
+        wrap_path = ROOT / "packaging/wrapdb/readcon-core.wrap"
+        sha = wrap_source_hash(wrap_path.read_text(encoding="utf-8"))
+    if sha is None or not re.fullmatch(r"[0-9a-f]{64}", sha):
         raise SystemExit(
-            "packaging/wrapdb/readcon-core.sha256 is not a sha256 hex digest"
+            "wrap source_hash is unrecorded; run scripts/record-cxx-wrap.sh"
         )
-    wrap_path = ROOT / "packaging/wrapdb/readcon-core.wrap"
-    if wrap_path.is_file():
-        existing = wrap_path.read_text(encoding="utf-8")
-        old_version = re.search(
-            r"(?m)^directory = readcon-core-cxx-(\S+)\s*$", existing
-        )
-        old_hash = re.search(
-            r"(?m)^source_hash = (?:sha256:)?([0-9a-f]{64})\s*$", existing
-        )
-        if (
-            old_version is not None
-            and old_hash is not None
-            and old_version.group(1) != version
-            and old_hash.group(1) == sha
-        ):
-            raise SystemExit(
-                "wrap source_hash is still the "
-                f"{old_version.group(1)} archive; "
-                "run scripts/record-cxx-wrap.sh before retargeting the URL"
-            )
     template = (ROOT / "packaging/wrapdb/readcon-core.wrap.in").read_text(
         encoding="utf-8"
     )
     return template.replace("@VERSION@", version).replace("@SHA256@", sha)
+
+
+def version_tokens(text: str) -> list[str]:
+    """Return package-version tokens, not a trailing ``.tar.gz``."""
+    return _VERSION_TOKEN.findall(text)
+
+
+def wrap_source_hash(text: str) -> str | None:
+    """Return the wrap ``source_hash`` value, without a ``sha256:`` prefix."""
+    found = re.search(r"(?m)^source_hash\s*=\s*(\S+)\s*$", text)
+    if found is None:
+        return None
+    value = found.group(1)
+    if value.startswith("sha256:"):
+        return value[len("sha256:") :]
+    return value
+
+
+def wrap_version_fields(text: str) -> list[tuple[str, str]]:
+    """``(field, version)`` pairs. Hash fields are not versions."""
+    pins: list[tuple[str, str]] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith("["):
+            continue
+        if "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        key = key.strip()
+        if key in {"source_hash", "patch_hash"}:
+            continue
+        pins.extend((key, token) for token in version_tokens(value))
+    return pins
+
+
+def _pins_readcon(path: Path) -> bool:
+    if path.name == "readcon-core.wrap":
+        return True
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (UnicodeDecodeError, OSError):
+        return False
+    if re.search(r"(?m)^dependency_names\s*=.*\breadcon-core\b", text):
+        return True
+    for key in ("directory", "source_filename", "source_url", "url"):
+        found = re.search(rf"(?m)^{key}\s*=\s*(.*)$", text)
+        if found and "readcon-core" in found.group(1):
+            return True
+    return False
+
+
+def readcon_wrap_paths() -> list[Path]:
+    """Wrap files that pin readcon-core, in ``subprojects`` and ``wrapdb``."""
+    found: list[Path] = []
+    for directory in (ROOT / "packaging" / "wrapdb", ROOT / "subprojects"):
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob("*.wrap")):
+            if path.is_file() and _pins_readcon(path):
+                found.append(path)
+    return found
+
+
+def _wrap_kv(text: str) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith("["):
+            continue
+        if "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        fields[key.strip()] = value.strip()
+    return fields
+
+
+def _wrap_structural_errors(rel: str, text: str, version: str) -> list[str]:
+    errors: list[str] = []
+    pins = wrap_version_fields(text)
+    tokens = [token for _key, token in pins]
+    if not tokens or any(token != version for token in tokens):
+        found = ", ".join(tokens) or "none"
+        errors.append(f"{rel} version pins {found}, expected {version}")
+    fields = _wrap_kv(text)
+    for key in (
+        "directory",
+        "source_url",
+        "source_filename",
+        "revision",
+        "patch_url",
+        "patch_filename",
+        "patch_directory",
+    ):
+        if key in fields:
+            key_tokens = version_tokens(fields[key])
+            if not key_tokens or any(tok != version for tok in key_tokens):
+                found = ", ".join(key_tokens) or fields[key]
+                errors.append(f"{rel} {key} pins {found}, expected {version}")
+    is_wrap_file = (
+        "[wrap-file]" in text
+        or rel == "packaging/wrapdb/readcon-core.wrap"
+        or any(k in fields for k in ("directory", "source_url", "source_filename"))
+    )
+    if is_wrap_file:
+        expected_dir = f"readcon-core-cxx-{version}"
+        expected_file = f"readcon-core-cxx-{version}.tar.gz"
+        expected_url = (
+            "https://github.com/lode-org/readcon-core/releases/download/"
+            f"v{version}/{expected_file}"
+        )
+        if fields.get("directory") != expected_dir:
+            errors.append(
+                f"{rel} directory '{fields.get('directory', '')}' is not {expected_dir}"
+            )
+        if fields.get("source_url") != expected_url:
+            errors.append(
+                f"{rel} source_url '{fields.get('source_url', '')}' is not {expected_url}"
+            )
+        if fields.get("source_filename") != expected_file:
+            errors.append(
+                f"{rel} source_filename '{fields.get('source_filename', '')}' is not {expected_file}"
+            )
+    return errors
+
+
+def cargo_lock_entries() -> list[tuple[Path, str]]:
+    """``(lockfile, version)`` for each readcon-core package entry."""
+    entries: list[tuple[Path, str]] = []
+    for path in sorted(ROOT.rglob("Cargo.lock")):
+        rel = path.relative_to(ROOT)
+        if any(part in _SKIP_PARTS for part in rel.parts):
+            continue
+        rel_posix = rel.as_posix()
+        text = path.read_text(encoding="utf-8")
+        found = _LOCK_ENTRY.findall(text)
+        if (rel_posix in _REQUIRED_LOCKS or 'name = "readcon-core"' in text) and len(
+            found
+        ) != 1:
+            raise SystemExit(f"{rel_posix} is missing the readcon-core package entry")
+        if len(found) == 1:
+            entries.append((path, found[0]))
+    return entries
+
+
+def version_pin_paths() -> list[str]:
+    """Lockfiles and wraps whose readcon-core pin is allowed to name VERSION."""
+    paths = [path.relative_to(ROOT).as_posix() for path, _ver in cargo_lock_entries()]
+    paths.extend(path.relative_to(ROOT).as_posix() for path in readcon_wrap_paths())
+    return paths
+
+
+def _changelog_fragments() -> list[Path]:
+    directory = ROOT / "changelog.d"
+    if not directory.is_dir():
+        return []
+    found: list[Path] = []
+    for path in directory.rglob("*"):
+        if (
+            path.is_file()
+            and path.suffix in {".rst", ".md"}
+            and not path.name.startswith("README")
+        ):
+            found.append(path)
+    return found
+
+
+def _changelog_ready() -> None:
+    fragments = _changelog_fragments()
+    text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    unreleased = re.search(r"(?m)^## Unreleased$", text) is not None
+    if fragments and unreleased:
+        raise SystemExit(
+            "bump-version: changelog.d fragments and a written "
+            "## Unreleased section would both become the release"
+        )
+    if not fragments and not unreleased:
+        raise SystemExit(
+            "CHANGELOG.md has no ## Unreleased section and changelog.d has no fragments"
+        )
+
+
+def _stamp_ready(old: str) -> None:
+    for rel in RENDERED_PINS:
+        if old not in version_tokens((ROOT / rel).read_text(encoding="utf-8")):
+            raise SystemExit(f"{rel} does not contain the previous version {old}")
+    if not marker_files():
+        raise SystemExit("stamp-version: no cogapp markers")
+    readme = (ROOT / "fortran/README.md").read_text(encoding="utf-8")
+    if re.search(r"(?m)^VER=.*$", readme) is None:
+        raise SystemExit("fortran/README.md is missing VER=")
+    tutorial = (ROOT / "docs/orgmode/chemfiles-tutorial.org").read_text(
+        encoding="utf-8"
+    )
+    if re.search(r"readcon-chemfiles==[^'\"\s]+", tutorial) is None:
+        raise SystemExit(
+            "docs/orgmode/chemfiles-tutorial.org is missing the install pin"
+        )
+
+
+def validate_version_pins(old: str, new: str) -> None:
+    """Fail before a bump writes, when any pin is not the single old version."""
+    accept_version(old)
+    accept_version(new)
+    _changelog_ready()
+    _stamp_ready(old)
+    entries = cargo_lock_entries()
+    if not entries:
+        raise SystemExit("no Cargo.lock readcon-core entry")
+    for path, ver in entries:
+        rel = path.relative_to(ROOT).as_posix()
+        if ver != old:
+            raise SystemExit(f"{rel} pins {ver}, expected {old}")
+    wraps = readcon_wrap_paths()
+    if not wraps:
+        raise SystemExit("no readcon-core wrap pin")
+    for path in wraps:
+        rel = path.relative_to(ROOT).as_posix()
+        text = path.read_text(encoding="utf-8")
+        pins = wrap_version_fields(text)
+        if not pins:
+            raise SystemExit(f"{rel} has no version pin")
+        for key, token in pins:
+            if token != old:
+                raise SystemExit(f"{rel} {key} pins {token}, expected {old}")
+        struct_errors = _wrap_structural_errors(rel, text, old)
+        if struct_errors:
+            raise SystemExit(struct_errors[0])
+        if wrap_source_hash(text) is None:
+            raise SystemExit(f"{rel} has no source_hash")
+
+
+def rewrite_version_pins(old: str, new: str) -> None:
+    """Retarget every readcon-core lock entry and wrap. Hash becomes ``unrecorded``."""
+    accept_version(old)
+    accept_version(new)
+    for path, ver in cargo_lock_entries():
+        rel = path.relative_to(ROOT).as_posix()
+        if ver != old:
+            raise SystemExit(f"{rel} pins {ver}, expected {old}")
+        text = path.read_text(encoding="utf-8")
+        updated, count = re.subn(
+            r'(name = "readcon-core"\nversion = ")[^"]+(")',
+            rf"\g<1>{new}\2",
+            text,
+            count=1,
+        )
+        if count != 1:
+            raise SystemExit(f"{rel} is missing the readcon-core package entry")
+        path.write_text(updated, encoding="utf-8")
+    for path in readcon_wrap_paths():
+        rel = path.relative_to(ROOT).as_posix()
+        text = path.read_text(encoding="utf-8")
+        for key, token in wrap_version_fields(text):
+            if token != old:
+                raise SystemExit(f"{rel} {key} pins {token}, expected {old}")
+        struct_errors = _wrap_structural_errors(rel, text, old)
+        if struct_errors:
+            raise SystemExit(struct_errors[0])
+        updated, _ = _replace_version_token(text, old, new)
+        updated, count = re.subn(
+            r"(?m)^(source_hash\s*=\s*)\S+",
+            r"\1unrecorded",
+            updated,
+            count=1,
+        )
+        if count != 1:
+            raise SystemExit(f"{rel} has no source_hash")
+        path.write_text(updated, encoding="utf-8")
+    doc_pattern = re.compile(r"SHA256=(?:[0-9a-f]{64}|unrecorded)")
+    for rel in _DOC_HASH_FILES:
+        doc_path = ROOT / rel
+        if not doc_path.is_file():
+            continue
+        doc_text = doc_path.read_text(encoding="utf-8")
+        updated_doc, count = doc_pattern.subn("SHA256=unrecorded", doc_text)
+        if count < 1:
+            raise SystemExit(f"{rel} has no SHA256= pin")
+        doc_path.write_text(updated_doc, encoding="utf-8")
+
+
+def version_pin_report(version: str) -> tuple[list[str], list[str]]:
+    """Pin consistency for lockfiles and wraps."""
+    accept_version(version)
+    ok: list[str] = []
+    bad: list[str] = []
+    entries = cargo_lock_entries()
+    if not entries:
+        bad.append("no Cargo.lock readcon-core entry")
+    for path, ver in entries:
+        rel = path.relative_to(ROOT).as_posix()
+        if ver != version:
+            bad.append(f"{rel} readcon-core version does not match VERSION")
+        else:
+            ok.append(f"OK: {rel} readcon-core entry")
+    hashes: list[str] = []
+    wraps = readcon_wrap_paths()
+    if not wraps:
+        bad.append("no readcon-core wrap pin")
+    canonical = ROOT / "packaging" / "wrapdb" / "readcon-core.wrap"
+    for path in wraps:
+        rel = path.relative_to(ROOT).as_posix()
+        text = path.read_text(encoding="utf-8")
+        struct_errors = _wrap_structural_errors(rel, text, version)
+        if struct_errors:
+            bad.extend(struct_errors)
+        else:
+            ok.append(f"OK: {rel} version is {version}")
+        digest = wrap_source_hash(text)
+        if (
+            digest is None
+            or digest == "unrecorded"
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        ):
+            bad.append(f"{rel} source_hash is unrecorded")
+        else:
+            if path == canonical and text != render_wrap(digest):
+                bad.append(f"{rel} does not match wrap.in + VERSION + source_hash")
+            hashes.append(digest)
+            ok.append(f"OK: {rel} source_hash is a recorded digest")
+    if len(set(hashes)) > 1:
+        bad.append("readcon-core wrap source_hash values disagree")
+    return ok, bad
+
+
+def recorded_wrap_digest() -> str:
+    """The shared wrap digest, or an error when it is missing or ``unrecorded``."""
+    _ok, bad = version_pin_report(read_version())
+    if bad:
+        first = bad[0]
+        if "unrecorded" in first or "disagree" in first:
+            digest = wrap_source_hash(
+                (ROOT / "packaging/wrapdb/readcon-core.wrap").read_text(
+                    encoding="utf-8"
+                )
+            )
+            shown = digest if digest is not None else ""
+            if shown == "unrecorded" or not re.fullmatch(r"[0-9a-f]{64}", shown or ""):
+                raise SystemExit(
+                    f"recorded cxx pin '{shown}' is not a 64-character sha256"
+                )
+        raise SystemExit(first)
+    digest = wrap_source_hash(
+        (ROOT / "packaging/wrapdb/readcon-core.wrap").read_text(encoding="utf-8")
+    )
+    if digest is None or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise SystemExit(
+            f"recorded cxx pin '{digest or ''}' is not a 64-character sha256"
+        )
+    return digest
+
+
+def write_wrap_digests(sha: str) -> None:
+    """Write one archive digest into every readcon-core wrap."""
+    if not re.fullmatch(r"[0-9a-f]{64}", sha):
+        raise SystemExit(f"wrap digest is not a sha256 hex digest: {sha}")
+    version = read_version()
+    paths = readcon_wrap_paths()
+    if not paths:
+        raise SystemExit("no readcon-core wrap pin")
+    canonical = ROOT / "packaging" / "wrapdb" / "readcon-core.wrap"
+    for path in paths:
+        rel = path.relative_to(ROOT).as_posix()
+        text = path.read_text(encoding="utf-8")
+        for key, token in wrap_version_fields(text):
+            if token != version:
+                raise SystemExit(f"{rel} {key} pins {token}, expected {version}")
+        if path == canonical:
+            path.write_text(render_wrap(sha), encoding="utf-8")
+        else:
+            updated, count = re.subn(
+                r"(?m)^(source_hash\s*=\s*)\S+",
+                rf"\g<1>{sha}",
+                text,
+                count=1,
+            )
+            if count != 1:
+                raise SystemExit(f"{rel} has no source_hash")
+            path.write_text(updated, encoding="utf-8")
+        print(f"record-cxx-wrap: {rel}")
