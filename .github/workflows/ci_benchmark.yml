@@ -15,6 +15,7 @@ on:
       - "pyproject.toml"
       - "CMakeLists.txt"
       - "asv.conf.json"
+      - "scripts/asv_maturin_build.py"
       - ".github/workflows/ci_benchmark.yml"
       - ".github/workflows/ci_bench_commenter.yml"
 
