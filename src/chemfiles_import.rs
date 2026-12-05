@@ -55,14 +55,22 @@ impl ChemfilesReadOpts {
     }
 }
 
+/// Most workers an explicit count starts for a wide chemfiles species scan.
+///
+/// Each worker is its own OS thread. A failed spawn panics, and a panic
+/// through the C ABI aborts the process.
+#[cfg(any(test, feature = "chemfiles"))]
+const CHEMFILES_SCAN_MAX_THREADS: usize = 64;
+
 /// Workers for a wide chemfiles species scan.
 ///
-/// `Some(n)` with `n >= 1` is that many workers, so an explicit 1 stays
-/// serial. `None` and `Some(0)` use `machine_threads` clamped to `1..=8`.
+/// `Some(n)` with `n >= 1` is that many workers, at most
+/// [`CHEMFILES_SCAN_MAX_THREADS`], so an explicit 1 stays serial. `None`
+/// and `Some(0)` use `machine_threads` clamped to `1..=8`.
 #[cfg(any(test, feature = "chemfiles"))]
 fn resolve_chemfiles_threads(n_threads: Option<usize>, machine_threads: usize) -> usize {
     if let Some(count) = n_threads.filter(|count| *count >= 1) {
-        count
+        count.min(CHEMFILES_SCAN_MAX_THREADS)
     } else {
         machine_threads.clamp(1, 8)
     }
@@ -298,6 +306,9 @@ mod stub_tests {
         assert_eq!(resolve_chemfiles_threads(None, 0), 1);
         assert_eq!(resolve_chemfiles_threads(Some(0), 4), 4);
         assert_eq!(resolve_chemfiles_threads(Some(3), 8), 3);
+        assert_eq!(resolve_chemfiles_threads(Some(64), 8), 64);
+        assert_eq!(resolve_chemfiles_threads(Some(65), 8), 64);
+        assert_eq!(resolve_chemfiles_threads(Some(usize::MAX), 8), 64);
     }
 
     #[test]
