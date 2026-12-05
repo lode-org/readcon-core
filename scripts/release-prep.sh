@@ -68,12 +68,12 @@ else
 fi
 
 echo "==> stage release files"
-git add VERSION Cargo.toml Cargo.lock fuzz/Cargo.lock meson.build pyproject.toml pyproject.chemfiles.toml \
+git add VERSION Cargo.toml Cargo.lock fuzz/Cargo.lock tests/minimage-link/Cargo.lock meson.build pyproject.toml pyproject.chemfiles.toml \
   pixi.toml docs/source/conf.py src/lib.rs build.rs CHANGELOG.md changelog.d \
   include/readcon-core.h include/readcon-core-version.h include/readcon-core.hpp \
   cmake/ fortran/ReadCon/fpm.toml fortran/ReadCon/src/readcon.f90 fortran/README.md \
   julia/ReadCon/Project.toml julia/ReadCon/README.md CITATION.cff codemeta.json .zenodo.json \
-  packaging/wrapdb/readcon-core.wrap packaging/wrapdb/readcon-core.sha256 \
+  packaging/wrapdb/readcon-core.wrap \
   packaging/wrapdb/source-date-epoch towncrier.toml readcon_meta.py docs/source docs/orgmode \
   2>/dev/null || true
 

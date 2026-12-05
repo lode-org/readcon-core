@@ -25,17 +25,13 @@ cd "$ROOT"
 
 write_recorded_pin() {
     local sha="$1"
-    printf '%s\n' "$sha" > "$ROOT/packaging/wrapdb/readcon-core.sha256"
-    python3 - <<'PY'
+    python3 - "$sha" <<'PY'
 import sys
-from pathlib import Path
 
 sys.path.insert(0, "scripts")
-from version_sot import render_wrap
+from version_sot import write_wrap_digests
 
-Path("packaging/wrapdb/readcon-core.wrap").write_text(
-    render_wrap(), encoding="utf-8"
-)
+write_wrap_digests(sys.argv[1])
 PY
     python3 - "$sha" <<'PY'
 import re
@@ -49,7 +45,7 @@ files = (
     "docs/orgmode/getting-started.org",
     "docs/orgmode/bindings.org",
 )
-pattern = re.compile(r"SHA256=[0-9a-f]{64}")
+pattern = re.compile(r"SHA256=(?:[0-9a-f]{64}|unrecorded)")
 for rel in files:
     path = Path(rel)
     text = path.read_text(encoding="utf-8")

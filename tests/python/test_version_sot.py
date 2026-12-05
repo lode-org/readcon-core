@@ -17,8 +17,11 @@ from version_sot import (
     changelog_headings,
     generated_targets,
     heading_re,
+    marker_files,
     read_version,
     render_wrap,
+    version_pin_report,
+    version_tokens,
 )
 
 
@@ -34,31 +37,41 @@ def test_version_stamp_does_not_retarget_the_wrap():
     assert "packaging/wrapdb/readcon-core.wrap" not in outs
 
 
-def test_render_wrap_matches_the_sidecar():
+def test_accept_version_rejects_an_archive_suffix():
+    try:
+        accept_version("8.8.8-rc1.tar.gz")
+    except SystemExit as exc:
+        assert "8.8.8-rc1.tar.gz" in str(exc)
+    else:
+        raise AssertionError("archive suffix was accepted")
+    accept_version("8.8.8-rc1")
+
+
+def test_render_wrap_matches_the_wrap_file():
     wrap = ROOT / "packaging" / "wrapdb" / "readcon-core.wrap"
     assert render_wrap() == wrap.read_text(encoding="utf-8")
 
 
-def test_render_wrap_refuses_to_keep_the_previous_digest():
+def test_render_wrap_refuses_an_unrecorded_digest():
     wrap = ROOT / "packaging" / "wrapdb" / "readcon-core.wrap"
     original = wrap.read_text(encoding="utf-8")
-    current = read_version()
-    major, minor, patch = current.split(".", 2)
-    patch_num = re.match(r"\d+", patch)
-    assert patch_num is not None
-    other = f"{major}.{minor}.{int(patch_num.group(0)) + 1}"
-    stale = original.replace(current, other)
-    assert stale != original
+    stale, count = re.subn(
+        r"(?m)^source_hash\s*=\s*\S+",
+        "source_hash = unrecorded",
+        original,
+        count=1,
+    )
+    assert count == 1
     wrap.write_text(stale, encoding="utf-8")
     try:
         try:
             render_wrap()
         except SystemExit as exc:
             message = str(exc)
-            assert other in message
+            assert "unrecorded" in message
             assert "record-cxx-wrap.sh" in message
         else:
-            raise AssertionError("stale wrap was retargeted")
+            raise AssertionError("unrecorded digest was rendered")
     finally:
         wrap.write_text(original, encoding="utf-8")
 
@@ -296,6 +309,39 @@ def test_lockstep_gate_does_not_backtrack_or_cross_tables():
     assert "pixi.lock" not in result.stdout + result.stderr
 
 
+def test_marker_files_ignores_venv_and_work_cog_markers():
+    """A CI virtualenv and a work tree are not package cog sources.
+
+    ``marker_files`` walks the checkout, and a third-party METADATA file
+    can contain a cog start marker. Those trees are not version pins.
+    """
+    opener = "[" * 3
+    closer = "]" * 3
+    body = f"{opener}cog\n{closer}\n{opener}end{closer}\n"
+    planted = (
+        ROOT / ".venv" / "lib" / "x" / "METADATA",
+        ROOT / "work" / "METADATA",
+    )
+    for path in planted:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+    try:
+        found = marker_files()
+    finally:
+        for path in reversed(planted):
+            path.unlink(missing_ok=True)
+            parent = path.parent
+            while parent != ROOT:
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+    assert ".venv/lib/x/METADATA" not in found
+    assert "work/METADATA" not in found
+    assert "pyproject.toml" in found
+
+
 def test_recorded_result_version_must_match_its_source_commit():
     gate = ROOT / "scripts" / "check_version_sot.sh"
     record = ROOT / "bench" / "h2h" / "versions.json"
@@ -319,3 +365,55 @@ def test_recorded_result_version_must_match_its_source_commit():
     output = result.stdout + result.stderr
     assert "bench/h2h/versions.json" in output
     assert "9.9.9" in output
+
+
+def test_vendor_archive_and_malformed_prerelease_tokens_are_rejected():
+    for bad_ver in ("8.8.8-vendor.tar.gz", "8.8.8-rc1.", "8.8.8-rc..1"):
+        try:
+            accept_version(bad_ver)
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError(f"accepted malformed version {bad_ver}")
+    assert version_tokens("readcon-core-cxx-8.8.8-vendor.tar.gz") == ["8.8.8"]
+    assert version_tokens("readcon-core-cxx-8.8.8-rc1.tar.gz") == ["8.8.8-rc1"]
+
+
+def test_lockstep_gate_catches_rc_suffix_drift():
+    gate = ROOT / "scripts" / "check_version_sot.sh"
+    readme = ROOT / "README.md"
+    version = read_version()
+    original = readme.read_text(encoding="utf-8")
+    tampered = original.replace(version, f"{version}-rc1", 1)
+    assert tampered != original
+    readme.write_text(tampered, encoding="utf-8")
+    try:
+        result = subprocess.run(
+            ["bash", str(gate)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        readme.write_text(original, encoding="utf-8")
+    assert result.returncode != 0, "gate passed README.md with -rc1 suffix drift"
+    assert "README.md" in result.stdout + result.stderr
+
+
+def test_version_pin_report_rejects_mismatched_wrap_url():
+    wrap = ROOT / "packaging" / "wrapdb" / "readcon-core.wrap"
+    version = read_version()
+    original = wrap.read_text(encoding="utf-8")
+    tampered = re.sub(
+        r"(?m)^source_url\s*=.*$",
+        f"source_url = https://example.invalid/v{version}/readcon-core-cxx-{version}.tar.gz",
+        original,
+    )
+    assert tampered != original
+    wrap.write_text(tampered, encoding="utf-8")
+    try:
+        _ok, bad = version_pin_report(version)
+    finally:
+        wrap.write_text(original, encoding="utf-8")
+    assert any("source_url" in item for item in bad), bad

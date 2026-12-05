@@ -117,7 +117,7 @@ def test_cxx_wrap_pin_does_not_run_for_bench_only_changes():
 
 def test_cxx_wrap_pin_current_skips_only_an_unchanged_pin():
     script = ROOT / "scripts" / "cxx-wrap-pin-current.sh"
-    pin = ROOT / "packaging" / "wrapdb" / "readcon-core.sha256"
+    pin = ROOT / "packaging" / "wrapdb" / "readcon-core.wrap"
     original = pin.read_text(encoding="utf-8")
     current = subprocess.run(
         ["bash", str(script)],
@@ -129,7 +129,7 @@ def test_cxx_wrap_pin_current_skips_only_an_unchanged_pin():
     assert current.returncode == 0
     assert "current" in current.stdout
 
-    pin.write_text(original.rstrip() + "0\n", encoding="utf-8")
+    pin.write_text(original + "# dirty\n", encoding="utf-8")
     try:
         stale = subprocess.run(
             ["bash", str(script)],

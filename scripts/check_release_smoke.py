@@ -27,10 +27,13 @@ import re
 import subprocess
 import sys
 import tarfile
-from work_dir import work_dir
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from version_sot import _STRICT_VERSION_RE, version_tokens
+from work_dir import work_dir
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "lode-org/readcon-core"
@@ -89,7 +92,7 @@ def git_show(root: Path, tag: str, path: str) -> str:
 
 
 def tag_version(tag: str) -> str:
-    if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+    if not tag.startswith("v") or _STRICT_VERSION_RE.fullmatch(tag[1:]) is None:
         raise SmokeError(f"tag {tag} is not vX.Y.Z")
     return tag[1:]
 
@@ -104,7 +107,7 @@ def wrap_pin(text: str) -> tuple[str, str]:
         fields[key.strip()] = value.strip()
     versions = set()
     for key in ("directory", "source_filename", "source_url"):
-        found = re.findall(r"\d+\.\d+\.\d+", fields.get(key, ""))
+        found = version_tokens(fields.get(key, ""))
         if not found:
             raise SmokeError(f"wrap {key} has no X.Y.Z version")
         versions.update(found)
@@ -119,8 +122,9 @@ def wrap_pin(text: str) -> tuple[str, str]:
 def pin_at_tag(root: Path, tag: str) -> tuple[str, str]:
     """Version and cxx hash recorded on ``tag``.
 
-    The tag name, ``VERSION``, the wrap filename, and the sha256 sidecar
-    must all name that same release. A branch head's wrap is not consulted.
+    The tag name, ``VERSION``, and the wrap filename must name that same
+    release. A tag that still has the old sha256 sidecar must match the
+    wrap. A branch head's wrap is not consulted.
     """
     version = tag_version(tag)
     tagged = git_show(root, tag, "VERSION").strip()
@@ -131,11 +135,18 @@ def pin_at_tag(root: Path, tag: str) -> tuple[str, str]:
     )
     if wrap_version != version:
         raise SmokeError(f"tag {tag} and wrap version {wrap_version} disagree")
-    sidecar = git_show(root, tag, "packaging/wrapdb/readcon-core.sha256").strip()
-    if sidecar != source_hash:
-        raise SmokeError(
-            f"tag {tag} wrap source_hash {source_hash} and sha256 sidecar {sidecar} disagree"
-        )
+    sidecar_show = subprocess.run(
+        ["git", "-C", str(root), "show", f"{tag}:packaging/wrapdb/readcon-core.sha256"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if sidecar_show.returncode == 0:
+        sidecar = sidecar_show.stdout.split()[-1].strip()
+        if sidecar != source_hash:
+            raise SmokeError(
+                f"tag {tag} wrap source_hash {source_hash} and sha256 sidecar {sidecar} disagree"
+            )
     print(f"tag {tag} wrap {source_hash}")
     return version, source_hash
 

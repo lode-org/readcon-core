@@ -76,14 +76,21 @@ fi
 if ! grep -q 'uploader/scripts/accept-cxx-wrap-pin.sh' .github/workflows/cxx_tarball.yml \
     || ! grep -q 'GITHUB_WORKSPACE/scripts/accept-cxx-wrap-pin.sh' .github/workflows/cxx_tarball.yml \
     || ! grep -q 'refusing upload' scripts/accept-cxx-wrap-pin.sh \
-    || ! grep -q 'readcon-core.sha256' scripts/accept-cxx-wrap-pin.sh \
-    || ! grep -q 'readcon-core.sha256' .github/workflows/cxx_tarball.yml; then
+    || ! grep -q 'source_hash' scripts/accept-cxx-wrap-pin.sh; then
     die "cxx_tarball.yml must refuse an upload whose digest differs from the wrap pin"
 fi
 [[ -x scripts/check-clib-dist.sh ]] || die "scripts/check-clib-dist.sh must be executable"
 [[ -x scripts/check_wrap_hash.sh ]] || die "scripts/check_wrap_hash.sh must be executable"
-if ! bash scripts/check_wrap_hash.sh; then
+if ! CHECK_WRAP_HASH_SKIP_ARCHIVE=1 bash scripts/check_wrap_hash.sh; then
     die "check_wrap_hash.sh failed"
+fi
+# Hash the archive this tree would publish and compare it to every wrap.
+# A published release asset is that archive. Otherwise package-cxx.sh
+# builds it. A mismatch fails. unrecorded already failed above.
+if [[ "$fail" -eq 0 ]]; then
+    if ! bash scripts/check_cxx_wrap_pin.sh --strict; then
+        die "check_cxx_wrap_pin.sh failed"
+    fi
 fi
 if ! bash scripts/check-clib-dist.sh --no-self-test; then
     die "check-clib-dist.sh --no-self-test failed"

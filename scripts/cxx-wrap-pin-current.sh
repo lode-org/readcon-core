@@ -10,7 +10,6 @@ pin_paths=(
     docs/orgmode/getting-started.org
     docs/source/bindings.rst
     docs/source/getting-started.rst
-    packaging/wrapdb/readcon-core.sha256
     packaging/wrapdb/readcon-core.wrap
 )
 
