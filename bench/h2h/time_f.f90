@@ -1,6 +1,6 @@
 program time_f
   use iso_c_binding
-  use iso_fortran_env, only: real64
+  use iso_fortran_env, only: real64, error_unit
   use readcon
   implicit none
   character(len=16) :: op
@@ -140,28 +140,29 @@ contains
     worst = 0.0_real64
     open(newunit=unit, file=trim(source)//".ref.bin", access="stream", status="old", iostat=ios)
     if (ios /= 0) then
-      worst = 1.0e300_real64
-    else
-      read(unit) ref_frames, ref_atoms
-      read(unit) ref_cell
-      if (ref_frames /= size(frames) .or. ref_atoms /= n0) mismatch = 1
-      allocate(ref(3, ref_atoms, ref_frames))
-      read(unit) ref
-      close(unit)
-      do i = 1, size(frames)
-        n = int(frames(i)%atom_count())
-        if (n /= n0) mismatch = 1
-        call frames(i)%xyz_ptr(xyz, n)
-        if (.not. associated(xyz)) then
-          worst = 1.0e300_real64
-        else if (i <= ref_frames .and. n == ref_atoms) then
-          delta = maxval(abs(xyz(:, 1:n) - ref(:, :, i)))
-          if (delta > worst) worst = delta
-        else
-          mismatch = 1
-        end if
-      end do
+      write(error_unit, "(A)") "cannot open reference file " // trim(source) // ".ref.bin"
+      flush(error_unit)
+      stop 1
     end if
+    read(unit) ref_frames, ref_atoms
+    read(unit) ref_cell
+    if (ref_frames /= size(frames) .or. ref_atoms /= n0) mismatch = 1
+    allocate(ref(3, ref_atoms, ref_frames))
+    read(unit) ref
+    close(unit)
+    do i = 1, size(frames)
+      n = int(frames(i)%atom_count())
+      if (n /= n0) mismatch = 1
+      call frames(i)%xyz_ptr(xyz, n)
+      if (.not. associated(xyz)) then
+        worst = 1.0e300_real64
+      else if (i <= ref_frames .and. n == ref_atoms) then
+        delta = maxval(abs(xyz(:, 1:n) - ref(:, :, i)))
+        if (delta > worst) worst = delta
+      else
+        mismatch = 1
+      end if
+    end do
     write(*, "(A,1X,I0)") "n_frames", size(frames)
     write(*, "(A,1X,I0)") "n_atoms", n0
     write(*, "(A,1X,I0)") "atom_count_mismatch", mismatch

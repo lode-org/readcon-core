@@ -495,6 +495,11 @@ def langs(paths: dict[str, Path]) -> None:
             text = run([str(cpp_bin), op, str(con), str(out), str(REPEATS)])
             rows.append({"lang": "c++", "op": op, "line": text})
     if f_bin.exists():
+        sys.path.insert(0, str(BENCH))
+        import support
+
+        # time_f report reads <source>.ref.bin. file_reference writes that file.
+        support.file_reference(con)
         for op in ("read", "write"):
             text = run([str(f_bin), op, str(con), str(out), str(REPEATS)])
             rows.append({"lang": "fortran", "op": op, "line": text})

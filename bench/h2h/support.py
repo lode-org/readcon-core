@@ -271,19 +271,29 @@ def parse_con(path: Path) -> tuple[np.ndarray, np.ndarray]:
     return np.stack(blocks), np.asarray(cells[0], dtype=np.float64)
 
 
-def file_reference(path: Path) -> tuple[np.ndarray, np.ndarray]:
-    cache = WORK / "ref" / f"{path.name}.npz"
-    if cache.exists() and cache.stat().st_mtime >= path.stat().st_mtime:
-        stored = np.load(cache)
-        return stored["coords"], stored["cell"]
-    coords, cell = parse_con(path)
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(cache, coords=coords, cell=cell)
+def _write_ref_bin(path: Path, coords: np.ndarray, cell: np.ndarray) -> None:
+    """Reference coordinates beside the source, the file time_f report reads."""
     ref = path.with_name(path.name + ".ref.bin")
     blob = np.asarray([coords.shape[0], coords.shape[1]], dtype=np.int32).tobytes()
     blob += np.asarray(cell, dtype=np.float64).tobytes()
     blob += np.ascontiguousarray(coords, dtype=np.float64).tobytes()
     ref.write_bytes(blob)
+
+
+def file_reference(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    cache = WORK / "ref" / f"{path.name}.npz"
+    ref = path.with_name(path.name + ".ref.bin")
+    fresh = cache.exists() and cache.stat().st_mtime >= path.stat().st_mtime
+    if fresh:
+        stored = np.load(cache)
+        coords = stored["coords"]
+        cell = stored["cell"]
+    else:
+        coords, cell = parse_con(path)
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(cache, coords=coords, cell=cell)
+    if (not fresh) or (not ref.is_file()) or ref.stat().st_mtime < path.stat().st_mtime:
+        _write_ref_bin(path, coords, cell)
     return coords, cell
 
 
