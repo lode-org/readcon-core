@@ -47,7 +47,7 @@ jobs:
       CXX: clang++-${{ matrix.llvm-version }}
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           # cargo test runs check_version_sot.sh, which reads tags and
           # older commits. checkout@v6 does not fetch those by default.
@@ -64,14 +64,14 @@ jobs:
               clang-${{ matrix.llvm-version }} openmpi-bin libopenmpi-dev libclang-dev
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: llvm-tools-preview
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
+        uses: taiki-e/install-action@e84908970a1382fc59610f774352e02d2a3bd167 # cargo-llvm-cov
 
-      - uses: prefix-dev/setup-pixi@v0.9.4
+      - uses: prefix-dev/setup-pixi@a0af7a228712d6121d37aba47adf55c1332c9c2e # v0.9.4
         with:
           cache: true
           environments: default
@@ -94,7 +94,7 @@ jobs:
 
       - name: Upload rust coverage artifact
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: coverage-rust
           path: |
@@ -114,7 +114,7 @@ jobs:
       CC: clang-${{ matrix.llvm-version }}
       CXX: clang++-${{ matrix.llvm-version }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Setup LLVM
         run: |
@@ -126,14 +126,14 @@ jobs:
               clang-${{ matrix.llvm-version }} emacs-nox zstd gfortran
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: llvm-tools-preview
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
+        uses: taiki-e/install-action@e84908970a1382fc59610f774352e02d2a3bd167 # cargo-llvm-cov
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
 
@@ -150,7 +150,7 @@ jobs:
           grep -E '^(SF:|DA:)' python_lcov.info | head -20 || true
 
       - name: Upload python coverage artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: coverage-python
           path: python_lcov.info
@@ -160,11 +160,11 @@ jobs:
     runs-on: ubuntu-22.04
     name: julia coverage
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
-      - uses: julia-actions/setup-julia@v3
+      - uses: julia-actions/setup-julia@da908477b5db94c10ffce8cfea9f2b3b9d5db687 # v3
         with:
           version: '1.10'
 
@@ -199,7 +199,7 @@ jobs:
           grep -E '^(SF:|DA:)' "$ROOT/julia_lcov.info" | head -10 || true
 
       - name: Upload julia coverage artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: coverage-julia
           path: julia_lcov.info
@@ -209,9 +209,9 @@ jobs:
     runs-on: ubuntu-22.04
     name: fortran coverage
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - name: Install gfortran, fpm, lcov
         run: |
@@ -261,7 +261,7 @@ jobs:
           grep -E '^(SF:|DA:)' "$ROOT/fortran_coverage.info" | head -20 || true
 
       - name: Upload fortran coverage artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: coverage-fortran
           path: fortran_coverage.info
@@ -280,14 +280,14 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           pattern: coverage-*
           path: cov
           merge-multiple: false
 
       - name: Upload rust coverage to Codecov
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5
         with:
           files: cov/coverage-rust/lcov.info,cov/coverage-rust/rust_codecov.json
           flags: rust
@@ -297,7 +297,7 @@ jobs:
           verbose: true
 
       - name: Upload python coverage to Codecov
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5
         with:
           files: cov/coverage-python/python_lcov.info
           flags: python
@@ -307,7 +307,7 @@ jobs:
           verbose: true
 
       - name: Upload julia coverage to Codecov
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5
         with:
           files: cov/coverage-julia/julia_lcov.info
           flags: julia
@@ -317,7 +317,7 @@ jobs:
           verbose: true
 
       - name: Upload fortran coverage to Codecov
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5
         with:
           files: cov/coverage-fortran/fortran_coverage.info
           flags: fortran

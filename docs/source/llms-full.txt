@@ -1,0 +1,8 @@
+# readcon-core — Full Reference Summary
+
+readcon-core (`v0.26.0`) implements versioned CON/convel atomic-structure checkpoints (CON spec v4) in Rust with C, C++, Fortran, Python, and Julia bindings plus JSON Schema metadata validation.
+
+## Links
+- Documentation: https://lode-org.github.io/readcon-core/
+- Bindings: https://lode-org.github.io/readcon-core/bindings.html
+- Index: https://lode-org.github.io/readcon-core/llms.txt

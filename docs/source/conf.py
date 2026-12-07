@@ -19,6 +19,12 @@ extensions = [
     "myst_parser",
     "sphinxcontrib.mermaid",
 ]
+try:
+    import sphinx_sitemap  # noqa: F401
+
+    extensions.append("sphinx_sitemap")
+except ImportError:
+    pass
 
 bibtex_bibfiles = ["references.bib"]
 bibtex_default_style = "alpha"
@@ -67,10 +73,11 @@ mermaid.initialize({
 html_theme = "shibuya"
 html_static_path = ["_static"]
 # Serve the metadata JSON Schema at its $id URL (…/schema/con-metadata.schema.json)
-html_extra_path = ["_extra"]
+html_extra_path = ["_extra", "robots.txt", "../../llms.txt", "llms-full.txt"]
 html_favicon = "_static/favicon.svg"
 html_title = "readcon-core documentation"
 html_baseurl = "https://lode-org.github.io/readcon-core/"
+sitemap_url_scheme = "{link}"
 
 # Edit-this-page + repo-stats sidebars (Shibuya / rgpot / rgpycrumbs parity)
 html_context = {

@@ -36,8 +36,8 @@ jobs:
           - capi,mpi
           - all-features
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: Install system dependencies for MPI / RPC / all-features rows
         if: contains(matrix.features, 'mpi') || contains(matrix.features, 'rpc') || matrix.features == 'all-features'
         run: |
@@ -81,8 +81,8 @@ jobs:
     name: chemfiles link (clang as c++)
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: Point c++ at clang and keep g++ for libstdc++
         run: |
           sudo apt-get update
@@ -99,8 +99,8 @@ jobs:
     name: meson cargo link (ccache, gcc, clang)
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: ccache, gcc, clang, meson
         run: |
           sudo apt-get update
@@ -116,8 +116,8 @@ jobs:
     name: cross cmake uses the target compilers
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: aarch64-unknown-linux-gnu
       - name: gcc and g++
