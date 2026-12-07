@@ -38,7 +38,13 @@ def reference() -> np.ndarray:
     frames = np.arange(N_FRAMES, dtype=np.float64)[:, None, None]
     atoms = np.arange(N_ATOMS, dtype=np.float64)[None, :, None]
     axes = np.arange(3, dtype=np.float64)[None, None, :]
-    return np.round(((frames * 17.0 + atoms * 3.0 + axes) % 10000.0) / 1000.0, 8)
+    # (frame * 17) mod 10000 repeats every 10000 frames, so frame 0 and
+    # frame 10000 were the same coordinates and the distinct-frame guard
+    # refused the file. The cycle term separates those copies. The first
+    # 10000 frames stay on the old lattice.
+    cycle = np.floor(frames / 10000.0)
+    base = ((frames * 17.0 + atoms * 3.0 + axes) % 10000.0) / 1000.0
+    return np.round(base + cycle * 1.0e-6, 8)
 
 
 def _header() -> str:
@@ -58,6 +64,38 @@ def input_paths() -> dict[str, Path]:
     }
 
 
+def _written_con_id(path: Path) -> tuple[int, str]:
+    """Byte size and sha256 of a CON this writer stored."""
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            size += len(block)
+            digest.update(block)
+    return size, digest.hexdigest()
+
+
+def _stamp_matches(found: object, con: Path, coords_sha256: str) -> bool:
+    """True when the stamp names this reference and the CON bytes on disk."""
+    if not isinstance(found, dict):
+        return False
+    recorded_size = found.get("con_bytes")
+    recorded_sha = found.get("con_sha256")
+    if (
+        found.get("frames") != N_FRAMES
+        or found.get("atoms") != N_ATOMS
+        or found.get("coords_sha256") != coords_sha256
+        or not isinstance(recorded_size, int)
+        or isinstance(recorded_size, bool)
+        or not isinstance(recorded_sha, str)
+    ):
+        return False
+    if con.stat().st_size != recorded_size:
+        return False
+    size, file_sha = _written_con_id(con)
+    return size == recorded_size and file_sha == recorded_sha
+
+
 def write_inputs(coords: np.ndarray) -> dict[str, Path]:
     from frames_guard import require_distinct_frames
 
@@ -68,16 +106,21 @@ def write_inputs(coords: np.ndarray) -> dict[str, Path]:
     WORK.mkdir(parents=True, exist_ok=True)
     paths = input_paths()
     stamp = WORK / "stamp.json"
-    if stamp.exists() and all(
-        path.exists() and path.stat().st_size > 0 for path in paths.values()
-    ):
-        found = json.loads(stamp.read_text(encoding="utf-8"))
-        if (
-            found.get("frames") == N_FRAMES
-            and found.get("atoms") == N_ATOMS
-            and found.get("coords_sha256") == coords_sha256
+    # The stamp stores the written CON sha256 and size.
+    # It stores the frame count and atoms.
+    # It stores coords_sha256.
+    # A hit returns that file when all five match.
+    # A missing file, a read error, or any other stamp falls through.
+    # The rewrite below runs once.
+    try:
+        if stamp.exists() and all(
+            path.exists() and path.stat().st_size > 0 for path in paths.values()
         ):
-            return paths
+            found = json.loads(stamp.read_text(encoding="utf-8"))
+            if _stamp_matches(found, paths["con"], coords_sha256):
+                return paths
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        pass
     for path in paths.values():
         path.unlink(missing_ok=True)
     header = _header()
@@ -117,12 +160,15 @@ def write_inputs(coords: np.ndarray) -> dict[str, Path]:
             if frame_index % 20000 == 19999:
                 print(f"wrote {frame_index + 1} frames", file=sys.stderr, flush=True)
     _flush(paths, con_parts, vel_parts, xyz_parts)
+    con_bytes, con_sha256 = _written_con_id(paths["con"])
     stamp.write_text(
         json.dumps(
             {
                 "frames": N_FRAMES,
                 "atoms": N_ATOMS,
                 "coords_sha256": coords_sha256,
+                "con_bytes": con_bytes,
+                "con_sha256": con_sha256,
                 "bytes": {key: paths[key].stat().st_size for key in paths},
             }
         ),

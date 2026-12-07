@@ -32,7 +32,6 @@ WORK = BENCH / "work" / "parallel-frames"
 OUT = BENCH / "scaling" / "mem-r1"
 LOG = BENCH / "logs" / "mem-r1"
 N_FRAMES = 100_000
-N_ATOMS = 32
 WARMUP = 1
 SAMPLES = 6
 
@@ -57,23 +56,13 @@ def host_line() -> str:
     return f"host {cpu} {mem} {platform.platform()}"
 
 
-def reference() -> np.ndarray:
-    frames = np.arange(N_FRAMES, dtype=np.float64)[:, None, None]
-    atoms = np.arange(N_ATOMS, dtype=np.float64)[None, :, None]
-    axes = np.arange(3, dtype=np.float64)[None, None, :]
-    return np.round(((frames * 17.0 + atoms * 3.0 + axes) % 10000.0) / 1000.0, 8)
-
-
 def con_path() -> Path:
-    path = WORK / "frames-32x100000.con"
-    if path.exists() and path.stat().st_size > 0:
-        return path
     import sys
 
     sys.path.insert(0, str(BENCH / "asv"))
     import bench_parallel_frames as frames
 
-    return frames.write_inputs(reference())["con"]
+    return frames.write_inputs(frames.reference())["con"]
 
 
 def gzip_path(plain: Path) -> Path:
