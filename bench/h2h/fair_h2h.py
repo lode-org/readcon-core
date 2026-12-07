@@ -286,7 +286,12 @@ def save_view(path: Path, view: dict) -> None:
             if value is None or isinstance(value, (int, float, str)):
                 meta[f"col_{key}"] = value
             else:
-                arrays[f"col_{key}"] = np.asarray(value)
+                # A symbol column is an object array of strings. np.savez
+                # pickles that, and np.load refuses it. Store it as unicode.
+                arr = np.asarray(value)
+                if arr.dtype == object:
+                    arr = np.asarray(arr, dtype=str)
+                arrays[f"col_{key}"] = arr
     if view.get("species"):
         meta["species"] = view["species"]
     path.parent.mkdir(parents=True, exist_ok=True)
