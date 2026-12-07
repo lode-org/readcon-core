@@ -199,6 +199,22 @@ def _linux_libstdcxx_dir() -> str | None:
     return str(parent)
 
 
+def _shared_link_args(shared_name: str) -> list[str]:
+    if shared_name.endswith(".so"):
+        return [f"-Clink-arg=-Wl,-soname,{shared_name}"]
+    if shared_name.endswith(".dylib"):
+        return [f"-Clink-arg=-Wl,-install_name,@rpath/{shared_name}"]
+    return []
+
+
+def _artifact_dir(target_dir: str, profile: str, cargo_target: str) -> Path:
+    target = cargo_target.strip()
+    if not target:
+        return Path(target_dir) / profile
+    subdir = Path(target).stem if target.endswith(".json") else target
+    return Path(target_dir) / subdir / profile
+
+
 def main(argv: list[str]) -> int:
     if len(argv) not in (9, 10):
         print(
@@ -266,10 +282,7 @@ def main(argv: list[str]) -> int:
         )
         if library_path is not None:
             env["LIBRARY_PATH"] = library_path
-    if sys.platform.startswith("linux"):
-        rustc_extra.append(f"-Clink-arg=-Wl,-soname,{shared_name}")
-    elif sys.platform == "darwin":
-        rustc_extra.append(f"-Clink-arg=-Wl,-install_name,@rpath/{shared_name}")
+    rustc_extra.extend(_shared_link_args(shared_name))
     rustc_extra.extend(cxx_link)
     rustc_extra.extend(
         read_meson_link_args(env.pop("READCON_MESON_LINK_ARGS_FILE", ""))
@@ -305,7 +318,7 @@ def main(argv: list[str]) -> int:
             cargo_profile = "RELEASE" if profile == "release" else "DEV"
             crate_env[f"CARGO_PROFILE_{cargo_profile}_LTO"] = "off"
         subprocess.check_call(crate_cmd, cwd=src_root, env=crate_env)
-        built = Path(target_dir) / profile
+        built = _artifact_dir(target_dir, profile, cargo_target)
         if crate_type == "cdylib":
             _copy_artifact(built, shared_name, out_shared, _SHARED_ALIASES)
         else:

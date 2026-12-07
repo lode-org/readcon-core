@@ -175,3 +175,27 @@ def test_linker_key_is_the_cargo_target(tmp_path: Path) -> None:
     assert assigned[f"CC_{TARGET}"] == "clang"
     assert assigned[module.cargo_linker_key(TARGET)] == "clang"
     assert module.cargo_linker_key(HOST) not in assigned
+
+
+def test_artifact_dir_honors_cargo_build_target(tmp_path: Path) -> None:
+    module = _load()
+    assert module._artifact_dir(str(tmp_path), "release", "") == tmp_path / "release"
+    assert (
+        module._artifact_dir(str(tmp_path), "release", TARGET)
+        == tmp_path / TARGET / "release"
+    )
+    assert (
+        module._artifact_dir(str(tmp_path), "debug", "/opt/targets/custom-target.json")
+        == tmp_path / "custom-target" / "debug"
+    )
+
+
+def test_shared_link_args_follow_artifact_extension() -> None:
+    module = _load()
+    assert module._shared_link_args("libreadcon_core.so") == [
+        "-Clink-arg=-Wl,-soname,libreadcon_core.so"
+    ]
+    assert module._shared_link_args("libreadcon_core.dylib") == [
+        "-Clink-arg=-Wl,-install_name,@rpath/libreadcon_core.dylib"
+    ]
+    assert module._shared_link_args("readcon_core.dll") == []
