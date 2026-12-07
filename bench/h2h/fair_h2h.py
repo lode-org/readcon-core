@@ -174,6 +174,33 @@ def max_abs(left, right) -> float:
     return float(np.max(np.abs(a - b)))
 
 
+def minimum_image_positions(left: dict, right: dict) -> tuple[float, int]:
+    """Largest minimum-image difference, and how many components wrapped.
+
+    eOn folds a negative coordinate into the next periodic cell, one box
+    length away. That is the same point. An orthorhombic cell uses its
+    three lengths; the tolerance stays ABS_TOL.
+    """
+    pos_a = np.asarray(left["positions"], dtype=np.float64)
+    pos_b = np.asarray(right["positions"], dtype=np.float64)
+    if pos_a.shape != pos_b.shape or pos_a.ndim < 1 or pos_a.shape[-1] != 3:
+        return math.inf, 0
+    cell = np.asarray(left["cell"], dtype=np.float64)
+    if cell.shape[-1] < 6:
+        return math.inf, 0
+    lengths = np.asarray(cell[..., :3], dtype=np.float64)
+    angles = np.asarray(cell[..., 3:6], dtype=np.float64)
+    if np.any(lengths <= 0) or float(np.max(np.abs(angles - 90.0))) > CELL_TOL:
+        return max_abs(pos_a, pos_b), 0
+    while lengths.ndim < pos_a.ndim:
+        lengths = np.expand_dims(lengths, axis=-2)
+    delta = pos_a - pos_b
+    images = np.round(delta / lengths)
+    wrapped = delta - images * lengths
+    worst = float(np.max(np.abs(wrapped))) if wrapped.size else 0.0
+    return worst, int(np.count_nonzero(images))
+
+
 def cell6_from_matrix(matrix) -> np.ndarray:
     raw = np.asarray(matrix, dtype=np.float64)
     if raw.shape == (6,):
@@ -1297,7 +1324,9 @@ def compare_con(views: dict[str, dict], expect_vel: bool) -> dict:
         {"vel"} if expect_vel else set(),
     )
     # compare_views does not look at fixed unless asked. Constraints are
-    # always part of a .con row.
+    # always part of a .con row. Its position flag used the raw difference;
+    # the pairs below replace that with the minimum image.
+    report["ok"] = True
     names = list(views)
     for i, left_name in enumerate(names):
         for right_name in names[i + 1 :]:
@@ -1306,6 +1335,21 @@ def compare_con(views: dict[str, dict], expect_vel: bool) -> dict:
                 item
                 for item in report["pairs"]
                 if item["left"] == left_name and item["right"] == right_name
+            )
+            # eOn stores a negative coordinate one box length higher. The
+            # minimum image of that difference is the same point.
+            worst, n_wrapped = minimum_image_positions(
+                views[left_name], views[right_name]
+            )
+            pair["positions"] = worst
+            pair["wrapped_coordinates"] = n_wrapped
+            pair["ok"] = (
+                views[left_name]["n_atoms"] == views[right_name]["n_atoms"]
+                and views[left_name]["n_frames"] == views[right_name]["n_frames"]
+                and worst <= ABS_TOL
+                and pair["masses"] <= ABS_TOL
+                and pair["cell"] <= CELL_TOL
+                and pair["species"]
             )
             pair["fixed"] = delta
             pair["ok"] = pair["ok"] and delta <= ABS_TOL
@@ -1473,9 +1517,13 @@ def run_con_h2h(paths: dict[str, Path], out: Path, repeats: int) -> None:
             # emit the parsed values.
             cell_tol = 5e-7 if reader == "ase" else ABS_TOL
             mass_tol = 1e-6 if reader == "ase" else ABS_TOL
+            wrapped_pos, _n_wrapped = minimum_image_positions(
+                {"positions": check["positions"], "cell": check["cell"]},
+                {"positions": source["positions"], "cell": source["cell"]},
+            )
             ok = (
                 check["n_atoms"] == source["n_atoms"]
-                and max_abs(check["positions"], source["positions"]) <= ABS_TOL
+                and wrapped_pos <= ABS_TOL
                 and max_abs(check["masses"], source["masses"]) <= mass_tol
                 and max_abs(check["cell"], source["cell"]) <= cell_tol
                 and max_abs(check["fixed"], source["fixed"]) <= ABS_TOL

@@ -433,6 +433,8 @@ rule compressed_h2h:
         "python3 bench/h2h/compressed_h2h.py --out {params.out} --repeats {params.repeats}"
 
 
+# CON positions compare on the minimum image of the orthorhombic cell,
+# so a coordinate moved by whole box lengths still matches.
 rule final_con_h2h:
     threads: 999
     input:
