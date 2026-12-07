@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-05T15:10:31Z",
-  "git_sha": "379b667",
+  "generated_at": "2026-12-07T12:20:24Z",
+  "git_sha": "52655cb",
   "features": "chemfiles-from-sources,benchmark",
   "tool": "cachegrind",
   "metric": "I_refs",
@@ -14,8 +14,8 @@
     "float_fast_float2": 33110412,
     "float_std_parse": 31251507,
     "write_100_frames": 20832528,
-    "chemfiles_xyz_path": 7639830,
-    "chemfiles_xyz_memory": 7430759,
-    "chemfiles_select_name_O": 6473091
+    "chemfiles_xyz_path": 7639823,
+    "chemfiles_xyz_memory": 7430752,
+    "chemfiles_select_name_O": 6473084
   }
 }
