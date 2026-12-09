@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file. See [conven
 
 <!-- towncrier release notes start -->
 
+## v0.26.1 - 2026-12-08
+
+### Improved Documentation
+
+- Dropped unused `myst-parser` from the Org-mode Sphinx documentation build.
+
+
 ## v0.26.0 - 2026-12-05
 
 ### Features
@@ -2096,6 +2103,7 @@ All notable changes to this project will be documented in this file. See [conven
 - (**version**) v0.1.0 - (fd6972a) - *HaoZeke*
 
 <!-- [[[cog exec(open("scripts/cog_inline.py").read()); emit_changelog_links(cog)]]] -->
+[v0.26.1]: https://github.com/lode-org/readcon-core/compare/v0.26.0...v0.26.1
 [v0.26.0]: https://github.com/lode-org/readcon-core/compare/v0.25.1...v0.26.0
 [v0.25.1]: https://github.com/lode-org/readcon-core/compare/v0.25.0...v0.25.1
 [v0.25.0]: https://github.com/lode-org/readcon-core/compare/v0.23.2...v0.25.0

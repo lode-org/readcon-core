@@ -166,7 +166,7 @@ Version and spec constants:
 
 ``rkr_library_version()``
     Returns library version string (e.g.
-    ``"0.26.0"``). The pointer is static. Callers MUST NOT free it.
+    ``"0.26.1"``). The pointer is static. Callers MUST NOT free it.
 
 Per-frame metadata accessors:
 
@@ -392,7 +392,7 @@ What is frozen in 0.14.x \*\*
 What is not a 1.0 freeze \*\*
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The crate, wheels, and Fortran package are 0.26.0. PyPI still reports
+The crate, wheels, and Fortran package are 0.26.1. PyPI still reports
 ``Development Status :: 4 - Beta``. A ``1.0.0`` cut is the production
 classifier and the SONAME/semver major bump. Until that tag:
 
