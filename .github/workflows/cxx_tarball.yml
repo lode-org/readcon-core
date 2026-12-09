@@ -38,14 +38,14 @@ jobs:
   cxx-tarball:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
           persist-credentials: false
 
       - name: Checkout uploader from the workflow ref
         if: github.event_name == 'workflow_dispatch'
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ github.sha }}
           path: uploader
@@ -72,7 +72,7 @@ jobs:
       # cargo package reorders package.metadata. Rust 1.100 does not match
       # the 1.88.0 pin recorded for v0.23.0. Keep the packager on 1.88.0.
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.88.0
+        uses: dtolnay/rust-toolchain@5445741acf05630efa19e221cc588ebe0842b13d # 1.88.0
 
       - name: Assemble slim and vendor cxx tarballs
         run: |

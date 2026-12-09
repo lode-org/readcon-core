@@ -24,10 +24,10 @@ prek-install = { cmd = "prek install", description = "Install prek git hooks in 
 
 [dependencies]
 rust = ">=1.88"
-capnproto = "*"
+capnproto = ">=1.0,<2"
 
 [feature.python]
-dependencies = { python = ">=3.10", maturin = ">=1.5", pytest = "*", pip = "*", numpy = ">=1.22" }
+dependencies = { python = ">=3.10", maturin = ">=1.5", pytest = ">=8,<10", pip = ">=24,<27", numpy = ">=1.22" }
 tasks = { python-build = "maturin develop --features python,zstd,race-hooks", python-build-chemfiles = "maturin develop --features python,chemfiles,zstd,race-hooks", python-test = { cmd = "pytest tests/python/", depends-on = [
   "python-build",
 ] }, chemfiles-notebook = { cmd = "scripts/run-chemfiles-notebook.sh", depends-on = [
@@ -43,7 +43,7 @@ tasks = { julia-test = "julia --project=julia/ReadCon -e 'using Pkg; Pkg.test()'
 
 # docs-lock-refresh: keep lock in sync with CI --locked installs
 [feature.docs]
-dependencies = { python = ">=3.10", emacs = "*", sphinx = ">=7,<9", pandoc = ">=3.1,<4" }
+dependencies = { python = ">=3.10", emacs = ">=29,<32", sphinx = ">=7,<9", pandoc = ">=3.1,<4" }
 [feature.docs.pypi-dependencies]
 shibuya = ">=2026.1.9, <2027"
 sphinxcontrib-bibtex = ">=2.6, <3"
