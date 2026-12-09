@@ -16,7 +16,6 @@ extensions = [
     "sphinxcontrib.bibtex",
     "sphinx_copybutton",
     "sphinx_design",
-    "myst_parser",
     "sphinxcontrib.mermaid",
 ]
 try:
@@ -36,12 +35,6 @@ exclude_patterns = [
     # does not install; the Rust API link points at docs.rs instead.
     "crates/**",
 ]
-
-myst_enable_extensions = [
-    "colon_fence",
-    "deflist",
-]
-myst_fence_as_directive = ["mermaid"]
 
 # Mermaid nodes on their own light plate (matches the static SVG figures);
 # WCAG AA in both page themes instead of theme-recolored boxes with dark text.
