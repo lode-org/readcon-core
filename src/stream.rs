@@ -120,12 +120,18 @@ impl<R: Read> ConFrameReader<R> {
             // not parsed in full once per read.
             if ended || !cut || {
                 let mut probe = ConFrameIterator::from_bytes(text);
+                if !ended {
+                    probe.mark_prefix();
+                }
                 probe.forward();
-                settled(text, probe.byte_pos())
+                settled(text, probe.byte_pos()) && !probe.needs_more()
             } {
                 let mut it = ConFrameIterator::from_bytes(text);
+                if !ended {
+                    it.mark_prefix();
+                }
                 let result = op(&mut it);
-                if ended || settled(text, it.byte_pos()) {
+                if ended || (settled(text, it.byte_pos()) && !it.needs_more()) {
                     match result {
                         Some(Ok((value, used))) => {
                             self.start += used;
@@ -183,8 +189,9 @@ impl<R: Read> ConFrameReader<R> {
 /// line with text and one more line.
 /// The parser reads no further past its cursor.
 /// A scan for trailing whitespace stops at the line with text.
-/// A section probe after a peeked blank reads two lines.
-/// It stops early when the first of them is whitespace.
+/// A section probe after a peeked blank reads the velocity block.
+/// A prefix that ends inside that block reports [`ConFrameIterator::needs_more`]
+/// and is not settled. It stops early when the first line is whitespace.
 /// `text` ends in a newline, so every piece is a whole line.
 fn settled(text: &[u8], pos: usize) -> bool {
     let mut lines = text[pos.min(text.len())..].split_inclusive(|&b| b == b'\n');

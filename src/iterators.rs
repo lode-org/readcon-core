@@ -31,6 +31,11 @@ pub struct MemchrLines<'a> {
     /// Whether hitting end-of-file has already incremented `line_no` to the
     /// first missing line (`total_lines + 1`).
     eof_counted: bool,
+    /// The slice is the whole input. A stream prefix sets this false so a
+    /// velocity block cut by the buffer is not decided yet.
+    input_complete: bool,
+    /// The legacy velocity probe ran off the end of a prefix.
+    need_more: bool,
 }
 
 impl<'a> MemchrLines<'a> {
@@ -58,6 +63,8 @@ impl<'a> MemchrLines<'a> {
             index_line: 0,
             line_no: 0,
             eof_counted: false,
+            input_complete: true,
+            need_more: false,
         }
     }
 
@@ -369,6 +376,37 @@ impl<'a> LineStream<'a> for MemchrLines<'a> {
             _ => true,
         }
     }
+
+    fn legacy_velocity_complete(&mut self, counts: &[usize]) -> bool {
+        let blank = match self.peek_line() {
+            Some(line) if line.trim().is_empty() => true,
+            _ => false,
+        };
+        if !blank {
+            return true;
+        }
+        let probe = crate::parser::legacy_velocity_block(&self.bytes[self.pos..], counts);
+        self.finish_legacy_probe(probe)
+    }
+}
+
+impl MemchrLines<'_> {
+    fn finish_legacy_probe(&mut self, probe: crate::parser::LegacyVelocity) -> bool {
+        match probe {
+            crate::parser::LegacyVelocity::Opens => true,
+            crate::parser::LegacyVelocity::Closed => false,
+            crate::parser::LegacyVelocity::Truncated => {
+                if !self.input_complete {
+                    self.need_more = true;
+                }
+                false
+            }
+            crate::parser::LegacyVelocity::InvalidUtf8 => {
+                self.utf8_bad = true;
+                false
+            }
+        }
+    }
 }
 
 fn split_raw_line(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -422,10 +460,6 @@ fn probe_section(after_blank: &[u8]) -> SectionProbe {
     } else {
         SectionProbe::Closed
     }
-}
-
-fn blank_opens_section(after_blank: &[u8]) -> bool {
-    matches!(probe_section(after_blank), SectionProbe::Opens)
 }
 
 /// How many declared sections follow the coordinates. `Legacy` is a missing
@@ -590,6 +624,17 @@ impl<'a> ConFrameIterator<'a> {
             frame_origin: 0,
             persistent_ids: None,
         }
+    }
+
+    /// The buffer is a prefix. A velocity block cut off at its end is not
+    /// a decision yet. [`Self::needs_more`] reports that.
+    pub(crate) fn mark_prefix(&mut self) {
+        self.lines.input_complete = false;
+    }
+
+    /// The legacy velocity probe needs bytes past this prefix.
+    pub(crate) fn needs_more(&self) -> bool {
+        self.lines.need_more
     }
 
     /// 0-based index of the frame the cursor is on.
@@ -891,6 +936,22 @@ impl<'a> ConFrameIterator<'a> {
         Ok(())
     }
 
+    /// True when `after` is a complete legacy velocity block.
+    /// A prefix that ends mid-block sets [`MemchrLines::need_more`] and
+    /// does not open. A bad line does not open either.
+    fn legacy_probe_opens(&mut self, after: &[u8], counts: &[usize]) -> bool {
+        match crate::parser::legacy_velocity_block(after, counts) {
+            crate::parser::LegacyVelocity::Opens => true,
+            crate::parser::LegacyVelocity::Truncated => {
+                if !self.lines.input_complete {
+                    self.lines.need_more = true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// Legacy velocity block: only a blank that begins a velocity label.
     /// Anything else is the next frame, left for the following skip.
     fn skip_legacy_velocity(
@@ -905,7 +966,7 @@ impl<'a> ConFrameIterator<'a> {
         let Some((_, after)) = split_raw_line(rest) else {
             return Ok(());
         };
-        if !blank_opens_section(after) {
+        if !self.legacy_probe_opens(after, &header.natms_per_type) {
             return Ok(());
         }
         self.consume_section_block(header, "velocities", "Velocities of Component", false, end)
@@ -1040,7 +1101,9 @@ impl<'a> ConFrameIterator<'a> {
             SectionPlan::Legacy => {
                 // One legacy block. A second blank is the next frame.
                 // A short block is the parse error, not a successful skip.
-                if let Err(err) = self.legacy_velocity_block(end, coord_block_lines) {
+                if let Err(err) =
+                    self.legacy_velocity_block(end, coord_block_lines, &natms_per_type)
+                {
                     return Some(Err(err));
                 }
             }
@@ -1068,6 +1131,7 @@ impl<'a> ConFrameIterator<'a> {
         &mut self,
         end: Option<usize>,
         block_lines: usize,
+        counts: &[usize],
     ) -> Result<bool, error::ParseError> {
         let rest = &self.lines.bytes[self.lines.pos..];
         if rest.is_empty() {
@@ -1089,7 +1153,7 @@ impl<'a> ConFrameIterator<'a> {
             self.lines.pos = self.lines.bytes.len();
             return Ok(false);
         }
-        if !blank_opens_section(after) {
+        if !self.legacy_probe_opens(after, counts) {
             return Ok(false);
         }
         self.lines.pos += next_eol.map(|p| p + 1).unwrap_or(rest.len());
@@ -1333,6 +1397,12 @@ impl<'a> Iterator for ConFrameIterator<'a> {
             // `None`. That must not surface as `IncompleteSection`.
             Err(e) => return Some(Err(self.lines.prefer_utf8(e))),
         };
+        // The legacy probe can reject a line and still leave the blank
+        // unconsumed. Report that decode error on this frame. A later
+        // iterator does not keep the flag, so deferring it changes the class.
+        if let Some(err) = self.lines.utf8_error() {
+            return Some(Err(err));
+        }
         if sections > 0 {
             // One flat fill per section that was actually parsed. The full
             // sync walks every absent section and writes each row through

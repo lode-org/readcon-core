@@ -786,6 +786,18 @@ pub trait LineStream<'a> {
         true
     }
 
+    /// True when the peeked blank begins a complete legacy velocity block.
+    ///
+    /// `counts` is the atoms in each component. The block has a symbol line,
+    /// which may be blank (CON-section.21, CON-section.23), the label
+    /// `Velocities of Component N`, and five fields on every row. Anything
+    /// else leaves the blank as line 1 of the next frame. A stream that
+    /// cannot look ahead keeps [`Self::blank_opens_velocity_block`].
+    fn legacy_velocity_complete(&mut self, counts: &[usize]) -> bool {
+        let _ = counts;
+        self.blank_opens_velocity_block()
+    }
+
     /// One coordinate row, fused with the line scan when the stream can do it.
     ///
     /// The default pulls a `&str` line. [`crate::iterators::MemchrLines`]
@@ -853,6 +865,17 @@ where
             _ => true,
         }
     }
+
+    fn legacy_velocity_complete(&mut self, counts: &[usize]) -> bool {
+        match self.peek_line() {
+            Some(line) if line.trim().is_empty() => {
+                let mut probe = self.clone();
+                let _ = probe.next_line();
+                legacy_velocity_lines(&mut probe, counts)
+            }
+            _ => true,
+        }
+    }
 }
 
 /// True when `line` has the words `of` and `Component` in that order.
@@ -881,6 +904,110 @@ fn section_follows<'a>(lines: &mut impl LineStream<'a>) -> bool {
         return false;
     };
     line_has_component_label(label)
+}
+
+/// A complete legacy velocity block on lines after the opening blank.
+///
+/// The symbol line may be blank. The label is `Velocities of Component N`.
+/// Every data row has five fields. `counts` is atoms per component.
+pub(crate) fn legacy_velocity_lines<'a>(lines: &mut impl LineStream<'a>, counts: &[usize]) -> bool {
+    if counts.is_empty() {
+        return false;
+    }
+    for (index, &nrows) in counts.iter().enumerate() {
+        let Some(symbol) = lines.next_line() else {
+            return false;
+        };
+        if symbol.trim_start().starts_with('{') {
+            return false;
+        }
+        let Some(label) = lines.next_line() else {
+            return false;
+        };
+        if !labels_equal(label, &format!("Velocities of Component {}", index + 1)) {
+            return false;
+        }
+        for _ in 0..nrows {
+            let Some(row) = lines.next_line() else {
+                return false;
+            };
+            if token_count(row) != 5 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Same rule as [`legacy_velocity_lines`], on the bytes after the blank.
+pub(crate) enum LegacyVelocity {
+    Opens,
+    /// A line was seen, and it is not a velocity block.
+    Closed,
+    /// The slice ended while every line so far still matched.
+    /// A complete input treats that as [`Self::Closed`]. A prefix may grow.
+    Truncated,
+    InvalidUtf8,
+}
+
+pub(crate) fn legacy_velocity_block(after_blank: &[u8], counts: &[usize]) -> LegacyVelocity {
+    if counts.is_empty() {
+        return LegacyVelocity::Closed;
+    }
+    let mut rest = after_blank;
+    for (index, &nrows) in counts.iter().enumerate() {
+        let Some((raw, next)) = split_con_line(rest) else {
+            return LegacyVelocity::Truncated;
+        };
+        let Ok(symbol) = std::str::from_utf8(strip_line_cr(raw)) else {
+            return LegacyVelocity::InvalidUtf8;
+        };
+        if symbol.trim_start().starts_with('{') {
+            return LegacyVelocity::Closed;
+        }
+        rest = next;
+        let Some((raw, next)) = split_con_line(rest) else {
+            return LegacyVelocity::Truncated;
+        };
+        let Ok(label) = std::str::from_utf8(strip_line_cr(raw)) else {
+            return LegacyVelocity::InvalidUtf8;
+        };
+        if !labels_equal(label, &format!("Velocities of Component {}", index + 1)) {
+            return LegacyVelocity::Closed;
+        }
+        rest = next;
+        for _ in 0..nrows {
+            let Some((raw, next)) = split_con_line(rest) else {
+                return LegacyVelocity::Truncated;
+            };
+            let Ok(row) = std::str::from_utf8(strip_line_cr(raw)) else {
+                return LegacyVelocity::InvalidUtf8;
+            };
+            if token_count(row) != 5 {
+                return LegacyVelocity::Closed;
+            }
+            rest = next;
+        }
+    }
+    LegacyVelocity::Opens
+}
+
+fn split_con_line(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    if bytes.is_empty() {
+        return None;
+    }
+    match bytes.iter().position(|b| *b == b'\n') {
+        Some(i) => Some((&bytes[..i], &bytes[i + 1..])),
+        None => Some((bytes, &[])),
+    }
+}
+
+fn strip_line_cr(line: &[u8]) -> &[u8] {
+    if line.last() == Some(&b'\r') {
+        &line[..line.len() - 1]
+    } else {
+        line
+    }
 }
 
 /// Length of the stack buffer of [`parse_line_of_range_f64_stack`]: the most
@@ -3347,7 +3474,8 @@ pub(crate) fn parse_frame_header_inner<'a>(
         (natms_per_type, masses_per_type)
     };
     if validate {
-        validate_header_geometry(&boxl_vec, &angles_vec)?;
+        reject_validate_lengths(&boxl_vec)?;
+        reject_validate_angles(&angles_vec)?;
         validate_masses(&masses_per_type)?;
     }
     let shared_line = intern_repeated_line(&prebox2);
@@ -4174,18 +4302,28 @@ fn section_arity_known(obj: &serde_json::Map<String, Value>, name: &str) -> bool
         .is_some_and(|n| n >= 1)
 }
 
-fn validate_header_geometry(boxl: &[f64], angles: &[f64]) -> Result<(), ParseError> {
+fn cell_geometry_error() -> ParseError {
+    ParseError::ValidationError(
+        "cell geometry must have positive lengths and angles between 0 and 180 degrees".to_string(),
+    )
+}
+
+fn reject_validate_lengths(boxl: &[f64]) -> Result<(), ParseError> {
     if boxl
         .iter()
         .any(|length| !length.is_finite() || *length <= 0.0)
-        || angles
-            .iter()
-            .any(|angle| !angle.is_finite() || *angle <= 0.0 || *angle >= 180.0)
     {
-        return Err(ParseError::ValidationError(
-            "cell geometry must have positive lengths and angles between 0 and 180 degrees"
-                .to_string(),
-        ));
+        return Err(cell_geometry_error());
+    }
+    Ok(())
+}
+
+fn reject_validate_angles(angles: &[f64]) -> Result<(), ParseError> {
+    if angles
+        .iter()
+        .any(|angle| !angle.is_finite() || *angle <= 0.0 || *angle >= 180.0)
+    {
+        return Err(cell_geometry_error());
     }
     Ok(())
 }
@@ -4478,7 +4616,7 @@ pub fn parse_velocity_section<'a>(
     let validate = header.strict_validation;
     // CON-section.23. A declared velocities block opens on the blank line.
     // A second blank is the symbol line, and the line after it is the label.
-    // The legacy caller asks blank_opens_velocity_block first, so a blank
+    // The legacy caller asks legacy_velocity_complete first, so a blank
     // that is line 1 of the next frame is not consumed here.
     if !open_section(lines)? {
         return Ok(false);
@@ -4714,7 +4852,7 @@ pub fn parse_declared_sections<'a>(
         // line can also be the empty line 1 of the next frame, so look for
         // the velocity label before committing (CON-frame.5).
         let mut column = Vec::new();
-        let found = lines.blank_opens_velocity_block()
+        let found = lines.legacy_velocity_complete(&frame.header.natms_per_type)
             && parse_velocity_section(lines, &frame.header, &mut frame.atom_data, &mut column)?;
         if found {
             frame.adopt_velocity_column(column);

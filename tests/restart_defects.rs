@@ -108,16 +108,31 @@ fn terminal_blank_without_newline_is_not_a_section() {
     assert!(it.forward().is_none());
 }
 
-/// Blank + component label opens a section on skip; a truncated block is IncompleteFrame.
+/// One row for two atoms is not a complete velocity block. The blank is
+/// line 1 of the next frame, and that frame fails on the label line.
 #[test]
-fn skip_truncated_velocity_block_after_blank_errors() {
+fn truncated_velocity_blank_is_the_next_frame() {
     let text = frame("", 0.0).replace("\"mass\":\"amu\"}", "\"mass\":\"amu\",\"time\":\"fs\"}")
-        + "\nH\nVelocities of Component 1\n0.1 0 0 0 0\n"; // missing second atom row
+        + "\nH\nVelocities of Component 1\n0.1 0 0 0 0\n";
+    let mut parsed = ConFrameIterator::new(&text);
+    let leading = parsed.next().unwrap().unwrap();
+    assert!(!leading.has_velocities());
+    assert_eq!(
+        parsed.next().unwrap().unwrap_err().class_name(),
+        "InvalidNumberFormat"
+    );
+
     let mut it = ConFrameIterator::new(&text);
+    assert!(it.forward().unwrap().is_ok());
     let err = it.forward().unwrap().unwrap_err();
     assert!(
-        matches!(err, ParseError::IncompleteFrame),
-        "skip must fail when the velocity-shaped block is short: {err:?}"
+        matches!(
+            err,
+            ParseError::IncompleteFrame
+                | ParseError::IncompleteHeader
+                | ParseError::InvalidNumberFormat(_)
+        ),
+        "{err:?}"
     );
 }
 
