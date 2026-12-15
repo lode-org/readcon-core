@@ -125,15 +125,7 @@ fn truncated_velocity_blank_is_the_next_frame() {
     let mut it = ConFrameIterator::new(&text);
     assert!(it.forward().unwrap().is_ok());
     let err = it.forward().unwrap().unwrap_err();
-    assert!(
-        matches!(
-            err,
-            ParseError::IncompleteFrame
-                | ParseError::IncompleteHeader
-                | ParseError::InvalidNumberFormat(_)
-        ),
-        "{err:?}"
-    );
+    assert!(matches!(err, ParseError::IncompleteFrame), "{err:?}");
 }
 
 /// Forces use the same " of Component" label shape; skip must consume them, then
