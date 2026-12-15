@@ -1643,7 +1643,7 @@ fn stream_frames(path: &Path) -> Result<Vec<types::ConFrame>, LoadError> {
             let source = crate::compression::read_bytes_owned(path).map_err(load_error_from_box)?;
             return frames_from_bytes_located(source.as_slice(), Some(1)).map_err(LoadError::Parse);
         }
-        return stream_reader(&mut file, &magic[..n], file_len);
+        return stream_reader(&mut file, &magic[..n], file_len, 8 << 20);
     }
     drop(file);
     // Indexed members inflate straight into one buffer. The plain bytes
@@ -1696,8 +1696,9 @@ fn stream_reader(
     reader: &mut dyn std::io::Read,
     prefix: &[u8],
     file_len: u64,
+    window: usize,
 ) -> Result<Vec<types::ConFrame>, LoadError> {
-    let mut buf = Vec::with_capacity(8 << 20);
+    let mut buf = Vec::with_capacity(window);
     buf.extend_from_slice(prefix);
     let mut frames = Vec::new();
     let mut sized = false;
@@ -1708,7 +1709,7 @@ fn stream_reader(
             return Ok(());
         }
         let start = buf.len();
-        buf.resize(start + (8 << 20), 0);
+        buf.resize(start + window, 0);
         let got = reader.read(&mut buf[start..]).map_err(LoadError::Io)?;
         buf.truncate(start + got);
         if got == 0 {
@@ -1716,7 +1717,7 @@ fn stream_reader(
         }
         Ok(())
     };
-    if buf.len() < (8 << 20) {
+    if buf.len() < window {
         read_more(&mut buf, &mut eof)?;
     }
     loop {
@@ -1774,7 +1775,7 @@ fn stream_reader(
         if buf.is_empty() && eof {
             break;
         }
-        if !eof && buf.len() < (8 << 20) {
+        if !eof && buf.len() < window {
             read_more(&mut buf, &mut eof)?;
         }
     }
@@ -1788,6 +1789,11 @@ fn take_complete_frames(
     frame_base: u64,
 ) -> Result<(Vec<types::ConFrame>, usize), LoadError> {
     let mut iter = ConFrameIterator::new(text);
+    // A window that is not the end of the file is a prefix. A legacy
+    // velocity block cut on that boundary is not closed yet.
+    if !eof {
+        iter.mark_prefix();
+    }
     iter.lines.line_no = line_base;
     let mut frames = Vec::new();
     loop {
@@ -1801,7 +1807,13 @@ fn take_complete_frames(
             return Ok((frames, start));
         }
         match iter.next() {
-            Some(Ok(frame)) => frames.push(frame),
+            Some(Ok(frame)) => {
+                // More bytes may still open the block. Do not keep the frame.
+                if iter.needs_more() {
+                    return Ok((frames, start));
+                }
+                frames.push(frame);
+            }
             Some(Err(error)) => {
                 // A complete line that is already illegal will not become
                 // legal when the next window arrives. An unfinished frame
@@ -1821,6 +1833,56 @@ fn take_complete_frames(
                 }
                 return Ok((frames, start));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod window_cut_tests {
+    use super::{frames_from_bytes, stream_reader};
+    use std::io::Cursor;
+
+    fn with_velocities() -> Vec<u8> {
+        b"user\n{\"con_spec_version\":2}\n10 10 10\n90 90 90\n\n\n1\n1\n1.0\nH\n\
+Coordinates of Component 1\n0 0 0 0 0\n\nH\nVelocities of Component 1\n\
+0.1 0.2 0.3 0 0\n"
+            .to_vec()
+    }
+
+    fn read_window(bytes: &[u8], window: usize) -> Vec<crate::types::ConFrame> {
+        let mut cur = Cursor::new(bytes);
+        stream_reader(&mut cur, &[], bytes.len() as u64, window)
+            .unwrap_or_else(|err| panic!("window {window}: {err}"))
+    }
+
+    /// A legacy velocity block cut by the window stays open until the row arrives.
+    #[test]
+    fn cut_legacy_block_matches_the_whole_file() {
+        let bytes = with_velocities();
+        let label = b"Velocities of Component 1\n";
+        let label_end = bytes
+            .windows(label.len())
+            .position(|w| w == label)
+            .expect("label")
+            + label.len();
+        let marker = b"\n\nH\n";
+        let at = bytes
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .expect("blank");
+        let blank_end = at + 2;
+        let symbol_end = at + marker.len();
+        assert!(blank_end < symbol_end && symbol_end < label_end && label_end < bytes.len());
+        let want = frames_from_bytes(&bytes, Some(1)).expect("whole file");
+        for window in [blank_end, symbol_end, label_end] {
+            let got = read_window(&bytes, window);
+            assert_eq!(got.len(), 1, "window {window}");
+            assert!(got[0].has_velocities(), "window {window}");
+            assert_eq!(
+                got[0].atom_data[0].velocity(),
+                want[0].atom_data[0].velocity(),
+                "window {window}"
+            );
         }
     }
 }
