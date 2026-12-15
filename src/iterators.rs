@@ -401,10 +401,6 @@ impl MemchrLines<'_> {
                 }
                 false
             }
-            crate::parser::LegacyVelocity::InvalidUtf8 => {
-                self.utf8_bad = true;
-                false
-            }
         }
     }
 }
@@ -1398,12 +1394,6 @@ impl<'a> Iterator for ConFrameIterator<'a> {
             // `None`. That must not surface as `IncompleteSection`.
             Err(e) => return Some(Err(self.lines.prefer_utf8(e))),
         };
-        // The legacy probe can reject a line and still leave the blank
-        // unconsumed. Report that decode error on this frame. A later
-        // iterator does not keep the flag, so deferring it changes the class.
-        if let Some(err) = self.lines.utf8_error() {
-            return Some(Err(err));
-        }
         if sections > 0 {
             // One flat fill per section that was actually parsed. The full
             // sync walks every absent section and writes each row through

@@ -943,11 +943,11 @@ pub(crate) fn legacy_velocity_lines<'a>(lines: &mut impl LineStream<'a>, counts:
 pub(crate) enum LegacyVelocity {
     Opens,
     /// A line was seen, and it is not a velocity block.
+    /// An undecodable line is closed.
     Closed,
     /// The slice ended while every line so far still matched.
     /// A complete input treats that as [`Self::Closed`]. A prefix may grow.
     Truncated,
-    InvalidUtf8,
 }
 
 pub(crate) fn legacy_velocity_block(after_blank: &[u8], counts: &[usize]) -> LegacyVelocity {
@@ -960,7 +960,7 @@ pub(crate) fn legacy_velocity_block(after_blank: &[u8], counts: &[usize]) -> Leg
             return LegacyVelocity::Truncated;
         };
         let Ok(symbol) = std::str::from_utf8(strip_line_cr(raw)) else {
-            return LegacyVelocity::InvalidUtf8;
+            return LegacyVelocity::Closed;
         };
         if symbol.trim_start().starts_with('{') {
             return LegacyVelocity::Closed;
@@ -970,7 +970,7 @@ pub(crate) fn legacy_velocity_block(after_blank: &[u8], counts: &[usize]) -> Leg
             return LegacyVelocity::Truncated;
         };
         let Ok(label) = std::str::from_utf8(strip_line_cr(raw)) else {
-            return LegacyVelocity::InvalidUtf8;
+            return LegacyVelocity::Closed;
         };
         if !labels_equal(label, &format!("Velocities of Component {}", index + 1)) {
             return LegacyVelocity::Closed;
@@ -981,7 +981,7 @@ pub(crate) fn legacy_velocity_block(after_blank: &[u8], counts: &[usize]) -> Leg
                 return LegacyVelocity::Truncated;
             };
             let Ok(row) = std::str::from_utf8(strip_line_cr(raw)) else {
-                return LegacyVelocity::InvalidUtf8;
+                return LegacyVelocity::Closed;
             };
             if token_count(row) != 5 {
                 return LegacyVelocity::Closed;
