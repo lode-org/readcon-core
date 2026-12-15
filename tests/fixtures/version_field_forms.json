@@ -19,7 +19,7 @@
   {"field": "con_spec_minor", "token": "18446744073709551615"},
   {"field": "con_spec_minor", "token": "18446744073709551616", "sentence": "fits in an unsigned 64-bit integer"},
   {"field": "con_spec_version", "token": "1e20", "sentence": "must be a JSON integer, the major version"},
-  {"field": "con_spec_version", "token": "-1", "sentence": "must be a JSON integer, the major version"},
+  {"field": "con_spec_version", "token": "-1", "class": "UnsupportedVersion", "sentence": "unsupported con_spec_version: 4294967295"},
   {"field": "con_spec_version", "token": "1.5", "sentence": "must be a JSON integer, the major version"},
   {"field": "con_spec_version", "token": "18446744073709551616", "sentence": "fits in an unsigned 64-bit integer"},
   {"field": "con_spec_version", "token": "4294967296.0", "sentence": "must be a JSON integer, the major version"},

@@ -2316,13 +2316,21 @@ pub(crate) fn parse_metadata_map_with_minor_raw(
     }
     for (key, value) in &map {
         if key == meta::CON_SPEC_VERSION {
-            match json_major_version(value) {
-                None => {
+            match json_major_token(value) {
+                MajorToken::NotInteger => {
                     return Err(serde_json::Error::custom(
                         "con_spec_version must be a JSON integer, the major version",
                     ));
                 }
-                Some(ver) => {
+                // RPC reports the same class string the reader uses.
+                // The builder does not come through this function. It
+                // returns `ParseError::UnsupportedVersion` from the schema.
+                MajorToken::Negative => {
+                    return Err(serde_json::Error::custom(
+                        negative_major_error().to_string(),
+                    ));
+                }
+                MajorToken::Number(ver) => {
                     if let Some(reported) = rejected_spec_major(ver) {
                         return Err(serde_json::Error::custom(
                             ParseError::UnsupportedVersion(reported).to_string(),
@@ -2357,19 +2365,46 @@ fn rejected_spec_major(ver: u64) -> Option<u32> {
     }
 }
 
+enum MajorToken {
+    Number(u64),
+    /// A JSON integer below 0. That is an unknown major (CON-line2.6),
+    /// not the non-integer case of CON-line2.4.
+    Negative,
+    NotInteger,
+}
+
 /// CON-line2.4: the major is a JSON number, not a string. `3.0` and `3e0`
 /// are that number. A non-integer such as `3.5` is not a major.
-fn json_major_version(value: &Value) -> Option<u64> {
+/// A negative integer is [`MajorToken::Negative`].
+fn json_major_token(value: &Value) -> MajorToken {
     if let Some(n) = value.as_u64() {
-        return Some(n);
+        return MajorToken::Number(n);
     }
-    let n = value.as_f64()?;
+    if value.as_i64().is_some_and(|n| n < 0) {
+        return MajorToken::Negative;
+    }
+    let Some(n) = value.as_f64() else {
+        return MajorToken::NotInteger;
+    };
+    if !n.is_finite() || n.fract() != 0.0 {
+        return MajorToken::NotInteger;
+    }
+    if n < 0.0 {
+        return MajorToken::Negative;
+    }
     // A major fits in u32. A float above that, including 2^64, is not one.
-    if n.is_finite() && n >= 0.0 && n <= u32::MAX as f64 && n.fract() == 0.0 {
-        Some(n as u64)
+    if n <= u32::MAX as f64 {
+        MajorToken::Number(n as u64)
     } else {
-        None
+        MajorToken::NotInteger
     }
+}
+
+/// The error stores an unsigned major. A negative integer does not fit in
+/// that field, so the stand-in is the same `u32::MAX` used for a major
+/// above `u32::MAX`. The class is `UnsupportedVersion` (CON-line2.6).
+fn negative_major_error() -> ParseError {
+    ParseError::UnsupportedVersion(u32::MAX)
 }
 
 fn validate_section_arity_value(value: &Value) -> Result<(), ParseError> {
@@ -2561,13 +2596,14 @@ pub fn validate_metadata_schema(
 
     for (key, value) in json_obj {
         match key.as_str() {
-            meta::CON_SPEC_VERSION => match json_major_version(value) {
-                None => {
+            meta::CON_SPEC_VERSION => match json_major_token(value) {
+                MajorToken::NotInteger => {
                     return Err(metadata_json_error(
                         "con_spec_version must be a JSON integer, the major version",
                     ));
                 }
-                Some(ver) => {
+                MajorToken::Negative => return Err(negative_major_error()),
+                MajorToken::Number(ver) => {
                     if let Some(reported) = rejected_spec_major(ver) {
                         return Err(ParseError::UnsupportedVersion(reported));
                     }
@@ -3314,11 +3350,15 @@ pub(crate) fn parse_frame_header_inner<'a>(
             let ver_value = json_obj
                 .get(meta::CON_SPEC_VERSION)
                 .ok_or(ParseError::MissingSpecVersion)?;
-            let ver = json_major_version(ver_value).ok_or_else(|| {
-                ParseError::InvalidMetadataJson(
-                    "con_spec_version must be a JSON integer, the major version".into(),
-                )
-            })?;
+            let ver = match json_major_token(ver_value) {
+                MajorToken::Number(ver) => ver,
+                MajorToken::Negative => return Err(negative_major_error()),
+                MajorToken::NotInteger => {
+                    return Err(ParseError::InvalidMetadataJson(
+                        "con_spec_version must be a JSON integer, the major version".into(),
+                    ));
+                }
+            };
             if let Some(reported) = rejected_spec_major(ver) {
                 return Err(ParseError::UnsupportedVersion(reported));
             }
@@ -7343,6 +7383,9 @@ Forces of Component 1
     /// above `u64` on `con_spec_version`, `con_spec_minor`, and
     /// `con_spec_patch` only, matched by exact name. A negative integer
     /// is rejected for `con_spec_minor` and `con_spec_patch`.
+    /// A negative integer `con_spec_version` is an unknown major, so the
+    /// class is `UnsupportedVersion` (CON-line2.6). A non-integer stays
+    /// `InvalidMetadataJson` (CON-line2.4).
     /// `schema_version` `-1` parses. A decimal and `1e309` on
     /// `schema_version` stay accepted. `4294967295.0` stays an unknown
     /// major, so the u32 bound stays `<=`. Negative zero (`-0`, `-0.0`,

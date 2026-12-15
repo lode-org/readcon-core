@@ -5,6 +5,14 @@
 
 use readcon_core::iterators::ConFrameIterator;
 
+fn class_of(text: &str) -> String {
+    match ConFrameIterator::new(text).next() {
+        Some(Err(err)) => err.class_name().to_string(),
+        Some(Ok(_)) => "ok".into(),
+        None => "empty".into(),
+    }
+}
+
 fn frames(text: &str) -> Vec<String> {
     ConFrameIterator::new(text)
         .map(|item| match item {
@@ -111,4 +119,50 @@ Coordinates of Component 1
     let err = iter.next().unwrap().unwrap_err();
     assert_eq!(err.class_name(), "ValidationError");
     assert_eq!(iter.error_line(&err), 4);
+}
+
+/// CON-line2.6, CON-line2.4. A negative integer major is UnsupportedVersion.
+/// A non-integer stays InvalidMetadataJson.
+#[test]
+fn negative_con_spec_version_is_unsupported_version() {
+    let only = "\
+PRE
+{\"con_spec_version\":-2}
+10 10 10
+90 90 90
+
+1
+1
+1.0
+H
+Coordinates of Component 1
+0 0 0 0 0
+";
+    assert_eq!(class_of(only), "UnsupportedVersion");
+
+    let with_arity = "\
+PRE
+{\"con_spec_version\":-3,\"section_arity\":{\"forces\":1}}
+10 10 10
+90 90 90
+
+1
+1
+1.0
+H
+Coordinates of Component 1
+0 0 0 0 0
+";
+    assert_eq!(class_of(with_arity), "UnsupportedVersion");
+
+    let fraction = "\
+PRE
+{\"con_spec_version\":-1.5}
+10 10 10
+90 90 90
+
+0
+
+";
+    assert_eq!(class_of(fraction), "InvalidMetadataJson");
 }
