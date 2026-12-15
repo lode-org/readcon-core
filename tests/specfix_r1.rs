@@ -89,3 +89,26 @@ Coordinates of Component 1
     assert_eq!(err.class_name(), "UnknownSection");
     assert_eq!(iter.error_line(&err), 2);
 }
+
+/// CON-validate.4, CON-error.4. The angle check is the angles line, before
+/// a count token that is not an unsigned integer.
+#[test]
+fn validate_mode_reports_the_angle_before_the_count_line() {
+    let text = "\
+PRE
+{\"con_spec_version\":3,\"units\":{\"length\":\"angstrom\",\"energy\":\"eV\"},\"sections\":[],\"validate\":true}
+10.0 10.0 10.0
+90.0 90.0 0
+
+1
+x
+1.0
+H
+Coordinates of Component 1
+0 0 0 0 0
+";
+    let mut iter = ConFrameIterator::new(text);
+    let err = iter.next().unwrap().unwrap_err();
+    assert_eq!(err.class_name(), "ValidationError");
+    assert_eq!(iter.error_line(&err), 4);
+}

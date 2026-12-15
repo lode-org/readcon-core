@@ -3439,9 +3439,17 @@ pub(crate) fn parse_frame_header_inner<'a>(
     let prebox2 = prebox2_raw.to_string();
 
     let boxl_vec = parse_cell_line(lines.next().ok_or(ParseError::IncompleteHeader)?, "boxl")?;
+    // CON-validate.4 on line 3, before the count lines (CON-error.4).
+    if validate {
+        reject_validate_lengths(&boxl_vec)?;
+    }
     let angles_vec = parse_cell_line(lines.next().ok_or(ParseError::IncompleteHeader)?, "angles")?;
     let angles: [f64; 3] = angles_vec.as_slice().try_into().unwrap();
     reject_impossible_cell(angles, has_lattice)?;
+    // CON-validate.4 on the angles line, before a later count error.
+    if validate {
+        reject_validate_angles(&angles_vec)?;
+    }
     let postbox1 = lines
         .next()
         .ok_or(ParseError::IncompleteHeader)?
@@ -3474,8 +3482,6 @@ pub(crate) fn parse_frame_header_inner<'a>(
         (natms_per_type, masses_per_type)
     };
     if validate {
-        reject_validate_lengths(&boxl_vec)?;
-        reject_validate_angles(&angles_vec)?;
         validate_masses(&masses_per_type)?;
     }
     let shared_line = intern_repeated_line(&prebox2);
