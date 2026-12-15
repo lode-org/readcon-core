@@ -166,3 +166,26 @@ PRE
 ";
     assert_eq!(class_of(fraction), "InvalidMetadataJson");
 }
+
+/// CON-line2.22. `con_spec_minor` 2^64 does not fit in an unsigned 64-bit
+/// integer, so the frame is InvalidMetadataJson.
+#[test]
+fn con_spec_minor_two_to_the_64_is_invalid_metadata() {
+    let text = "\
+PRE
+{\"con_spec_version\":3,\"con_spec_minor\":18446744073709551616,\"units\":{\"length\":\"angstrom\",\"energy\":\"eV\"}}
+10.0 10.0 10.0
+90.0 90.0 0
+
+1
+1
+1.0
+H
+Coordinates of Component 1
+0 0 0 0 0
+";
+    let mut iter = ConFrameIterator::new(text);
+    let err = iter.next().unwrap().unwrap_err();
+    assert_eq!(err.class_name(), "InvalidMetadataJson");
+    assert_eq!(iter.error_line(&err), 2);
+}
