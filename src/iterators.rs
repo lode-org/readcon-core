@@ -1097,7 +1097,7 @@ impl<'a> ConFrameIterator<'a> {
         match sections {
             SectionPlan::Legacy => {
                 // One legacy block. A second blank is the next frame.
-                // A short block is the parse error, not a successful skip.
+                // A short block is the next frame, not a section of this one.
                 if let Err(err) =
                     self.legacy_velocity_block(end, coord_block_lines, &natms_per_type)
                 {
