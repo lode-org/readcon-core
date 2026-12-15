@@ -36,7 +36,9 @@ def main() -> int:
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1
-    print(f"All external workflow/action refs pinned to 40-char SHAs across {len(TARGETS)} files.")
+    print(
+        f"All external workflow/action refs pinned to 40-char SHAs across {len(TARGETS)} files."
+    )
     return 0
 
 
