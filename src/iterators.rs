@@ -378,11 +378,14 @@ impl<'a> LineStream<'a> for MemchrLines<'a> {
     }
 
     fn legacy_velocity_complete(&mut self, counts: &[usize]) -> bool {
-        let blank = match self.peek_line() {
-            Some(line) if line.trim().is_empty() => true,
-            _ => false,
-        };
+        let blank = matches!(self.peek_line(), Some(line) if line.trim().is_empty());
         if !blank {
+            // The prefix ended on the coordinate newline. A legacy velocity
+            // block can still open in the next window. A non-blank line is
+            // the next frame, and EOF with no block still yields this one.
+            if !self.input_complete && self.peeked.is_none() && !self.utf8_bad {
+                self.need_more = true;
+            }
             return true;
         }
         let probe = crate::parser::legacy_velocity_block(&self.bytes[self.pos..], counts);
@@ -1736,12 +1739,16 @@ fn stream_reader(
             }
         };
         let text = utf8_text(&buf[..end], eof)?;
-        let (parsed, consumed) = take_complete_frames(text, eof, line_base, frames.len() as u64)?;
+        let (parsed, consumed, held) =
+            take_complete_frames(text, eof, line_base, frames.len() as u64)?;
         if consumed == 0 && !eof {
             // The window holds the start of one frame and nothing else.
             // Parsing again after every 8 MiB rereads that prefix. Pull
             // the rest of a single oversized frame, then parse it once.
-            if frames.is_empty() && file_len > 0 && file_len <= 512 * 1024 * 1024 {
+            // A legacy frame held for its velocity block is already one
+            // frame, so one more window decides it. Slurping would keep
+            // every later frame's text.
+            if !held && frames.is_empty() && file_len > 0 && file_len <= 512 * 1024 * 1024 {
                 while !eof {
                     let before = buf.len();
                     read_more(&mut buf, &mut eof)?;
@@ -1787,7 +1794,7 @@ fn take_complete_frames(
     eof: bool,
     line_base: u32,
     frame_base: u64,
-) -> Result<(Vec<types::ConFrame>, usize), LoadError> {
+) -> Result<(Vec<types::ConFrame>, usize, bool), LoadError> {
     let mut iter = ConFrameIterator::new(text);
     // A window that is not the end of the file is a prefix. A legacy
     // velocity block cut on that boundary is not closed yet.
@@ -1804,13 +1811,13 @@ fn take_complete_frames(
         if !eof && text[start..].trim().is_empty() {
             // A trailing blank line is the next frame's user line, not the
             // end of the file. Leave it for the next window.
-            return Ok((frames, start));
+            return Ok((frames, start, false));
         }
         match iter.next() {
             Some(Ok(frame)) => {
                 // More bytes may still open the block. Do not keep the frame.
                 if iter.needs_more() {
-                    return Ok((frames, start));
+                    return Ok((frames, start, true));
                 }
                 frames.push(frame);
             }
@@ -1825,13 +1832,13 @@ fn take_complete_frames(
                         frame_base + frames.len() as u64,
                     )));
                 }
-                return Ok((frames, start));
+                return Ok((frames, start, false));
             }
             None => {
                 if eof {
-                    return Ok((frames, text.len()));
+                    return Ok((frames, text.len(), false));
                 }
-                return Ok((frames, start));
+                return Ok((frames, start, false));
             }
         }
     }
@@ -1884,6 +1891,203 @@ Coordinates of Component 1\n0 0 0 0 0\n\nH\nVelocities of Component 1\n\
                 "window {window}"
             );
         }
+    }
+
+    /// Two coordinate rows, so a cut can land on each velocity row.
+    fn two_velocity_rows() -> Vec<u8> {
+        b"user\n{\"con_spec_version\":2}\n10 10 10\n90 90 90\n\n\n1\n2\n1.0\nH\n\
+Coordinates of Component 1\n0 0 0 0 1\n1 0 0 0 2\n\nH\nVelocities of Component 1\n\
+0.1 0.2 0.3 0 1\n0.4 0.5 0.6 0 2\n"
+            .to_vec()
+    }
+
+    /// Two components, so the block is still open after the first component's row.
+    fn two_components() -> Vec<u8> {
+        b"user\n{\"con_spec_version\":2}\n10 10 10\n90 90 90\n\n\n2\n1 1\n1.0 12.0\nH\n\
+Coordinates of Component 1\n0 0 0 0 1\nC\nCoordinates of Component 2\n1 0 0 0 2\n\n\
+H\nVelocities of Component 1\n0.1 0.2 0.3 0 1\nC\nVelocities of Component 2\n\
+0.4 0.5 0.6 0 2\n"
+            .to_vec()
+    }
+
+    /// A blank symbol line is still the velocity block (CON-section.23).
+    fn blank_symbol() -> Vec<u8> {
+        b"user\n{\"con_spec_version\":2}\n10 10 10\n90 90 90\n\n\n1\n1\n1.0\nH\n\
+Coordinates of Component 1\n0 0 0 0 0\n\n\nVelocities of Component 1\n\
+0.1 0.2 0.3 0 0\n"
+            .to_vec()
+    }
+
+    fn no_velocity_then_another() -> Vec<u8> {
+        let one = b"user\n{\"con_spec_version\":2}\n10 10 10\n90 90 90\n\n\n1\n1\n1.0\nH\n\
+Coordinates of Component 1\n0 0 0 0 0\n";
+        let mut bytes = one.to_vec();
+        bytes.extend_from_slice(one);
+        bytes
+    }
+
+    /// The blank after the coordinates is line 1 of the next frame.
+    fn blank_user_next_frame() -> Vec<u8> {
+        let one = b"user\n{\"con_spec_version\":2}\n10 10 10\n90 90 90\n\n\n1\n1\n1.0\nH\n\
+Coordinates of Component 1\n0 0 0 0 0\n";
+        let mut bytes = one.to_vec();
+        bytes.extend_from_slice(
+            b"\n{\"con_spec_version\":2}\n10 10 10\n90 90 90\n\n\n1\n1\n1.0\nH\n\
+Coordinates of Component 1\n2 0 0 0 0\n",
+        );
+        bytes
+    }
+
+    fn declared_sections() -> Vec<u8> {
+        b"user\n{\"con_spec_version\":2,\"sections\":[\"velocities\"]}\n10 10 10\n90 90 90\n\n\n\
+1\n1\n1.0\nH\nCoordinates of Component 1\n0 0 0 0 0\n\nH\nVelocities of Component 1\n\
+0.1 0.2 0.3 0 0\n"
+            .to_vec()
+    }
+
+    fn try_read(bytes: &[u8], window: usize) -> Result<Vec<crate::types::ConFrame>, String> {
+        let mut cur = Cursor::new(bytes);
+        stream_reader(&mut cur, &[], bytes.len() as u64, window).map_err(|err| err.to_string())
+    }
+
+    fn try_read_prefixed(
+        bytes: &[u8],
+        prefix: usize,
+        window: usize,
+    ) -> Result<Vec<crate::types::ConFrame>, String> {
+        let mut cur = Cursor::new(&bytes[prefix..]);
+        stream_reader(&mut cur, &bytes[..prefix], bytes.len() as u64, window)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Offsets just past each `\n`. A window of that size snaps on that line.
+    fn newline_ends(bytes: &[u8]) -> Vec<usize> {
+        bytes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, byte)| (*byte == b'\n').then_some(i + 1))
+            .collect()
+    }
+
+    fn mismatches(bytes: &[u8], windows: &[usize]) -> Vec<String> {
+        let want = match frames_from_bytes(bytes, Some(1)) {
+            Ok(frames) => frames,
+            Err(err) => return vec![format!("whole file: {err}")],
+        };
+        let mut bad = Vec::new();
+        for &window in windows {
+            match try_read(bytes, window) {
+                Ok(got) if got == want => {}
+                Ok(got) => bad.push(format!(
+                    "window {window}: got {} frames (vel {})",
+                    got.len(),
+                    got.first().is_some_and(|frame| frame.has_velocities())
+                )),
+                Err(err) => bad.push(format!("window {window}: {err}")),
+            }
+        }
+        bad
+    }
+
+    fn end_of(bytes: &[u8], needle: &[u8]) -> usize {
+        bytes
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .expect("marker")
+            + needle.len()
+    }
+
+    /// A prefix ending on the coordinate newline must keep the velocity block.
+    #[test]
+    fn cut_on_the_coordinate_newline_keeps_the_velocity_block() {
+        let bytes = two_velocity_rows();
+        let want = frames_from_bytes(&bytes, Some(1)).expect("whole file");
+        assert!(want[0].has_velocities());
+        let coord = end_of(&bytes, b"1 0 0 0 2\n");
+        let mut bad = Vec::new();
+        match try_read(&bytes, coord) {
+            Ok(got) if got == want => {}
+            Ok(_) => bad.push(format!("window {coord}: velocities dropped")),
+            Err(err) => bad.push(format!("window {coord}: {err}")),
+        }
+        match try_read_prefixed(&bytes, 4, coord - 4) {
+            Ok(got) if got == want => {}
+            Ok(_) => bad.push(format!("prefix {}: velocities dropped", coord - 4)),
+            Err(err) => bad.push(format!("prefix {}: {err}", coord - 4)),
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// Coordinate newline, opening blank, symbol, label, and each velocity row.
+    #[test]
+    fn legacy_cuts_before_each_velocity_row_match_the_whole_file() {
+        let bytes = two_velocity_rows();
+        let cuts = [
+            end_of(&bytes, b"1 0 0 0 2\n"),
+            end_of(&bytes, b"1 0 0 0 2\n\n"),
+            end_of(&bytes, b"\n\nH\n"),
+            end_of(&bytes, b"Velocities of Component 1\n"),
+            end_of(&bytes, b"0.1 0.2 0.3 0 1\n"),
+            end_of(&bytes, b"0.4 0.5 0.6 0 2\n"),
+        ];
+        assert!(cuts.windows(2).all(|pair| pair[0] < pair[1]));
+        let mut bad = mismatches(&bytes, &cuts);
+
+        let parts = two_components();
+        let part_cuts = [
+            end_of(&parts, b"1 0 0 0 2\n"),
+            end_of(&parts, b"1 0 0 0 2\n\n"),
+            end_of(&parts, b"\n\nH\n"),
+            end_of(&parts, b"Velocities of Component 1\n"),
+            end_of(&parts, b"0.1 0.2 0.3 0 1\n"),
+            end_of(&parts, b"0.1 0.2 0.3 0 1\nC\n"),
+            end_of(&parts, b"Velocities of Component 2\n"),
+            end_of(&parts, b"0.4 0.5 0.6 0 2\n"),
+        ];
+        for item in mismatches(&parts, &part_cuts) {
+            bad.push(format!("components {item}"));
+        }
+
+        let blank = blank_symbol();
+        let blank_cuts = [
+            end_of(&blank, b"0 0 0 0 0\n"),
+            end_of(&blank, b"0 0 0 0 0\n\n"),
+            end_of(&blank, b"0 0 0 0 0\n\n\n"),
+            end_of(&blank, b"Velocities of Component 1\n"),
+            end_of(&blank, b"0.1 0.2 0.3 0 0\n"),
+        ];
+        for item in mismatches(&blank, &blank_cuts) {
+            bad.push(format!("blank-symbol {item}"));
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// Every newline snap matches `frames_from_bytes`, including EOF and sections.
+    #[test]
+    fn every_legacy_window_matches_the_whole_file() {
+        let samples = [
+            two_velocity_rows(),
+            two_components(),
+            blank_symbol(),
+            {
+                let mut both = two_velocity_rows();
+                both.extend(two_velocity_rows());
+                both
+            },
+            no_velocity_then_another(),
+            blank_user_next_frame(),
+            declared_sections(),
+            b"user\n{\"con_spec_version\":2}\n10 10 10\n90 90 90\n\n\n1\n1\n1.0\nH\n\
+Coordinates of Component 1\n0 0 0 0 0\n"
+                .to_vec(),
+        ];
+        let mut bad = Vec::new();
+        for (index, bytes) in samples.iter().enumerate() {
+            for item in mismatches(bytes, &newline_ends(bytes)) {
+                bad.push(format!("sample {index} {item}"));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 }
 
