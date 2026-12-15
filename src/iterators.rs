@@ -36,6 +36,9 @@ pub struct MemchrLines<'a> {
     input_complete: bool,
     /// The legacy velocity probe ran off the end of a prefix.
     need_more: bool,
+    /// A line read hit the end of a prefix. A zero-atom tail filled in
+    /// from that end is not a finished frame yet.
+    prefix_end: bool,
 }
 
 impl<'a> MemchrLines<'a> {
@@ -65,6 +68,7 @@ impl<'a> MemchrLines<'a> {
             eof_counted: false,
             input_complete: true,
             need_more: false,
+            prefix_end: false,
         }
     }
 
@@ -83,6 +87,9 @@ impl<'a> MemchrLines<'a> {
             return None;
         }
         if self.pos >= self.bytes.len() {
+            if !self.input_complete {
+                self.prefix_end = true;
+            }
             if !self.eof_counted {
                 self.eof_counted = true;
                 self.line_no = self.line_no.saturating_add(1);
@@ -125,6 +132,7 @@ impl<'a> MemchrLines<'a> {
     fn accept_line(&mut self, advance: usize) {
         self.pos += advance;
         self.line_no = self.line_no.saturating_add(1);
+        self.prefix_end = false;
     }
 
     #[inline]
@@ -179,6 +187,9 @@ impl<'a> MemchrLines<'a> {
             return None;
         }
         if self.pos >= self.bytes.len() {
+            if !self.input_complete {
+                self.prefix_end = true;
+            }
             if !self.eof_counted {
                 self.eof_counted = true;
                 self.line_no = self.line_no.saturating_add(1);
@@ -202,6 +213,7 @@ impl<'a> MemchrLines<'a> {
                     self.pos = span.next_pos;
                     self.index_line = line_no + 1;
                     self.line_no = self.index_line as u32;
+                    self.prefix_end = false;
                     Some(s)
                 }
                 Err(_) => {
@@ -217,6 +229,7 @@ impl<'a> MemchrLines<'a> {
             self.pos = span.next_pos;
             self.index_line = line_no + 1;
             self.line_no = self.index_line as u32;
+            self.prefix_end = false;
             // SAFETY: source was `&str`; the span is a UTF-8 line cut on ASCII `\n`/`\r`.
             Some(unsafe { std::str::from_utf8_unchecked(trimmed) })
         }
@@ -634,6 +647,16 @@ impl<'a> ConFrameIterator<'a> {
     /// The legacy velocity probe needs bytes past this prefix.
     pub(crate) fn needs_more(&self) -> bool {
         self.lines.need_more
+    }
+
+    /// A zero-atom tail that ended because the prefix did is not settled.
+    ///
+    /// EOF still yields the frame: a missing line 8 or 9 is empty there.
+    /// The next window supplies the blank lines, or the end of the file.
+    fn hold_open_zero_atom_tail(&mut self) {
+        if self.lines.prefix_end && !self.lines.input_complete {
+            self.lines.need_more = true;
+        }
     }
 
     /// 0-based index of the frame the cursor is on.
@@ -1063,8 +1086,13 @@ impl<'a> ConFrameIterator<'a> {
         if natm_types == 0 {
             // Lines 8 and 9 are whitespace, or absent at EOF. Do not scan
             // for coordinates or a legacy velocity block (CON-count.1).
+            // A prefix that stops on the count newline, or on the first
+            // blank, has not seen both lines. Hold that frame.
             return match crate::parser::read_zero_atom_tail(|| self.read_line_str()) {
-                Ok(()) => self.note_skipped_frame(),
+                Ok(()) => {
+                    self.hold_open_zero_atom_tail();
+                    self.note_skipped_frame()
+                }
                 Err(e) => Some(Err(e)),
             };
         }
@@ -1231,6 +1259,7 @@ impl<'a> ConFrameIterator<'a> {
             }
         };
         if header.natm_types == 0 {
+            self.hold_open_zero_atom_tail();
             return self.note_skipped_frame();
         }
         // A block longer than `usize::MAX` lines never fits the buffer, so a
@@ -1383,6 +1412,8 @@ impl<'a> Iterator for ConFrameIterator<'a> {
             Some(_) => self.lines.line_no().saturating_sub(1),
             None => self.lines.line_no(),
         };
+        // A zero-atom tail read on this frame must not inherit an earlier hit.
+        self.lines.prefix_end = false;
         let max_rows = Some(self.lines.unread_len() / crate::parser::MIN_COORD_ROW_BYTES);
         let mut frame = match crate::parser::parse_single_frame_ls(&mut self.lines, max_rows) {
             Ok(f) => f,
@@ -1406,6 +1437,9 @@ impl<'a> Iterator for ConFrameIterator<'a> {
         }
         if let Err(error) = crate::types::observe_persistent_ids(&mut self.persistent_ids, &frame) {
             return Some(Err(self.lines.prefer_utf8(error)));
+        }
+        if frame.header.natm_types == 0 {
+            self.hold_open_zero_atom_tail();
         }
         self.frame_index = self.frame_index.saturating_add(1);
         Some(Ok(frame))
@@ -2085,6 +2119,102 @@ Coordinates of Component 1\n0 0 0 0 0\n"
         for (index, bytes) in samples.iter().enumerate() {
             for item in mismatches(bytes, &newline_ends(bytes)) {
                 bad.push(format!("sample {index} {item}"));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    fn fixture(rel: &str) -> Vec<u8> {
+        std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)).unwrap()
+    }
+
+    fn crlf(bytes: &[u8]) -> Vec<u8> {
+        String::from_utf8(bytes.to_vec())
+            .unwrap()
+            .replace('\n', "\r\n")
+            .into_bytes()
+    }
+
+    fn without_final_newline(bytes: &[u8]) -> Vec<u8> {
+        let mut out = bytes.to_vec();
+        if out.last() == Some(&b'\n') {
+            out.pop();
+            if out.last() == Some(&b'\r') {
+                out.pop();
+            }
+        }
+        out
+    }
+
+    fn one_atom() -> &'static [u8] {
+        b"user\n{\"con_spec_version\":2}\n10 10 10\n90 90 90\n\n\n1\n1\n1.0\nH\n\
+Coordinates of Component 1\n0 0 0 0 0\n"
+    }
+
+    fn zero_atom_prefix(tail: &str) -> Vec<u8> {
+        format!("user\n{{\"con_spec_version\":2}}\n10 10 10\n90 90 90\n\n\n0\n{tail}").into_bytes()
+    }
+
+    /// Every window size, including cuts that are not on a newline.
+    fn every_window(bytes: &[u8]) -> Vec<usize> {
+        (1..=bytes.len()).collect()
+    }
+
+    /// The count newline and the first blank tail line commit the frame early.
+    #[test]
+    fn cut_on_the_zero_atom_count_newline_keeps_the_next_frame() {
+        let bytes = fixture("resources/conformance/valid/zero_atom_then_frame.con");
+        assert_eq!(bytes.len(), 343);
+        let bad = mismatches(&bytes, &[129, 130]);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// Zero-atom frames match `frames_from_bytes` at every byte cut.
+    ///
+    /// That includes a following frame, EOF with a short tail, CRLF,
+    /// a missing final newline, and declared sections.
+    #[test]
+    fn every_zero_atom_window_matches_the_whole_file() {
+        let then_frame = fixture("resources/conformance/valid/zero_atom_then_frame.con");
+        let eof = fixture("resources/conformance/valid/zero_atom_eof.con");
+        let alone = fixture("resources/conformance/valid/zero_atom.con");
+        let mut declared = zero_atom_prefix("\n\n");
+        declared.extend(declared_sections());
+        let declared_crlf = crlf(&declared);
+        let mut between = one_atom().to_vec();
+        between.extend(zero_atom_prefix("\n\n"));
+        between.extend(one_atom());
+        let spaced = format!(
+            "user\n{{\"con_spec_version\":2}}\n10 10 10\n90 90 90\n\n\n0\n \n\t\n{}",
+            std::str::from_utf8(one_atom()).unwrap()
+        );
+        let empty_sections = b"user\n{\"con_spec_version\":2,\"sections\":[]}\n\
+10 10 10\n90 90 90\n\n\n0\n\n\n";
+        let mut empty_then = empty_sections.to_vec();
+        empty_then.extend(one_atom());
+        let at_count = zero_atom_prefix("");
+        let samples = [
+            ("then-frame", then_frame.clone()),
+            ("then-frame-crlf", crlf(&then_frame)),
+            ("then-frame-no-final-nl", without_final_newline(&then_frame)),
+            ("eof-short", eof.clone()),
+            ("eof-short-crlf", crlf(&eof)),
+            ("eof-short-no-final-nl", without_final_newline(&eof)),
+            ("eof-complete", alone),
+            ("eof-one-blank", zero_atom_prefix("\n")),
+            ("eof-at-count", at_count.clone()),
+            ("eof-no-newline", without_final_newline(&at_count)),
+            ("declared-after", declared),
+            ("declared-after-crlf", declared_crlf),
+            ("between", between),
+            ("spaced-tail", spaced.into_bytes()),
+            ("empty-sections", empty_then),
+        ];
+        let mut bad = Vec::new();
+        for (name, bytes) in samples {
+            assert!(!bytes.is_empty(), "{name}");
+            for item in mismatches(&bytes, &every_window(&bytes)) {
+                bad.push(format!("{name} {item}"));
             }
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));
