@@ -3425,7 +3425,7 @@ pub(crate) fn parse_frame_header_inner<'a>(
             // Unknown names are line 2 (CON-section.7, CON-section.9, CON-error.4).
             let minor =
                 crate::types::FrameMeta::from_shared(std::sync::Arc::from(trimmed)).spec_minor();
-            reject_unknown_sections(json_obj, &sections, minor)?;
+            reject_unknown_sections(json_obj, &sections, ver, minor)?;
             let has_declared_velocities =
                 sections_declared && sections.iter().any(|name| name == SECTION_VELOCITIES);
             note_declared_velocities(has_declared_velocities);
@@ -4275,13 +4275,17 @@ mod symbol_share_tests {
     }
 }
 
-/// CON-section.7 and CON-section.9, reported on line 2 (CON-error.4).
+/// CON-section.7 rejects an unknown name. CON-section.8 skips it only
+/// when the frame minor is newer than the minor this reader implements
+/// for that major, and `section_arity` gives the field count.
+/// The error is line 2 (CON-error.4).
 fn reject_unknown_sections(
     obj: &serde_json::Map<String, Value>,
     sections: &[String],
+    spec_version: u32,
     minor: u64,
 ) -> Result<(), ParseError> {
-    let newer = minor > u64::from(crate::CON_SPEC_MINOR);
+    let newer = minor > implemented_minor(spec_version);
     for name in sections {
         if reserved_section_label_prefix(name).is_some() {
             continue;
@@ -4488,7 +4492,7 @@ pub(crate) fn frame_minor(header: &FrameHeader) -> u64 {
 /// Major 4 reserves the section table at minor 0. Major 3 reserved it at
 /// minor 1, and a minor of major 3 does not become "newer" just because
 /// this reader now implements minor 0 of major 4.
-fn implemented_minor(spec_version: u32) -> u64 {
+pub(crate) fn implemented_minor(spec_version: u32) -> u64 {
     if spec_version >= 4 {
         u64::from(crate::CON_SPEC_MINOR)
     } else if spec_version == 3 {

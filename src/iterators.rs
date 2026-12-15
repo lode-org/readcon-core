@@ -993,7 +993,8 @@ impl<'a> ConFrameIterator<'a> {
                 self.consume_section_block(header, name, prefix, true, end)?;
                 continue;
             }
-            let newer = crate::parser::frame_minor(header) > u64::from(crate::CON_SPEC_MINOR);
+            let newer = crate::parser::frame_minor(header)
+                > crate::parser::implemented_minor(header.spec_version);
             if newer && crate::parser::section_row_arity(header, name).is_some() {
                 if self.at_blank_separator() != Some(true) {
                     return Err(error::ParseError::IncompleteSection(name.clone()));

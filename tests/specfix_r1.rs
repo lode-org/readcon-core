@@ -65,3 +65,27 @@ fn legacy_blank_is_the_next_frame_unless_the_velocity_block_is_complete() {
         "a blank symbol and five-field rows are one velocity frame"
     );
 }
+
+/// CON-section.7, CON-section.8. Major 3 implements minor 1, so minor 1
+/// with `stress` and `section_arity` is UnknownSection on line 2, ahead of
+/// a later body error.
+#[test]
+fn major_3_minor_1_stress_is_unknown_section() {
+    let text = "\
+PRE
+{\"con_spec_version\":3,\"con_spec_minor\":1,\"units\":{\"length\":\"angstrom\",\"energy\":\"eV\"},\"sections\":[\"stress\"],\"section_arity\":{\"stress\":6}}
+10 10 10
+90 90 90
+
+1
+1
+1.0
+H
+Coordinates of Component 1
+0 0 0
+";
+    let mut iter = ConFrameIterator::new(text);
+    let err = iter.next().unwrap().unwrap_err();
+    assert_eq!(err.class_name(), "UnknownSection");
+    assert_eq!(iter.error_line(&err), 2);
+}
