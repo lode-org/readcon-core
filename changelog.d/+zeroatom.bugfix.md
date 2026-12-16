@@ -1,2 +1,3 @@
-A window that ends on a zero-atom count line, or on the first blank
-tail line, keeps that frame until both tail lines or EOF arrive.
+Reading a plain CON file over 128 MiB by path no longer fails with
+`InvalidNumberFormat` when an 8 MiB read ends on a zero-atom count
+line, or on that frame's first blank tail line. The frame is kept.
