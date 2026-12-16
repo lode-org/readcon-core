@@ -109,8 +109,35 @@ pub mod rpc;
 #[cfg(feature = "rpc")]
 pub use rpc::read_con_capnp as ReadCon_capnp;
 
+// `Py_GIL_DISABLED` is set on the pyo3 crate by its build script. This
+// crate sees that cfg, and `Py_3_7`, only when `build.rs` calls
+// `pyo3_build_config::use_pyo3_cfgs`. Without it a free-threaded build
+// compiles the `Atom` getters that fail a conflicting borrow.
+#[cfg(all(feature = "python", not(Py_3_7)))]
+compile_error!("pyo3 cfgs are not applied; build.rs must call pyo3_build_config::use_pyo3_cfgs");
+
 #[cfg(feature = "python")]
 pub mod python;
+
+/// Dropping `use_pyo3_cfgs` leaves `Py_3_7` unset, so this crate does not
+/// build. The test also checks that `Py_GIL_DISABLED` matches the
+/// interpreter the build script resolved.
+#[cfg(all(test, feature = "python"))]
+mod pyo3_cfg_wiring {
+    #[test]
+    fn pyo3_cfgs_match_the_interpreter() {
+        assert!(
+            cfg!(Py_3_7),
+            "build.rs must call pyo3_build_config::use_pyo3_cfgs"
+        );
+        let free_threaded = env!("READCON_INTERPRETER_FREE_THREADED") == "1";
+        assert_eq!(
+            cfg!(Py_GIL_DISABLED),
+            free_threaded,
+            "Py_GIL_DISABLED must follow the interpreter pyo3-build-config resolved"
+        );
+    }
+}
 
 /// CON/convel format spec version implemented by this build.
 ///

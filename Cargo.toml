@@ -113,7 +113,13 @@ borrow-path-counts = []
 # so pytest can import readcon._atom_list_race. cfg(test) does not:
 # those tests load the maturin extension, which is not built as a test.
 race-hooks = ["python"]
-python = ["dep:pyo3", "dep:numpy", "parallel", "mimalloc-allocator"]
+python = [
+  "dep:pyo3",
+  "dep:numpy",
+  "dep:pyo3-build-config",
+  "parallel",
+  "mimalloc-allocator",
+]
 zstd = ["dep:zstd"]
 # Distributed I/O over a caller-supplied communicator (rsmpi). Needs an
 # MPI implementation and libclang at build time. See src/distrib.rs.
@@ -345,6 +351,8 @@ sha2 = "0.10"
 cc = { version = "1", optional = true }
 capnpc = { version = "0.20", optional = true }
 metatensor-sys = { version = "0.2.0-rc4", optional = true }
+# `use_pyo3_cfgs` exists only with `resolve-config`. Default features are empty.
+pyo3-build-config = { version = "0.28", optional = true, features = ["resolve-config"] }
 
 # metatensor-sys's CMake probe runs `cargo rustc` while this cargo still
 # holds the target-directory lock. The path crate points that probe at

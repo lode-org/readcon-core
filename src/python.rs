@@ -57,6 +57,79 @@ impl CoordLink {
 include!("python_borrow.rs");
 
 /// Python-visible atom data.
+///
+/// The two structs are the same object. The class macro reads field
+/// attributes before `cfg` is applied, so the field getter has to live
+/// on the copy that this interpreter builds.
+#[cfg(not(Py_GIL_DISABLED))]
+#[pyclass(name = "Atom", from_py_object)]
+#[derive(Clone)]
+pub struct PyAtomDatum {
+    #[pyo3(get)]
+    pub symbol: String,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    #[pyo3(get)]
+    pub fixed: [bool; 3],
+    #[pyo3(get)]
+    pub atom_id: u64,
+    #[pyo3(get)]
+    pub mass: Option<f64>,
+    #[pyo3(get)]
+    pub vx: Option<f64>,
+    #[pyo3(get)]
+    pub vy: Option<f64>,
+    #[pyo3(get)]
+    pub vz: Option<f64>,
+    #[pyo3(get)]
+    pub fx: Option<f64>,
+    #[pyo3(get)]
+    pub fy: Option<f64>,
+    #[pyo3(get)]
+    pub fz: Option<f64>,
+    /// Per-atom energy contribution; populated when the file declares an
+    /// `"energies"` section. None for ordinary frames where only the
+    /// per-frame total energy (`metadata['energy']`) is meaningful.
+    #[pyo3(get)]
+    pub energy: Option<f64>,
+    #[pyo3(get)]
+    pub charge: Option<f64>,
+    #[pyo3(get)]
+    pub spin: Option<f64>,
+    #[pyo3(get)]
+    pub mx: Option<f64>,
+    #[pyo3(get)]
+    pub my: Option<f64>,
+    #[pyo3(get)]
+    pub mz: Option<f64>,
+    /// Displacement vector components (Angstrom); populated when the file
+    /// declares a `"displacements"` section.
+    #[pyo3(get)]
+    pub dx: Option<f64>,
+    #[pyo3(get)]
+    pub dy: Option<f64>,
+    #[pyo3(get)]
+    pub dz: Option<f64>,
+    /// Root-mean-square spread components (Angstrom) about `x`, `y`, `z`; populated when the file
+    /// declares a `"spreads"` section.
+    #[pyo3(get)]
+    pub sx: Option<f64>,
+    #[pyo3(get)]
+    pub sy: Option<f64>,
+    #[pyo3(get)]
+    pub sz: Option<f64>,
+    /// View of this atom's row in the frame coordinate buffer.
+    /// Absent for an `Atom` that is not stored in a frame.
+    coord: Option<CoordLink>,
+    /// Field writes on this object. A frame drops `source_text` when any
+    /// of its atoms has a non-zero count.
+    edits: u64,
+}
+
+/// Free-threaded copy of `PyAtomDatum`. Field reads wait for a writer
+/// instead of using the class field getter, which fails a conflict.
+#[cfg(Py_GIL_DISABLED)]
 #[pyclass(name = "Atom", from_py_object)]
 #[derive(Clone)]
 pub struct PyAtomDatum {
@@ -104,6 +177,24 @@ fn edited<'py>(slf: &Bound<'py, PyAtomDatum>) -> PyResult<Exclusive<'py, PyAtomD
     let mut atom = exclusive(slf)?;
     atom.edits = atom.edits.wrapping_add(1);
     Ok(atom)
+}
+
+/// Read fields of one `Atom`.
+///
+/// A free-threaded build waits out a writer on this object. With the
+/// global interpreter lock another thread cannot be inside the object, so
+/// the ordinary borrow is enough and a field read does not record one.
+fn with_atom<R>(slf: &Bound<'_, PyAtomDatum>, body: impl FnOnce(&PyAtomDatum) -> R) -> PyResult<R> {
+    #[cfg(Py_GIL_DISABLED)]
+    {
+        let atom = shared(slf)?;
+        Ok(body(&atom))
+    }
+    #[cfg(not(Py_GIL_DISABLED))]
+    {
+        let atom = slf.try_borrow()?;
+        Ok(body(&atom))
+    }
 }
 
 const FNV_OFFSET: u64 = 0xcbf29ce484222325;
@@ -226,11 +317,6 @@ impl PyAtomDatum {
         }
     }
 
-    #[getter]
-    fn symbol(slf: &Bound<'_, Self>) -> PyResult<String> {
-        Ok(shared(slf)?.symbol.clone())
-    }
-
     #[setter]
     fn set_symbol(slf: &Bound<'_, Self>, value: String) -> PyResult<()> {
         edited(slf)?.symbol = value;
@@ -239,7 +325,7 @@ impl PyAtomDatum {
 
     #[getter]
     fn x(slf: &Bound<'_, Self>) -> PyResult<f64> {
-        Ok(shared(slf)?.read_coord(0))
+        with_atom(slf, |atom| atom.read_coord(0))
     }
 
     #[setter]
@@ -250,7 +336,7 @@ impl PyAtomDatum {
 
     #[getter]
     fn y(slf: &Bound<'_, Self>) -> PyResult<f64> {
-        Ok(shared(slf)?.read_coord(1))
+        with_atom(slf, |atom| atom.read_coord(1))
     }
 
     #[setter]
@@ -261,7 +347,7 @@ impl PyAtomDatum {
 
     #[getter]
     fn z(slf: &Bound<'_, Self>) -> PyResult<f64> {
-        Ok(shared(slf)?.read_coord(2))
+        with_atom(slf, |atom| atom.read_coord(2))
     }
 
     #[setter]
@@ -270,20 +356,10 @@ impl PyAtomDatum {
         Ok(())
     }
 
-    #[getter]
-    fn fixed(slf: &Bound<'_, Self>) -> PyResult<[bool; 3]> {
-        Ok(shared(slf)?.fixed)
-    }
-
     #[setter]
     fn set_fixed(slf: &Bound<'_, Self>, value: [bool; 3]) -> PyResult<()> {
         edited(slf)?.fixed = value;
         Ok(())
-    }
-
-    #[getter]
-    fn atom_id(slf: &Bound<'_, Self>) -> PyResult<u64> {
-        Ok(shared(slf)?.atom_id)
     }
 
     #[setter]
@@ -292,20 +368,10 @@ impl PyAtomDatum {
         Ok(())
     }
 
-    #[getter]
-    fn mass(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
-        Ok(shared(slf)?.mass)
-    }
-
     #[setter]
     fn set_mass(slf: &Bound<'_, Self>, value: Option<f64>) -> PyResult<()> {
         edited(slf)?.mass = value;
         Ok(())
-    }
-
-    #[getter]
-    fn vx(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
-        Ok(shared(slf)?.vx)
     }
 
     #[setter]
@@ -314,20 +380,10 @@ impl PyAtomDatum {
         Ok(())
     }
 
-    #[getter]
-    fn vy(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
-        Ok(shared(slf)?.vy)
-    }
-
     #[setter]
     fn set_vy(slf: &Bound<'_, Self>, value: Option<f64>) -> PyResult<()> {
         edited(slf)?.vy = value;
         Ok(())
-    }
-
-    #[getter]
-    fn vz(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
-        Ok(shared(slf)?.vz)
     }
 
     #[setter]
@@ -336,20 +392,10 @@ impl PyAtomDatum {
         Ok(())
     }
 
-    #[getter]
-    fn fx(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
-        Ok(shared(slf)?.fx)
-    }
-
     #[setter]
     fn set_fx(slf: &Bound<'_, Self>, value: Option<f64>) -> PyResult<()> {
         edited(slf)?.fx = value;
         Ok(())
-    }
-
-    #[getter]
-    fn fy(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
-        Ok(shared(slf)?.fy)
     }
 
     #[setter]
@@ -358,23 +404,10 @@ impl PyAtomDatum {
         Ok(())
     }
 
-    #[getter]
-    fn fz(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
-        Ok(shared(slf)?.fz)
-    }
-
     #[setter]
     fn set_fz(slf: &Bound<'_, Self>, value: Option<f64>) -> PyResult<()> {
         edited(slf)?.fz = value;
         Ok(())
-    }
-
-    /// Per-atom energy contribution; populated when the file declares an
-    /// `"energies"` section. None for ordinary frames where only the
-    /// per-frame total energy (`metadata['energy']`) is meaningful.
-    #[getter]
-    fn energy(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
-        Ok(shared(slf)?.energy)
     }
 
     #[setter]
@@ -383,20 +416,10 @@ impl PyAtomDatum {
         Ok(())
     }
 
-    #[getter]
-    fn charge(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
-        Ok(shared(slf)?.charge)
-    }
-
     #[setter]
     fn set_charge(slf: &Bound<'_, Self>, value: Option<f64>) -> PyResult<()> {
         edited(slf)?.charge = value;
         Ok(())
-    }
-
-    #[getter]
-    fn spin(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
-        Ok(shared(slf)?.spin)
     }
 
     #[setter]
@@ -405,20 +428,10 @@ impl PyAtomDatum {
         Ok(())
     }
 
-    #[getter]
-    fn mx(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
-        Ok(shared(slf)?.mx)
-    }
-
     #[setter]
     fn set_mx(slf: &Bound<'_, Self>, value: Option<f64>) -> PyResult<()> {
         edited(slf)?.mx = value;
         Ok(())
-    }
-
-    #[getter]
-    fn my(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
-        Ok(shared(slf)?.my)
     }
 
     #[setter]
@@ -427,22 +440,10 @@ impl PyAtomDatum {
         Ok(())
     }
 
-    #[getter]
-    fn mz(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
-        Ok(shared(slf)?.mz)
-    }
-
     #[setter]
     fn set_mz(slf: &Bound<'_, Self>, value: Option<f64>) -> PyResult<()> {
         edited(slf)?.mz = value;
         Ok(())
-    }
-
-    /// Displacement vector components (Angstrom); populated when the file
-    /// declares a `"displacements"` section.
-    #[getter]
-    fn dx(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
-        Ok(shared(slf)?.dx)
     }
 
     #[setter]
@@ -451,20 +452,10 @@ impl PyAtomDatum {
         Ok(())
     }
 
-    #[getter]
-    fn dy(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
-        Ok(shared(slf)?.dy)
-    }
-
     #[setter]
     fn set_dy(slf: &Bound<'_, Self>, value: Option<f64>) -> PyResult<()> {
         edited(slf)?.dy = value;
         Ok(())
-    }
-
-    #[getter]
-    fn dz(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
-        Ok(shared(slf)?.dz)
     }
 
     #[setter]
@@ -473,33 +464,16 @@ impl PyAtomDatum {
         Ok(())
     }
 
-    /// Root-mean-square spread components (Angstrom) about `x`, `y`, `z`; populated when the file
-    /// declares a `"spreads"` section.
-    #[getter]
-    fn sx(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
-        Ok(shared(slf)?.sx)
-    }
-
     #[setter]
     fn set_sx(slf: &Bound<'_, Self>, value: Option<f64>) -> PyResult<()> {
         edited(slf)?.sx = value;
         Ok(())
     }
 
-    #[getter]
-    fn sy(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
-        Ok(shared(slf)?.sy)
-    }
-
     #[setter]
     fn set_sy(slf: &Bound<'_, Self>, value: Option<f64>) -> PyResult<()> {
         edited(slf)?.sy = value;
         Ok(())
-    }
-
-    #[getter]
-    fn sz(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
-        Ok(shared(slf)?.sz)
     }
 
     #[setter]
@@ -511,44 +485,179 @@ impl PyAtomDatum {
     /// Backward-compatible property: true if any direction is fixed.
     #[getter(is_fixed)]
     fn py_is_fixed(slf: &Bound<'_, Self>) -> PyResult<bool> {
-        Ok(shared(slf)?.is_fixed())
+        with_atom(slf, |atom| atom.is_fixed())
     }
 
     #[getter(has_velocity)]
     fn py_has_velocity(slf: &Bound<'_, Self>) -> PyResult<bool> {
-        Ok(shared(slf)?.has_velocity())
+        with_atom(slf, |atom| atom.has_velocity())
     }
 
     #[getter(has_forces)]
     fn py_has_forces(slf: &Bound<'_, Self>) -> PyResult<bool> {
-        Ok(shared(slf)?.has_forces())
+        with_atom(slf, |atom| atom.has_forces())
     }
 
     #[getter(has_energy)]
     fn py_has_energy(slf: &Bound<'_, Self>) -> PyResult<bool> {
-        Ok(shared(slf)?.has_energy())
+        with_atom(slf, |atom| atom.has_energy())
     }
 
     #[getter(has_displacement)]
     fn py_has_displacement(slf: &Bound<'_, Self>) -> PyResult<bool> {
-        Ok(shared(slf)?.has_displacement())
+        with_atom(slf, |atom| atom.has_displacement())
     }
 
     #[getter(has_spread)]
     fn py_has_spread(slf: &Bound<'_, Self>) -> PyResult<bool> {
-        Ok(shared(slf)?.has_spread())
+        with_atom(slf, |atom| atom.has_spread())
     }
 
     fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {
-        let atom = shared(slf)?;
-        Ok(format!(
-            "Atom(symbol='{}', x={}, y={}, z={}, atom_id={})",
-            atom.symbol,
-            atom.read_coord(0),
-            atom.read_coord(1),
-            atom.read_coord(2),
-            atom.atom_id
-        ))
+        with_atom(slf, |atom| {
+            format!(
+                "Atom(symbol='{}', x={}, y={}, z={}, atom_id={})",
+                atom.symbol,
+                atom.read_coord(0),
+                atom.read_coord(1),
+                atom.read_coord(2),
+                atom.atom_id
+            )
+        })
+    }
+
+    /// Field reads on a free-threaded build. The global-interpreter-lock
+    /// build uses the class field getter instead, which does not wait.
+    #[cfg(Py_GIL_DISABLED)]
+    #[getter]
+    fn symbol(slf: &Bound<'_, Self>) -> PyResult<String> {
+        with_atom(slf, |atom| atom.symbol.clone())
+    }
+
+    #[cfg(Py_GIL_DISABLED)]
+    #[getter]
+    fn fixed(slf: &Bound<'_, Self>) -> PyResult<[bool; 3]> {
+        with_atom(slf, |atom| atom.fixed)
+    }
+
+    #[cfg(Py_GIL_DISABLED)]
+    #[getter]
+    fn atom_id(slf: &Bound<'_, Self>) -> PyResult<u64> {
+        with_atom(slf, |atom| atom.atom_id)
+    }
+
+    #[cfg(Py_GIL_DISABLED)]
+    #[getter]
+    fn mass(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
+        with_atom(slf, |atom| atom.mass)
+    }
+
+    #[cfg(Py_GIL_DISABLED)]
+    #[getter]
+    fn vx(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
+        with_atom(slf, |atom| atom.vx)
+    }
+
+    #[cfg(Py_GIL_DISABLED)]
+    #[getter]
+    fn vy(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
+        with_atom(slf, |atom| atom.vy)
+    }
+
+    #[cfg(Py_GIL_DISABLED)]
+    #[getter]
+    fn vz(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
+        with_atom(slf, |atom| atom.vz)
+    }
+
+    #[cfg(Py_GIL_DISABLED)]
+    #[getter]
+    fn fx(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
+        with_atom(slf, |atom| atom.fx)
+    }
+
+    #[cfg(Py_GIL_DISABLED)]
+    #[getter]
+    fn fy(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
+        with_atom(slf, |atom| atom.fy)
+    }
+
+    #[cfg(Py_GIL_DISABLED)]
+    #[getter]
+    fn fz(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
+        with_atom(slf, |atom| atom.fz)
+    }
+
+    #[cfg(Py_GIL_DISABLED)]
+    #[getter]
+    fn energy(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
+        with_atom(slf, |atom| atom.energy)
+    }
+
+    #[cfg(Py_GIL_DISABLED)]
+    #[getter]
+    fn charge(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
+        with_atom(slf, |atom| atom.charge)
+    }
+
+    #[cfg(Py_GIL_DISABLED)]
+    #[getter]
+    fn spin(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
+        with_atom(slf, |atom| atom.spin)
+    }
+
+    #[cfg(Py_GIL_DISABLED)]
+    #[getter]
+    fn mx(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
+        with_atom(slf, |atom| atom.mx)
+    }
+
+    #[cfg(Py_GIL_DISABLED)]
+    #[getter]
+    fn my(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
+        with_atom(slf, |atom| atom.my)
+    }
+
+    #[cfg(Py_GIL_DISABLED)]
+    #[getter]
+    fn mz(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
+        with_atom(slf, |atom| atom.mz)
+    }
+
+    #[cfg(Py_GIL_DISABLED)]
+    #[getter]
+    fn dx(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
+        with_atom(slf, |atom| atom.dx)
+    }
+
+    #[cfg(Py_GIL_DISABLED)]
+    #[getter]
+    fn dy(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
+        with_atom(slf, |atom| atom.dy)
+    }
+
+    #[cfg(Py_GIL_DISABLED)]
+    #[getter]
+    fn dz(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
+        with_atom(slf, |atom| atom.dz)
+    }
+
+    #[cfg(Py_GIL_DISABLED)]
+    #[getter]
+    fn sx(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
+        with_atom(slf, |atom| atom.sx)
+    }
+
+    #[cfg(Py_GIL_DISABLED)]
+    #[getter]
+    fn sy(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
+        with_atom(slf, |atom| atom.sy)
+    }
+
+    #[cfg(Py_GIL_DISABLED)]
+    #[getter]
+    fn sz(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
+        with_atom(slf, |atom| atom.sz)
     }
 }
 
@@ -894,6 +1003,22 @@ fn filled_rows<'py>(
 fn count_binding_copy() {
     #[cfg(any(test, feature = "borrow-path-counts"))]
     BINDING_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+static ATOM_VIEW_SNAPSHOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn count_atom_view_snapshot() {
+    ATOM_VIEW_SNAPSHOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Test hook, not part of the supported interface.
+///
+/// How many full `AtomView` snapshots the binding has built. A field read
+/// does not build one. Structural copies still do. Tests subtract the
+/// value from before a run of field reads.
+#[pyfunction]
+fn _atom_view_snapshot_count() -> u64 {
+    ATOM_VIEW_SNAPSHOTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// How many per-atom buffers the binding copied instead of sharing.
@@ -8909,6 +9034,7 @@ fn readcon(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(borrow_path_counts, m)?)?;
     #[cfg(any(test, feature = "borrow-path-counts"))]
     m.add_function(wrap_pyfunction!(binding_copy_count, m)?)?;
+    m.add_function(wrap_pyfunction!(_atom_view_snapshot_count, m)?)?;
     m.add_function(wrap_pyfunction!(write_con_string, m)?)?;
     m.add_function(wrap_pyfunction!(convert_to_con, m)?)?;
     m.add_function(wrap_pyfunction!(read_con_as_ase, m)?)?;

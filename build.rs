@@ -187,8 +187,27 @@ fn emit_build_identity() {
     println!("cargo:rerun-if-changed=Cargo.lock");
 }
 
+/// `Py_GIL_DISABLED` and `Py_3_*` are set on the pyo3 crate by its build
+/// script. This crate sees them only when the build script asks for the
+/// same set. Without that, a free-threaded build compiles the `Atom`
+/// getters that fail a conflicting borrow instead of waiting.
+#[cfg(feature = "python")]
+fn emit_python_cfgs() {
+    pyo3_build_config::use_pyo3_cfgs();
+    let free_threaded = if pyo3_build_config::get().is_free_threaded() {
+        "1"
+    } else {
+        "0"
+    };
+    println!("cargo:rustc-env=READCON_INTERPRETER_FREE_THREADED={free_threaded}");
+}
+
+#[cfg(not(feature = "python"))]
+fn emit_python_cfgs() {}
+
 fn main() {
     check_package_version_file();
+    emit_python_cfgs();
     link_cxx_runtime();
     emit_build_identity();
 

@@ -1312,6 +1312,191 @@ enum ScalarSection {
     Spin,
 }
 
+fn datum_vec_axis(atom: &PyAtomDatum, which: VecSection, axis: usize) -> Option<f64> {
+    let row = match which {
+        VecSection::Velocity => atom.has_velocity().then(|| {
+            [
+                atom.vx.unwrap_or(0.0),
+                atom.vy.unwrap_or(0.0),
+                atom.vz.unwrap_or(0.0),
+            ]
+        }),
+        VecSection::Force => atom.has_forces().then(|| {
+            [
+                atom.fx.unwrap_or(0.0),
+                atom.fy.unwrap_or(0.0),
+                atom.fz.unwrap_or(0.0),
+            ]
+        }),
+        VecSection::Magmom => {
+            (atom.mx.is_some() && atom.my.is_some() && atom.mz.is_some()).then(|| {
+                [
+                    atom.mx.unwrap_or(0.0),
+                    atom.my.unwrap_or(0.0),
+                    atom.mz.unwrap_or(0.0),
+                ]
+            })
+        }
+        VecSection::Displacement => atom.has_displacement().then(|| {
+            [
+                atom.dx.unwrap_or(0.0),
+                atom.dy.unwrap_or(0.0),
+                atom.dz.unwrap_or(0.0),
+            ]
+        }),
+        VecSection::Spread => atom.has_spread().then(|| {
+            [
+                atom.sx.unwrap_or(0.0),
+                atom.sy.unwrap_or(0.0),
+                atom.sz.unwrap_or(0.0),
+            ]
+        }),
+    };
+    row.map(|values| values[axis])
+}
+
+fn datum_scalar(atom: &PyAtomDatum, which: ScalarSection) -> Option<f64> {
+    match which {
+        ScalarSection::Energy => atom.energy,
+        ScalarSection::Charge => atom.charge,
+        ScalarSection::Spin => atom.spin,
+    }
+}
+
+fn store_vec_row(frame: &ConFrame, index: usize, which: VecSection) -> Option<[f64; 3]> {
+    let n = frame.atom_data.len();
+    let atom = &frame.atom_data[index];
+    match which {
+        VecSection::Velocity => row_opt(&frame.velocities, index, n).or_else(|| atom.velocity()),
+        VecSection::Force => row_opt(&frame.forces, index, n).or_else(|| atom.force()),
+        VecSection::Magmom => row_opt(&frame.magmoms, index, n).or_else(|| atom.magmom()),
+        VecSection::Displacement => {
+            row_opt(&frame.displacements, index, n).or_else(|| atom.displacement())
+        }
+        VecSection::Spread => row_opt(&frame.spreads, index, n).or_else(|| atom.spread()),
+    }
+}
+
+fn store_scalar_at(frame: &ConFrame, index: usize, which: ScalarSection) -> Option<f64> {
+    let n = frame.atom_data.len();
+    let atom = &frame.atom_data[index];
+    match which {
+        ScalarSection::Energy => scalar_opt(&frame.atom_energies, index, n, atom.energy()),
+        ScalarSection::Charge => scalar_opt(&frame.charges, index, n, atom.charge()),
+        ScalarSection::Spin => scalar_opt(&frame.spins, index, n, atom.spin()),
+    }
+}
+
+impl PyConFrame {
+    /// One field of the cached `Atom` when that list is the store.
+    ///
+    /// A store through `Atom` updates that object and can leave the column
+    /// at the value from construction. The column is the answer only when
+    /// the atom list is not the store. A borrow that cannot start is an
+    /// error. It is not a reason to return the older column.
+    fn with_cached_atom<T>(
+        &self,
+        py: Python<'_>,
+        index: usize,
+        body: impl FnOnce(&PyAtomDatum) -> T,
+    ) -> PyResult<Option<T>> {
+        if !self.atoms_ready.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(None);
+        }
+        let Ok(item) = self.atoms.bind(py).get_item(index) else {
+            return Ok(None);
+        };
+        let Ok(atom) = item.cast::<PyAtomDatum>() else {
+            return Ok(None);
+        };
+        Ok(Some(with_atom(atom, body)?))
+    }
+
+    fn store_coord_row(&self, py: Python<'_>, index: usize) -> [f64; 3] {
+        let n = self.n_atoms();
+        let frame = self.store();
+        if n > 0 && frame.positions.nrows() == n {
+            return frame.positions.as_f64_row(index);
+        }
+        self.live_xyz(py, index)
+    }
+
+    fn field_symbol(&self, py: Python<'_>, index: usize) -> PyResult<String> {
+        self.ensure_index(index)?;
+        if let Some(symbol) = self.with_cached_atom(py, index, |atom| atom.symbol.clone())? {
+            return Ok(symbol);
+        }
+        Ok(self.store().atom_data[index].symbol.to_string())
+    }
+
+    fn field_coord(&self, py: Python<'_>, index: usize, axis: usize) -> PyResult<f64> {
+        self.ensure_index(index)?;
+        if let Some(value) = self.with_cached_atom(py, index, |atom| atom.read_coord(axis))? {
+            return Ok(value);
+        }
+        Ok(self.store_coord_row(py, index)[axis])
+    }
+
+    fn field_fixed(&self, py: Python<'_>, index: usize) -> PyResult<[bool; 3]> {
+        self.ensure_index(index)?;
+        if let Some(fixed) = self.with_cached_atom(py, index, |atom| atom.fixed)? {
+            return Ok(fixed);
+        }
+        Ok(self.store().atom_data[index].fixed())
+    }
+
+    fn field_atom_id(&self, py: Python<'_>, index: usize) -> PyResult<u64> {
+        self.ensure_index(index)?;
+        if let Some(atom_id) = self.with_cached_atom(py, index, |atom| atom.atom_id)? {
+            return Ok(atom_id);
+        }
+        let frame = self.store();
+        let n = frame.atom_data.len();
+        if frame.atom_ids.len() == n {
+            Ok(frame.atom_ids[index])
+        } else {
+            Ok(frame.atom_data[index].atom_id)
+        }
+    }
+
+    fn field_mass(&self, py: Python<'_>, index: usize) -> PyResult<f64> {
+        self.ensure_index(index)?;
+        if let Some(mass) = self.with_cached_atom(py, index, |atom| atom.mass.unwrap_or(0.0))? {
+            return Ok(mass);
+        }
+        Ok(mass_at(self.store(), index))
+    }
+
+    fn field_vec(
+        &self,
+        py: Python<'_>,
+        index: usize,
+        which: VecSection,
+        axis: usize,
+    ) -> PyResult<Option<f64>> {
+        self.ensure_index(index)?;
+        if let Some(value) =
+            self.with_cached_atom(py, index, |atom| datum_vec_axis(atom, which, axis))?
+        {
+            return Ok(value);
+        }
+        Ok(store_vec_row(self.store(), index, which).map(|row| row[axis]))
+    }
+
+    fn field_scalar(
+        &self,
+        py: Python<'_>,
+        index: usize,
+        which: ScalarSection,
+    ) -> PyResult<Option<f64>> {
+        self.ensure_index(index)?;
+        if let Some(value) = self.with_cached_atom(py, index, |atom| datum_scalar(atom, which))? {
+            return Ok(value);
+        }
+        Ok(store_scalar_at(self.store(), index, which))
+    }
+}
+
 /// Proxy for one atom. Reads and writes go through the owning frame's columns.
 #[pyclass(name = "AtomView", frozen)]
 struct PyAtomView {
@@ -1321,7 +1506,17 @@ struct PyAtomView {
 
 impl PyAtomView {
     fn snapshot(&self, py: Python<'_>) -> PyResult<AtomSnap> {
+        count_atom_view_snapshot();
         shared(self.frame.bind(py))?.snap_at_checked(py, self.index)
+    }
+
+    fn frame_field<T>(
+        &self,
+        py: Python<'_>,
+        body: impl FnOnce(&PyConFrame) -> PyResult<T>,
+    ) -> PyResult<T> {
+        let frame = shared(self.frame.bind(py))?;
+        body(&frame)
     }
 }
 
@@ -1336,79 +1531,75 @@ impl PyConFrame {
 impl PyAtomView {
     #[getter]
     fn symbol(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(self.snapshot(py)?.symbol)
+        self.frame_field(py, |frame| frame.field_symbol(py, self.index))
     }
 
     #[setter]
     fn set_symbol(&self, py: Python<'_>, symbol: String) -> PyResult<()> {
-        exclusive(self.frame.bind(py))?
-            .set_symbol_at(py, self.index, symbol)
+        exclusive(self.frame.bind(py))?.set_symbol_at(py, self.index, symbol)
     }
 
     #[getter]
     fn x(&self, py: Python<'_>) -> PyResult<f64> {
-        Ok(self.snapshot(py)?.x)
+        self.frame_field(py, |frame| frame.field_coord(py, self.index, 0))
     }
 
     #[setter]
     fn set_x(&self, py: Python<'_>, value: f64) -> PyResult<()> {
-        exclusive(self.frame.bind(py))?
-            .set_position_axis(py, self.index, 0, value)
+        exclusive(self.frame.bind(py))?.set_position_axis(py, self.index, 0, value)
     }
 
     #[getter]
     fn y(&self, py: Python<'_>) -> PyResult<f64> {
-        Ok(self.snapshot(py)?.y)
+        self.frame_field(py, |frame| frame.field_coord(py, self.index, 1))
     }
 
     #[setter]
     fn set_y(&self, py: Python<'_>, value: f64) -> PyResult<()> {
-        exclusive(self.frame.bind(py))?
-            .set_position_axis(py, self.index, 1, value)
+        exclusive(self.frame.bind(py))?.set_position_axis(py, self.index, 1, value)
     }
 
     #[getter]
     fn z(&self, py: Python<'_>) -> PyResult<f64> {
-        Ok(self.snapshot(py)?.z)
+        self.frame_field(py, |frame| frame.field_coord(py, self.index, 2))
     }
 
     #[setter]
     fn set_z(&self, py: Python<'_>, value: f64) -> PyResult<()> {
-        exclusive(self.frame.bind(py))?
-            .set_position_axis(py, self.index, 2, value)
+        exclusive(self.frame.bind(py))?.set_position_axis(py, self.index, 2, value)
     }
 
     #[getter]
     fn fixed(&self, py: Python<'_>) -> PyResult<[bool; 3]> {
-        Ok(self.snapshot(py)?.fixed)
+        self.frame_field(py, |frame| frame.field_fixed(py, self.index))
     }
 
     #[setter]
     fn set_fixed(&self, py: Python<'_>, fixed: [bool; 3]) -> PyResult<()> {
-        exclusive(self.frame.bind(py))?
-            .set_fixed_at(py, self.index, fixed)
+        exclusive(self.frame.bind(py))?.set_fixed_at(py, self.index, fixed)
     }
 
     #[getter]
     fn is_fixed(&self, py: Python<'_>) -> PyResult<bool> {
-        let fixed = self.snapshot(py)?.fixed;
+        let fixed = self.frame_field(py, |frame| frame.field_fixed(py, self.index))?;
         Ok(fixed[0] || fixed[1] || fixed[2])
     }
 
     #[getter]
     fn atom_id(&self, py: Python<'_>) -> PyResult<u64> {
-        Ok(self.snapshot(py)?.atom_id)
+        self.frame_field(py, |frame| frame.field_atom_id(py, self.index))
     }
 
     #[setter]
     fn set_atom_id(&self, py: Python<'_>, atom_id: u64) -> PyResult<()> {
-        exclusive(self.frame.bind(py))?
-            .set_atom_id_at(py, self.index, atom_id)
+        exclusive(self.frame.bind(py))?.set_atom_id_at(py, self.index, atom_id)
     }
 
     #[getter]
     fn mass(&self, py: Python<'_>) -> PyResult<Option<f64>> {
-        Ok(Some(self.snapshot(py)?.mass))
+        Ok(Some(self.frame_field(py, |frame| {
+            frame.field_mass(py, self.index)
+        })?))
     }
 
     #[setter]
@@ -1418,35 +1609,38 @@ impl PyAtomView {
 
     #[getter]
     fn vx(&self, py: Python<'_>) -> PyResult<Option<f64>> {
-        Ok(self.snapshot(py)?.velocity.map(|v| v[0]))
+        self.frame_field(py, |frame| {
+            frame.field_vec(py, self.index, VecSection::Velocity, 0)
+        })
     }
 
     #[setter]
     fn set_vx(&self, py: Python<'_>, value: Option<f64>) -> PyResult<()> {
-        exclusive(self.frame.bind(py))?
-            .set_vec_axis(py, VecSection::Velocity, self.index, 0, value)
+        exclusive(self.frame.bind(py))?.set_vec_axis(py, VecSection::Velocity, self.index, 0, value)
     }
 
     #[getter]
     fn vy(&self, py: Python<'_>) -> PyResult<Option<f64>> {
-        Ok(self.snapshot(py)?.velocity.map(|v| v[1]))
+        self.frame_field(py, |frame| {
+            frame.field_vec(py, self.index, VecSection::Velocity, 1)
+        })
     }
 
     #[setter]
     fn set_vy(&self, py: Python<'_>, value: Option<f64>) -> PyResult<()> {
-        exclusive(self.frame.bind(py))?
-            .set_vec_axis(py, VecSection::Velocity, self.index, 1, value)
+        exclusive(self.frame.bind(py))?.set_vec_axis(py, VecSection::Velocity, self.index, 1, value)
     }
 
     #[getter]
     fn vz(&self, py: Python<'_>) -> PyResult<Option<f64>> {
-        Ok(self.snapshot(py)?.velocity.map(|v| v[2]))
+        self.frame_field(py, |frame| {
+            frame.field_vec(py, self.index, VecSection::Velocity, 2)
+        })
     }
 
     #[setter]
     fn set_vz(&self, py: Python<'_>, value: Option<f64>) -> PyResult<()> {
-        exclusive(self.frame.bind(py))?
-            .set_vec_axis(py, VecSection::Velocity, self.index, 2, value)
+        exclusive(self.frame.bind(py))?.set_vec_axis(py, VecSection::Velocity, self.index, 2, value)
     }
 
     #[getter]
@@ -1457,35 +1651,38 @@ impl PyAtomView {
 
     #[getter]
     fn fx(&self, py: Python<'_>) -> PyResult<Option<f64>> {
-        Ok(self.snapshot(py)?.force.map(|v| v[0]))
+        self.frame_field(py, |frame| {
+            frame.field_vec(py, self.index, VecSection::Force, 0)
+        })
     }
 
     #[setter]
     fn set_fx(&self, py: Python<'_>, value: Option<f64>) -> PyResult<()> {
-        exclusive(self.frame.bind(py))?
-            .set_vec_axis(py, VecSection::Force, self.index, 0, value)
+        exclusive(self.frame.bind(py))?.set_vec_axis(py, VecSection::Force, self.index, 0, value)
     }
 
     #[getter]
     fn fy(&self, py: Python<'_>) -> PyResult<Option<f64>> {
-        Ok(self.snapshot(py)?.force.map(|v| v[1]))
+        self.frame_field(py, |frame| {
+            frame.field_vec(py, self.index, VecSection::Force, 1)
+        })
     }
 
     #[setter]
     fn set_fy(&self, py: Python<'_>, value: Option<f64>) -> PyResult<()> {
-        exclusive(self.frame.bind(py))?
-            .set_vec_axis(py, VecSection::Force, self.index, 1, value)
+        exclusive(self.frame.bind(py))?.set_vec_axis(py, VecSection::Force, self.index, 1, value)
     }
 
     #[getter]
     fn fz(&self, py: Python<'_>) -> PyResult<Option<f64>> {
-        Ok(self.snapshot(py)?.force.map(|v| v[2]))
+        self.frame_field(py, |frame| {
+            frame.field_vec(py, self.index, VecSection::Force, 2)
+        })
     }
 
     #[setter]
     fn set_fz(&self, py: Python<'_>, value: Option<f64>) -> PyResult<()> {
-        exclusive(self.frame.bind(py))?
-            .set_vec_axis(py, VecSection::Force, self.index, 2, value)
+        exclusive(self.frame.bind(py))?.set_vec_axis(py, VecSection::Force, self.index, 2, value)
     }
 
     #[getter]
@@ -1496,13 +1693,19 @@ impl PyAtomView {
 
     #[getter]
     fn energy(&self, py: Python<'_>) -> PyResult<Option<f64>> {
-        Ok(self.snapshot(py)?.energy)
+        self.frame_field(py, |frame| {
+            frame.field_scalar(py, self.index, ScalarSection::Energy)
+        })
     }
 
     #[setter]
     fn set_energy(&self, py: Python<'_>, value: Option<f64>) -> PyResult<()> {
-        exclusive(self.frame.bind(py))?
-            .set_scalar_axis(py, ScalarSection::Energy, self.index, value)
+        exclusive(self.frame.bind(py))?.set_scalar_axis(
+            py,
+            ScalarSection::Energy,
+            self.index,
+            value,
+        )
     }
 
     #[getter]
@@ -1513,80 +1716,111 @@ impl PyAtomView {
 
     #[getter]
     fn charge(&self, py: Python<'_>) -> PyResult<Option<f64>> {
-        Ok(self.snapshot(py)?.charge)
+        self.frame_field(py, |frame| {
+            frame.field_scalar(py, self.index, ScalarSection::Charge)
+        })
     }
 
     #[setter]
     fn set_charge(&self, py: Python<'_>, value: Option<f64>) -> PyResult<()> {
-        exclusive(self.frame.bind(py))?
-            .set_scalar_axis(py, ScalarSection::Charge, self.index, value)
+        exclusive(self.frame.bind(py))?.set_scalar_axis(
+            py,
+            ScalarSection::Charge,
+            self.index,
+            value,
+        )
     }
 
     #[getter]
     fn spin(&self, py: Python<'_>) -> PyResult<Option<f64>> {
-        Ok(self.snapshot(py)?.spin)
+        self.frame_field(py, |frame| {
+            frame.field_scalar(py, self.index, ScalarSection::Spin)
+        })
     }
 
     #[setter]
     fn set_spin(&self, py: Python<'_>, value: Option<f64>) -> PyResult<()> {
-        exclusive(self.frame.bind(py))?
-            .set_scalar_axis(py, ScalarSection::Spin, self.index, value)
+        exclusive(self.frame.bind(py))?.set_scalar_axis(py, ScalarSection::Spin, self.index, value)
     }
 
     #[getter]
     fn mx(&self, py: Python<'_>) -> PyResult<Option<f64>> {
-        Ok(self.snapshot(py)?.magmom.map(|v| v[0]))
+        self.frame_field(py, |frame| {
+            frame.field_vec(py, self.index, VecSection::Magmom, 0)
+        })
     }
     #[setter]
     fn set_mx(&self, py: Python<'_>, value: Option<f64>) -> PyResult<()> {
-        exclusive(self.frame.bind(py))?
-            .set_vec_axis(py, VecSection::Magmom, self.index, 0, value)
+        exclusive(self.frame.bind(py))?.set_vec_axis(py, VecSection::Magmom, self.index, 0, value)
     }
     #[getter]
     fn my(&self, py: Python<'_>) -> PyResult<Option<f64>> {
-        Ok(self.snapshot(py)?.magmom.map(|v| v[1]))
+        self.frame_field(py, |frame| {
+            frame.field_vec(py, self.index, VecSection::Magmom, 1)
+        })
     }
     #[setter]
     fn set_my(&self, py: Python<'_>, value: Option<f64>) -> PyResult<()> {
-        exclusive(self.frame.bind(py))?
-            .set_vec_axis(py, VecSection::Magmom, self.index, 1, value)
+        exclusive(self.frame.bind(py))?.set_vec_axis(py, VecSection::Magmom, self.index, 1, value)
     }
     #[getter]
     fn mz(&self, py: Python<'_>) -> PyResult<Option<f64>> {
-        Ok(self.snapshot(py)?.magmom.map(|v| v[2]))
+        self.frame_field(py, |frame| {
+            frame.field_vec(py, self.index, VecSection::Magmom, 2)
+        })
     }
     #[setter]
     fn set_mz(&self, py: Python<'_>, value: Option<f64>) -> PyResult<()> {
-        exclusive(self.frame.bind(py))?
-            .set_vec_axis(py, VecSection::Magmom, self.index, 2, value)
+        exclusive(self.frame.bind(py))?.set_vec_axis(py, VecSection::Magmom, self.index, 2, value)
     }
 
     #[getter]
     fn dx(&self, py: Python<'_>) -> PyResult<Option<f64>> {
-        Ok(self.snapshot(py)?.displacement.map(|v| v[0]))
+        self.frame_field(py, |frame| {
+            frame.field_vec(py, self.index, VecSection::Displacement, 0)
+        })
     }
     #[setter]
     fn set_dx(&self, py: Python<'_>, value: Option<f64>) -> PyResult<()> {
-        exclusive(self.frame.bind(py))?
-            .set_vec_axis(py, VecSection::Displacement, self.index, 0, value)
+        exclusive(self.frame.bind(py))?.set_vec_axis(
+            py,
+            VecSection::Displacement,
+            self.index,
+            0,
+            value,
+        )
     }
     #[getter]
     fn dy(&self, py: Python<'_>) -> PyResult<Option<f64>> {
-        Ok(self.snapshot(py)?.displacement.map(|v| v[1]))
+        self.frame_field(py, |frame| {
+            frame.field_vec(py, self.index, VecSection::Displacement, 1)
+        })
     }
     #[setter]
     fn set_dy(&self, py: Python<'_>, value: Option<f64>) -> PyResult<()> {
-        exclusive(self.frame.bind(py))?
-            .set_vec_axis(py, VecSection::Displacement, self.index, 1, value)
+        exclusive(self.frame.bind(py))?.set_vec_axis(
+            py,
+            VecSection::Displacement,
+            self.index,
+            1,
+            value,
+        )
     }
     #[getter]
     fn dz(&self, py: Python<'_>) -> PyResult<Option<f64>> {
-        Ok(self.snapshot(py)?.displacement.map(|v| v[2]))
+        self.frame_field(py, |frame| {
+            frame.field_vec(py, self.index, VecSection::Displacement, 2)
+        })
     }
     #[setter]
     fn set_dz(&self, py: Python<'_>, value: Option<f64>) -> PyResult<()> {
-        exclusive(self.frame.bind(py))?
-            .set_vec_axis(py, VecSection::Displacement, self.index, 2, value)
+        exclusive(self.frame.bind(py))?.set_vec_axis(
+            py,
+            VecSection::Displacement,
+            self.index,
+            2,
+            value,
+        )
     }
 
     #[getter]
@@ -1597,30 +1831,33 @@ impl PyAtomView {
 
     #[getter]
     fn sx(&self, py: Python<'_>) -> PyResult<Option<f64>> {
-        Ok(self.snapshot(py)?.spread.map(|v| v[0]))
+        self.frame_field(py, |frame| {
+            frame.field_vec(py, self.index, VecSection::Spread, 0)
+        })
     }
     #[setter]
     fn set_sx(&self, py: Python<'_>, value: Option<f64>) -> PyResult<()> {
-        exclusive(self.frame.bind(py))?
-            .set_vec_axis(py, VecSection::Spread, self.index, 0, value)
+        exclusive(self.frame.bind(py))?.set_vec_axis(py, VecSection::Spread, self.index, 0, value)
     }
     #[getter]
     fn sy(&self, py: Python<'_>) -> PyResult<Option<f64>> {
-        Ok(self.snapshot(py)?.spread.map(|v| v[1]))
+        self.frame_field(py, |frame| {
+            frame.field_vec(py, self.index, VecSection::Spread, 1)
+        })
     }
     #[setter]
     fn set_sy(&self, py: Python<'_>, value: Option<f64>) -> PyResult<()> {
-        exclusive(self.frame.bind(py))?
-            .set_vec_axis(py, VecSection::Spread, self.index, 1, value)
+        exclusive(self.frame.bind(py))?.set_vec_axis(py, VecSection::Spread, self.index, 1, value)
     }
     #[getter]
     fn sz(&self, py: Python<'_>) -> PyResult<Option<f64>> {
-        Ok(self.snapshot(py)?.spread.map(|v| v[2]))
+        self.frame_field(py, |frame| {
+            frame.field_vec(py, self.index, VecSection::Spread, 2)
+        })
     }
     #[setter]
     fn set_sz(&self, py: Python<'_>, value: Option<f64>) -> PyResult<()> {
-        exclusive(self.frame.bind(py))?
-            .set_vec_axis(py, VecSection::Spread, self.index, 2, value)
+        exclusive(self.frame.bind(py))?.set_vec_axis(py, VecSection::Spread, self.index, 2, value)
     }
 
     #[getter]
@@ -1630,11 +1867,18 @@ impl PyAtomView {
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        let snap = self.snapshot(py)?;
-        Ok(format!(
-            "AtomView(symbol='{}', x={}, y={}, z={}, atom_id={}, index={})",
-            snap.symbol, snap.x, snap.y, snap.z, snap.atom_id, self.index
-        ))
+        let index = self.index;
+        self.frame_field(py, |frame| {
+            Ok(format!(
+                "AtomView(symbol='{}', x={}, y={}, z={}, atom_id={}, index={})",
+                frame.field_symbol(py, index)?,
+                frame.field_coord(py, index, 0)?,
+                frame.field_coord(py, index, 1)?,
+                frame.field_coord(py, index, 2)?,
+                frame.field_atom_id(py, index)?,
+                index
+            ))
+        })
     }
 }
 
