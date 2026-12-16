@@ -101,7 +101,7 @@ after a prefix install. The cxx tarball on the GitHub Release is
     FetchContent_Declare(
       readcon-core
       URL https://github.com/lode-org/readcon-core/releases/download/v0.26.1/readcon-core-cxx-0.26.1.tar.gz
-      URL_HASH SHA256=6ae62b887725cc79b55d586e8bf8f60b125c8e7b0fbd1881b250b57afc4fc6c7
+      URL_HASH SHA256=560423bd68c5997e706bb93ece33dae2320bccccbc064ed9e204d22283ace056
     )
     FetchContent_MakeAvailable(readcon-core)
     target_link_libraries(app PRIVATE readcon-core::shared)
