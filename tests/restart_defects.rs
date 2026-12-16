@@ -1,6 +1,8 @@
 //! Regressions for defects found while resuming saddle searches from CON.
 use readcon_core::error::ParseError;
 use readcon_core::iterators::{ConFrameIterator, frame_start_offsets};
+use readcon_core::stream::ConFrameReader;
+use std::io::Cursor;
 
 fn frame(line1: &str, z: f64) -> String {
     format!(
@@ -109,7 +111,8 @@ fn terminal_blank_without_newline_is_not_a_section() {
 }
 
 /// One row for two atoms is not a complete velocity block. The blank is
-/// line 1 of the next frame, and that frame fails on the label line.
+/// line 1 of the next frame. That tail is cut off at EOF, so `next`
+/// reports `IncompleteFrame`, the same class as `forward`.
 #[test]
 fn truncated_velocity_blank_is_the_next_frame() {
     let text = frame("", 0.0).replace("\"mass\":\"amu\"}", "\"mass\":\"amu\",\"time\":\"fs\"}")
@@ -117,15 +120,67 @@ fn truncated_velocity_blank_is_the_next_frame() {
     let mut parsed = ConFrameIterator::new(&text);
     let leading = parsed.next().unwrap().unwrap();
     assert!(!leading.has_velocities());
-    assert_eq!(
-        parsed.next().unwrap().unwrap_err().class_name(),
-        "InvalidNumberFormat"
-    );
+    let err = parsed.next().unwrap().unwrap_err();
+    assert!(matches!(err, ParseError::IncompleteFrame), "{err:?}");
 
     let mut it = ConFrameIterator::new(&text);
     assert!(it.forward().unwrap().is_ok());
     let err = it.forward().unwrap().unwrap_err();
     assert!(matches!(err, ParseError::IncompleteFrame), "{err:?}");
+}
+
+/// The same short velocity tail with a later frame is a bad number.
+/// The header lines are present, so this is not truncation at EOF.
+#[test]
+fn malformed_number_after_a_short_velocity_tail_stays_invalid_number_format() {
+    let tail = frame("", 0.0).replace("\"mass\":\"amu\"}", "\"mass\":\"amu\",\"time\":\"fs\"}")
+        + "\nH\nVelocities of Component 1\n0.1 0 0 0 0\n";
+    let text = format!("{tail}{}", frame("", 0.5));
+    let mut parsed = ConFrameIterator::new(&text);
+    let leading = parsed.next().unwrap().unwrap();
+    assert!(!leading.has_velocities());
+    assert_eq!(
+        parsed.next().unwrap().unwrap_err().class_name(),
+        "InvalidNumberFormat"
+    );
+}
+
+/// A 1-byte stream of a short tail must wait for EOF. Dropping `need_more`
+/// commits `InvalidNumberFormat` while the row line is still unread.
+#[test]
+fn short_velocity_tail_stream_matches_the_iterator() {
+    let text = frame("", 0.0).replace("\"mass\":\"amu\"}", "\"mass\":\"amu\",\"time\":\"fs\"}")
+        + "\nH\nVelocities of Component 1\n0.1 0 0 0 0\npad\n";
+    let mem: Vec<_> = ConFrameIterator::new(&text)
+        .map(|item| item.map(|_| ()).map_err(|err| err.class_name().to_string()))
+        .collect();
+    assert!(
+        mem.iter()
+            .any(|item| item.as_ref().is_err_and(|err| err == "IncompleteFrame")),
+        "{mem:?}"
+    );
+    let stream: Vec<_> = ConFrameReader::with_read_size(Cursor::new(text.as_bytes()), 1)
+        .map(|item| {
+            item.map(|_| ()).map_err(|err| {
+                err.downcast_ref::<ParseError>()
+                    .map(|err| err.class_name().to_string())
+                    .unwrap_or_else(|| err.to_string())
+            })
+        })
+        .collect();
+    assert_eq!(
+        stream
+            .iter()
+            .find_map(|item| item.as_ref().err())
+            .map(String::as_str),
+        Some("IncompleteFrame")
+    );
+    assert_eq!(
+        mem.iter()
+            .find_map(|item| item.as_ref().err())
+            .map(String::as_str),
+        Some("IncompleteFrame")
+    );
 }
 
 /// Forces use the same " of Component" label shape; skip must consume them, then

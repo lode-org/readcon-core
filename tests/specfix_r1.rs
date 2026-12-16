@@ -54,17 +54,17 @@ fn legacy_blank_is_the_next_frame_unless_the_velocity_block_is_complete() {
         got[0], "ok",
         "the coordinate frame has no velocity block: {got:?}"
     );
-    assert_eq!(got[1], "InvalidNumberFormat", "{got:?}");
+    assert_eq!(got[1], "IncompleteFrame", "{got:?}");
 
     let forces = format!("{HEADER_V2}\nPt\nForces of Component 1\n0 0 0 0 0\n");
     let got = frames(&forces);
     assert_eq!(got[0], "ok", "{got:?}");
-    assert_eq!(got[1], "InvalidNumberFormat", "{got:?}");
+    assert_eq!(got[1], "IncompleteFrame", "{got:?}");
 
     let short_row = format!("{HEADER_V2}\nPt\nVelocities of Component 1\n0 0 0 0\n");
     let got = frames(&short_row);
     assert_eq!(got[0], "ok", "{got:?}");
-    assert_eq!(got[1], "InvalidNumberFormat", "{got:?}");
+    assert_eq!(got[1], "IncompleteFrame", "{got:?}");
 
     let blank_symbol = format!("{HEADER_V2}\n\nVelocities of Component 1\n0.1 0.0 0.0 0 0\n");
     assert_eq!(

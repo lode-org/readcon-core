@@ -1371,6 +1371,49 @@ impl<'a> ConFrameIterator<'a> {
         };
         Some(Ok((frame, end)))
     }
+
+    /// `forward` reads two header lines and then skips four more. Fewer
+    /// than six lines from the frame start to EOF is that same
+    /// `IncompleteFrame` for a legacy tail. A metadata header whose cell
+    /// token is already bad stays `InvalidNumberFormat`.
+    fn truncated_header_number(&self, frame_start: usize, err: &error::ParseError) -> bool {
+        if !matches!(err, error::ParseError::InvalidNumberFormat(_)) {
+            return false;
+        }
+        let bytes = self.lines.bytes;
+        let rest = &bytes[frame_start.min(bytes.len())..];
+        let mut newlines = 0usize;
+        for byte in rest {
+            if *byte == b'\n' {
+                newlines += 1;
+                if newlines >= 6 {
+                    return false;
+                }
+            }
+        }
+        let tail = usize::from(rest.last().is_some_and(|byte| *byte != b'\n'));
+        newlines + tail < 6
+    }
+
+    /// Line 2 of the frame at `frame_start` opens with `{`.
+    /// That is a metadata header, not a legacy velocity tail.
+    fn line2_opens_metadata(&self, frame_start: usize) -> bool {
+        let rest = self.lines.bytes.get(frame_start..).unwrap_or(b"");
+        let Some(i) = memchr::memchr(b'\n', rest) else {
+            return false;
+        };
+        let mut line = &rest[i + 1..];
+        if let Some(j) = memchr::memchr(b'\n', line) {
+            line = &line[..j];
+        }
+        if line.last() == Some(&b'\r') {
+            line = &line[..line.len() - 1];
+        }
+        while line.first().is_some_and(|b| matches!(b, b' ' | b'\t')) {
+            line = &line[1..];
+        }
+        line.first() == Some(&b'{')
+    }
 }
 
 impl<'a> Iterator for ConFrameIterator<'a> {
@@ -1414,10 +1457,30 @@ impl<'a> Iterator for ConFrameIterator<'a> {
         };
         // A zero-atom tail read on this frame must not inherit an earlier hit.
         self.lines.prefix_end = false;
+        let frame_start = match self.lines.peeked {
+            Some(line) => line.as_ptr() as usize - self.lines.bytes.as_ptr() as usize,
+            None => self.lines.pos,
+        };
         let max_rows = Some(self.lines.unread_len() / crate::parser::MIN_COORD_ROW_BYTES);
         let mut frame = match crate::parser::parse_single_frame_ls(&mut self.lines, max_rows) {
             Ok(f) => f,
-            Err(e) => return Some(Err(self.lines.prefer_utf8(e))),
+            Err(e) => {
+                let err = self.lines.prefer_utf8(e);
+                if self.truncated_header_number(frame_start, &err) {
+                    // The bad token is already complete. While more input can
+                    // arrive, keep `InvalidNumberFormat` and do not ask for
+                    // the rest of the file. A three-line `abc` header is this
+                    // case. `IncompleteFrame` is only the EOF class, and only
+                    // for a legacy tail.
+                    if !self.lines.input_complete {
+                        return Some(Err(err));
+                    }
+                    if !self.line2_opens_metadata(frame_start) {
+                        return Some(Err(error::ParseError::IncompleteFrame));
+                    }
+                }
+                return Some(Err(err));
+            }
         };
         // Optional sections mutate AoS; only re-sync section SoA when needed.
         // Plain .con assembly already filled positions/ids/masses (no O(N)
@@ -1794,6 +1857,7 @@ struct VelocityNeed {
 }
 
 impl VelocityNeed {
+    #[cfg(test)]
     fn missing(&self) -> usize {
         let mut missing = match self.phase {
             VelocityPhase::Symbol => 2 + self.counts[self.comp],
@@ -1978,6 +2042,7 @@ fn stream_reader(
     let mut sized = false;
     let mut line_base = 0u32;
     let mut eof = false;
+    let short_read = std::cell::Cell::new(false);
     let mut read_more = |buf: &mut Vec<u8>, eof: &mut bool| -> Result<(), LoadError> {
         if *eof {
             return Ok(());
@@ -1986,6 +2051,7 @@ fn stream_reader(
         buf.resize(start + window, 0);
         let got = reader.read(&mut buf[start..]).map_err(LoadError::Io)?;
         buf.truncate(start + got);
+        short_read.set(got < window);
         if got == 0 {
             *eof = true;
         }
@@ -2009,10 +2075,28 @@ fn stream_reader(
                 }
             }
         };
+        let taken = {
+            let text = utf8_text(&buf[..end], eof)?;
+            take_complete_frames(text, eof, line_base, frames.len() as u64)
+        };
+        // A short read may already be the whole file. One more read tells
+        // EOF from a prefix. A full window is not probed: a finished bad
+        // velocity row must not pull the rest of the file.
+        let was_short = short_read.get();
+        let taken = match taken {
+            Err(err) if !eof && (was_short || (file_len > 0 && buf.len() as u64 >= file_len)) => {
+                let before = buf.len();
+                read_more(&mut buf, &mut eof)?;
+                if eof && buf.len() == before {
+                    continue;
+                }
+                return Err(err);
+            }
+            other => other?,
+        };
         let (parsed, consumed, held, shortfall) = {
             let text = utf8_text(&buf[..end], eof)?;
-            let (parsed, consumed, held) =
-                take_complete_frames(text, eof, line_base, frames.len() as u64)?;
+            let (parsed, consumed, held) = taken;
             let shortfall = if consumed == 0 && !eof && held {
                 legacy_confirmed_shortfall(text)
             } else {
@@ -2134,8 +2218,13 @@ fn take_complete_frames(
             }
             Some(Err(error)) => {
                 // A complete line that is already illegal will not become
-                // legal when the next window arrives. An unfinished frame
-                // might: the window stopped at a newline before its rows.
+                // legal when the next window arrives. Do not read further.
+                // An unfinished legacy tail still reports `need_more` from
+                // the velocity probe. That hold reads one window, not the
+                // rest of the file.
+                if !eof && iter.needs_more() && !error_needs_more_input(&error) {
+                    return Ok((frames, start, true));
+                }
                 if eof || !error_needs_more_input(&error) {
                     return Err(LoadError::Parse(error::LocatedParseError::new(
                         error,
@@ -2679,6 +2768,156 @@ Coordinates of Component 1\n3 0 0 0 9\n",
             "take_complete_frames calls {calls}, reads {}",
             src.reads
         );
+    }
+
+    /// A finished `abc` cell is `InvalidNumberFormat` on a prefix and at EOF.
+    /// The prefix must not ask for another read.
+    #[test]
+    fn abc_header_does_not_ask_for_more_input() {
+        let text = "user\n{\"con_spec_version\":2}\nabc\n";
+        let mut prefix = super::ConFrameIterator::new(text);
+        prefix.mark_prefix();
+        let err = prefix.next().unwrap().unwrap_err();
+        assert_eq!(err.class_name(), "InvalidNumberFormat");
+        assert!(!prefix.needs_more());
+        let mut done = super::ConFrameIterator::new(text);
+        let err = done.next().unwrap().unwrap_err();
+        assert_eq!(err.class_name(), "InvalidNumberFormat");
+        assert!(!done.needs_more());
+    }
+
+    /// Six newline-terminated lines stay a bad number. Five is the short tail.
+    /// Raising the cutoff from 6 to 7 flips the six-line file.
+    #[test]
+    fn six_line_legacy_tail_stays_invalid_number_format() {
+        let head = "\
+user
+{\"con_spec_version\":2}
+10 10 10
+90 90 90
+
+
+1
+2
+1.0
+H
+Coordinates of Component 1
+0 0 0 0 1
+1 0 0 0 2
+";
+        let five = format!("{head}\nH\nVelocities of Component 1\n0 0 0 0 0\npad\n");
+        let six = format!("{five}pad\n");
+        let class = |text: &str| {
+            super::ConFrameIterator::new(text)
+                .nth(1)
+                .unwrap()
+                .unwrap_err()
+                .class_name()
+                .to_string()
+        };
+        assert_eq!(class(&five), "IncompleteFrame");
+        assert_eq!(class(&six), "InvalidNumberFormat");
+    }
+
+    /// A bad cell in the first window must not pull the rest of a long file.
+    #[test]
+    fn sparse_bad_number_stops_in_the_first_window() {
+        let head = b"user\n{\"con_spec_version\":2}\n10 10 nope\n";
+        let window = head.len();
+        let mut bytes = head.to_vec();
+        bytes.extend(std::iter::repeat_n(b'b', window * 8));
+        let want = frames_from_bytes(&bytes, Some(1)).unwrap_err();
+        let mut src = ProbeRead {
+            data: &bytes,
+            reads: 0,
+            pulled: 0,
+        };
+        let got = stream_reader(&mut src, &[], 200 * 1024 * 1024, window).unwrap_err();
+        assert_eq!(got.to_string(), want.to_string());
+        assert!(src.reads <= 2, "reads {} pulled {}", src.reads, src.pulled);
+        assert!(src.pulled <= window * 2, "pulled {}", src.pulled);
+    }
+
+    /// A finished bad label must not pull a later gap. The in-memory parse
+    /// of the whole file is `IncompleteFrame` only because EOF is known.
+    /// The stream stops at the label and stays `InvalidNumberFormat`.
+    #[test]
+    fn forces_label_does_not_pull_the_following_gap() {
+        let head = "\
+user
+{\"con_spec_version\":2}
+10 10 10
+90 90 90
+
+
+1
+1
+1.0
+H
+Coordinates of Component 1
+0 0 0 0 1
+
+Pt
+Forces of Component 1
+0 0 0 0 0
+";
+        let window = head.len();
+        let mut bytes = head.as_bytes().to_vec();
+        bytes.extend(std::iter::repeat_n(b'x', window * 6));
+        let whole = frames_from_bytes(&bytes, Some(1)).unwrap_err();
+        assert!(whole.to_string().contains("ended unexpectedly"), "{whole}");
+        let mut src = ProbeRead {
+            data: &bytes,
+            reads: 0,
+            pulled: 0,
+        };
+        let got = stream_reader(&mut src, &[], bytes.len() as u64, window).unwrap_err();
+        assert!(got.to_string().contains("invalid float: Forces"), "{got}");
+        assert!(src.reads <= 2, "reads {} pulled {}", src.reads, src.pulled);
+        assert!(src.pulled <= window * 2, "pulled {}", src.pulled);
+    }
+
+    /// The tail can sit in the buffer before EOF is known. One more read
+    /// that returns nothing makes the class `IncompleteFrame`, matching
+    /// the in-memory parse.
+    #[test]
+    fn short_tail_stream_reader_waits_until_eof() {
+        let text = "\
+user
+{\"con_spec_version\":2}
+10 10 10
+90 90 90
+
+
+1
+2
+1.0
+H
+Coordinates of Component 1
+0 0 0 0 1
+1 0 0 0 2
+
+H
+Velocities of Component 1
+0 0 0 0 0
+";
+        let bytes = text.as_bytes();
+        let want = frames_from_bytes(bytes, Some(1)).unwrap_err();
+        assert!(want.to_string().contains("ended unexpectedly"), "{want}");
+        let marker = b"Velocities of Component 1\n";
+        let window = bytes
+            .windows(marker.len())
+            .position(|chunk| chunk == marker)
+            .expect("label")
+            + marker.len();
+        assert!(window < bytes.len());
+        let mut src = ProbeRead {
+            data: bytes,
+            reads: 0,
+            pulled: 0,
+        };
+        let got = stream_reader(&mut src, &[], bytes.len() as u64, window).unwrap_err();
+        assert_eq!(got.to_string(), want.to_string());
     }
 }
 
