@@ -1,8 +1,9 @@
 //! Regressions for legacy velocity blanks, unknown sections, validate
 //! mode, and version fields.
 //!
-//! With no `sections` key, a blank is the next frame unless the velocity
-//! block is complete. A blank symbol line can still complete that block.
+//! With no `sections` key, a blank is the next frame unless
+//! the velocity block is complete. A blank symbol line can
+//! still complete that block.
 //! Major 3 minor 1 reports unknown section `stress` as `UnknownSection`
 //! on line 2.
 //! In `validate` mode, an angle outside (0, 180) is reported before a
