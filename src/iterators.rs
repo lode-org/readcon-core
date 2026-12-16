@@ -2118,9 +2118,11 @@ fn velocity_resume(
 
 /// An unfinished numeric token shorter than this is not final.
 ///
-/// The error names the whole field. A short field is read to its end, so
-/// the text matches a parse of the finished line. A longer run cannot
-/// become a number, and the rest of that line is not read.
+/// A short field is read to its end, so the error names the whole field,
+/// as a parse of the finished line does. A longer run that cannot become
+/// a number is final: the rest of that line is not read, and the error
+/// names only the shortest leading part of the token that cannot become
+/// a number.
 pub(crate) const OPEN_DOOMED_TOKEN_MIN: usize = 256;
 
 /// A numeric header line in `partial` whose error cannot change if that
