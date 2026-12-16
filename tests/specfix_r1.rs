@@ -1,7 +1,15 @@
-//! Reader regressions for the spec clauses the mutant triage named.
+//! Regressions for legacy velocity blanks, unknown sections, validate
+//! mode, and version fields.
 //!
-//! The handoff did not include the mutant generator, so each case is the
-//! frame shape that triage describes.
+//! With no `sections` key, a blank is the next frame unless the velocity
+//! block is complete. A blank symbol line can still complete that block.
+//! Major 3 minor 1 reports unknown section `stress` as `UnknownSection`
+//! on line 2.
+//! In `validate` mode, an angle outside (0, 180) is reported before a
+//! later count error.
+//! A negative `con_spec_version` integer is `UnsupportedVersion`. A
+//! non-integer stays `InvalidMetadataJson`.
+//! A `con_spec_minor` of 2^64 is `InvalidMetadataJson`.
 
 use readcon_core::iterators::ConFrameIterator;
 
