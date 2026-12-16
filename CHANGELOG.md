@@ -39,6 +39,10 @@ All notable changes to this project will be documented in this file. See [conven
   velocity row stops that read.
 - With no `sections` key, an incomplete velocity blank is the next
   frame.
+- `IncompleteFrame` at EOF is again limited to a short legacy tail after
+  a frame with no `sections` key. A short frame after `sections: []`,
+  and a first frame whose line 3 is not a number, report
+  `InvalidNumberFormat`.
 
 
 ## v0.26.1 - 2026-12-08
