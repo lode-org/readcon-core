@@ -428,6 +428,35 @@ Coordinates of Component 1
                 );
             }
         }
+
+        // A finished frame, then a suffix. Every read size matches `next`
+        // on the whole buffer.
+        let suffixes = [
+            ("x", format!("{header}x")),
+            ("xx", format!("{header}xx")),
+            ("nl", format!("{header}\n")),
+            ("pad", format!("{header}pad\n")),
+            ("pads", format!("{header}pad\npad\n")),
+            ("frame", format!("{header}{header}")),
+        ];
+        for (label, text) in suffixes {
+            let bytes = text.as_bytes();
+            let (want_frames, want_class) = frames_and_class(bytes, None);
+            for size in 1..=bytes.len() + 1 {
+                let (got_frames, got_class) = frames_and_class(bytes, Some(size));
+                assert_eq!(
+                    got_frames,
+                    want_frames,
+                    "suffix {label} read size {size}: frame count {} vs {}",
+                    got_frames.len(),
+                    want_frames.len()
+                );
+                assert_eq!(
+                    got_class, want_class,
+                    "suffix {label} read size {size}: from_bytes {want_class:?} reader {got_class:?}"
+                );
+            }
+        }
     }
 
     /// A full buffer already holds frame 1. Do not read again before it
