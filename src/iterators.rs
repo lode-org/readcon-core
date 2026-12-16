@@ -3295,6 +3295,33 @@ Velocities of Component 1
         );
     }
 
+    /// A read can come back short before EOF. The next read then opens
+    /// with the one-byte probe, and the byte it gets belongs to the file.
+    #[test]
+    fn short_reads_keep_the_probed_byte() {
+        let bytes = include_bytes!("../resources/test/tiny_multi_cuh2.con").repeat(4);
+        let want = frames_from_bytes(&bytes, Some(1)).expect("whole file");
+        assert!(want.len() >= 4);
+        struct Chunked<'a> {
+            data: &'a [u8],
+            cap: usize,
+        }
+        impl std::io::Read for Chunked<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(self.data.len()).min(self.cap);
+                buf[..n].copy_from_slice(&self.data[..n]);
+                self.data = &self.data[n..];
+                Ok(n)
+            }
+        }
+        for (window, cap) in [(64, 23), (200, 7), (bytes.len(), 100)] {
+            let mut src = Chunked { data: &bytes, cap };
+            let got = stream_reader(&mut src, &[], bytes.len() as u64, window)
+                .unwrap_or_else(|err| panic!("window {window} cap {cap}: {err}"));
+            assert_eq!(got, want, "window {window} cap {cap}");
+        }
+    }
+
     /// Deleting the `needs_more` hold in `take_complete_frames` stops on
     /// the cut. The duplicate id is a hard error, and the velocity probe
     /// still asks for the next window, so the hold must read it.
