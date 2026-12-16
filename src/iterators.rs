@@ -3280,6 +3280,72 @@ Coordinates of Component 1
         assert_eq!(read_window(&salvage, 7), want);
     }
 
+    /// Box lengths are line 3 and angles are line 4.
+    /// A long token that can still become a number is read to its end,
+    /// and so is one that turns bad past its inspected head.
+    #[test]
+    fn long_header_tokens_match_the_whole_file() {
+        let frame = |boxl: &str, angles: &str| {
+            format!(
+                "user\n{{\"con_spec_version\":2}}\n{boxl}\n{angles}\nfree text\n\n\
+1\n1\n1.0\nH\nCoordinates of Component 1\n0 0 0 0 1\n"
+            )
+        };
+        let zeros = "0".repeat(300);
+        let ones = "1".repeat(300);
+        for text in [
+            frame(&format!("1{zeros} 10 10"), "90 90 90"),
+            frame("10 10 10", &format!("9.{zeros}e1 90 90")),
+            frame("10 10 10", &format!("90 90 +{zeros}90")),
+        ] {
+            let bytes = text.into_bytes();
+            let want = frames_from_bytes(&bytes, Some(1)).expect("long valid token");
+            for window in 1..=bytes.len() + 1 {
+                assert_eq!(read_window(&bytes, window), want, "window {window}");
+            }
+        }
+
+        let bytes = frame(&format!("10 {ones}Q 10"), "90 90 90").into_bytes();
+        let want = frames_from_bytes(&bytes, Some(1)).unwrap_err().to_string();
+        for window in 1..=bytes.len() + 1 {
+            assert_eq!(
+                try_read(&bytes, window),
+                Err(want.clone()),
+                "window {window}"
+            );
+        }
+
+        for (head, line) in [
+            (&b"user\n{\"con_spec_version\":2}\n"[..], 3),
+            (&b"user\n{\"con_spec_version\":2}\n10 10 10\n"[..], 4),
+        ] {
+            let window = head.len() + super::OPEN_DOOMED_TOKEN_MIN;
+            let mut bytes = head.to_vec();
+            bytes.extend(std::iter::repeat_n(b'Q', window * 8));
+            let mut src = ProbeRead {
+                data: &bytes,
+                reads: 0,
+                pulled: 0,
+            };
+            match stream_reader(&mut src, &[], bytes.len() as u64, window) {
+                Err(super::LoadError::Parse(located)) => {
+                    assert_eq!(located.line, line);
+                    assert_eq!(
+                        located.to_string(),
+                        "invalid number format: invalid float: Q"
+                    );
+                }
+                other => panic!("line {line}: {other:?}"),
+            }
+            assert!(
+                src.reads <= 2 && src.pulled <= window * 2,
+                "line {line} reads {} pulled {} window {window}",
+                src.reads,
+                src.pulled
+            );
+        }
+    }
+
     /// A bad cell in the first window must not pull the rest of a long file.
     #[test]
     fn sparse_bad_number_stops_in_the_first_window() {
