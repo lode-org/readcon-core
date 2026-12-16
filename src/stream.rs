@@ -46,6 +46,9 @@ pub const DEFAULT_READ_SIZE: usize = 1 << 20;
 /// returns over the bytes read before the failure, up to its first error,
 /// and then the source error.
 /// After an error the reader returns `None`.
+/// A frame already in the buffer is returned before another read.
+/// A short tail takes its class only after a read returns no bytes,
+/// unless that class is already fixed by the bytes in hand.
 pub struct ConFrameReader<R> {
     src: R,
     /// Initialized storage, with the unread bytes in `buf[start..end]`.
@@ -155,6 +158,24 @@ impl<R: Read> ConFrameReader<R> {
                         Some(Ok((value, used))) => {
                             self.start += used;
                             return Some(Ok(value));
+                        }
+                        // A short legacy tail is `InvalidNumberFormat` on a
+                        // prefix and `IncompleteFrame` once the input is
+                        // complete. Those two parses disagree until a read
+                        // returns 0, or until further bytes make the class
+                        // stable. Keep every byte. A settled frame was
+                        // returned above, so this read does not delay it.
+                        Some(Err(err)) if !ended => {
+                            let mut complete = ConFrameIterator::from_bytes(text);
+                            let complete_result = op(&mut complete);
+                            let stable = match complete_result {
+                                Some(Err(ref other)) => other.class_name() == err.class_name(),
+                                _ => false,
+                            };
+                            if stable {
+                                self.done = true;
+                                return Some(Err(err.into()));
+                            }
                         }
                         other if self.failed.is_none() => {
                             self.done = true;
@@ -291,5 +312,150 @@ mod tests {
             assert!(reader.buf.capacity() <= len + len / 8 + read_size);
         }
         assert!(reader.next().is_none());
+    }
+
+    /// `user` line, two atoms, and a legacy tail shorter than six lines.
+    fn pads_tail() -> &'static str {
+        "\
+user
+{\"con_spec_version\":2}
+10 10 10
+90 90 90
+
+
+1
+2
+1.0
+H
+Coordinates of Component 1
+0 0 0 0 1
+1 0 0 0 2
+
+H
+Velocities of Component 1
+0 0 0 0 0
+pad
+"
+    }
+
+    /// Frames before the first error, and that error's class.
+    /// The reader stops after its first error.
+    fn frames_and_class(bytes: &[u8], size: Option<usize>) -> (Vec<ConFrame>, Option<String>) {
+        let mut frames = Vec::new();
+        if let Some(size) = size {
+            for item in ConFrameReader::with_read_size(std::io::Cursor::new(bytes), size) {
+                match item {
+                    Ok(frame) => frames.push(frame),
+                    Err(err) => {
+                        let class = err
+                            .downcast_ref::<ParseError>()
+                            .map(|err| err.class_name().to_string())
+                            .unwrap_or_else(|| err.to_string());
+                        return (frames, Some(class));
+                    }
+                }
+            }
+        } else {
+            for item in ConFrameIterator::from_bytes(bytes) {
+                match item {
+                    Ok(frame) => frames.push(frame),
+                    Err(err) => return (frames, Some(err.class_name().to_string())),
+                }
+            }
+        }
+        (frames, None)
+    }
+
+    /// Every read size agrees with `from_bytes` on frames and class.
+    #[test]
+    fn read_size_sweep_matches_from_bytes_on_a_truncated_tail() {
+        let pads = pads_tail();
+        assert_eq!(pads.len(), 148);
+        let crlf = pads.replace('\n', "\r\n");
+        let header = "\
+gen
+{\"con_spec_version\":2}
+10.0 10.0 10.0
+90.0 90.0 90.0
+
+
+1
+1
+1.0
+H
+Coordinates of Component 1
+0.0 0.0 0.0 0 0
+";
+        let four = format!("{header}\nPt\nVelocities of Component 1\n0 0 0 0\n");
+        let mut samples: Vec<(&str, std::borrow::Cow<[u8]>)> = vec![
+            ("pads", std::borrow::Cow::Borrowed(pads.as_bytes())),
+            ("crlf", std::borrow::Cow::Owned(crlf.into_bytes())),
+            ("four-field", std::borrow::Cow::Owned(four.into_bytes())),
+        ];
+        // One byte past the default read, with the pads tail unchanged.
+        let gap = (1 << 20) + 1 - pads.len();
+        let mut wide = Vec::with_capacity((1 << 20) + 1);
+        wide.extend(b"user");
+        wide.extend(std::iter::repeat_n(b' ', gap));
+        wide.extend(&pads.as_bytes()[4..]);
+        assert_eq!(wide.len(), (1 << 20) + 1);
+        samples.push(("mib+1", std::borrow::Cow::Owned(wide)));
+
+        for (label, bytes) in &samples {
+            let (want_frames, want_class) = frames_and_class(bytes, None);
+            assert!(
+                want_class.is_some(),
+                "{label} should end in an error, frames {}",
+                want_frames.len()
+            );
+            let sizes: Vec<usize> = if *label == "mib+1" {
+                vec![1 << 20]
+            } else {
+                (1..=bytes.len() + 1).collect()
+            };
+            for size in sizes {
+                let (got_frames, got_class) = frames_and_class(bytes, Some(size));
+                assert_eq!(
+                    got_frames,
+                    want_frames,
+                    "{label} read size {size}: frame count {} vs {}",
+                    got_frames.len(),
+                    want_frames.len()
+                );
+                assert_eq!(
+                    got_class, want_class,
+                    "{label} read size {size}: from_bytes {want_class:?} reader {got_class:?}"
+                );
+            }
+        }
+    }
+
+    /// A full buffer already holds frame 1. Do not read again before it
+    /// is returned. The next read would block on a pipe whose writer is
+    /// still open.
+    #[test]
+    fn buffered_frame_is_yielded_before_the_next_read() {
+        let bytes = pads_tail().as_bytes();
+        struct Halt<'a> {
+            data: &'a [u8],
+        }
+        impl std::io::Read for Halt<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.data.is_empty() {
+                    panic!("read past the file before frame 1");
+                }
+                let n = buf.len().min(self.data.len());
+                buf[..n].copy_from_slice(&self.data[..n]);
+                self.data = &self.data[n..];
+                Ok(n)
+            }
+        }
+        let mut reader = ConFrameReader::with_read_size(Halt { data: bytes }, bytes.len());
+        let frame = reader.next().expect("frame 1").expect("parsed");
+        let want = ConFrameIterator::from_bytes(bytes)
+            .next()
+            .expect("frame")
+            .expect("parsed");
+        assert_eq!(frame, want);
     }
 }
