@@ -2116,6 +2116,123 @@ fn velocity_resume(
     })
 }
 
+/// An unfinished numeric token shorter than this is not final.
+///
+/// The error names the whole field. A short field is read to its end, so
+/// the text matches a parse of the finished line. A longer run cannot
+/// become a number, and the rest of that line is not read.
+pub(crate) const OPEN_DOOMED_TOKEN_MIN: usize = 256;
+
+/// A numeric header line in `partial` whose error cannot change if that
+/// line grows.
+///
+/// `complete` is the newline-terminated prefix. Box lengths are the third
+/// line and angles are the fourth. A token that is already illegal decides
+/// the error. An unfinished token decides it once the token is at least
+/// [`OPEN_DOOMED_TOKEN_MIN`] bytes and cannot become a finite number or a
+/// non-finite spelling. Later bytes of a decided line are not required.
+pub(crate) fn decided_header_error(complete: &[u8], partial: &[u8]) -> Option<error::ParseError> {
+    if partial.is_empty() || partial.last() == Some(&b'\r') {
+        return None;
+    }
+    let complete = std::str::from_utf8(complete).ok()?;
+    let partial = std::str::from_utf8(partial).ok()?;
+    let field = match complete.bytes().filter(|byte| *byte == b'\n').count() {
+        2 => "boxl",
+        3 => "angles",
+        _ => return None,
+    };
+    let bytes = partial.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let start = i;
+        while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        let closed = i < bytes.len();
+        let token = &partial[start..i];
+        if closed {
+            if numeric_token_is_bad(token) {
+                return crate::parser::parse_cell_line(&partial[..i], field).err();
+            }
+        } else if token.len() >= OPEN_DOOMED_TOKEN_MIN && open_float_is_doomed(token) {
+            let head = shortest_doomed_float_head(token);
+            let end = start + head.len();
+            return crate::parser::parse_cell_line(&partial[..end], field).err();
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn numeric_token_is_bad(token: &str) -> bool {
+    crate::parser::parse_line_of_n_f64(token, 1).is_err()
+}
+
+/// `token` cannot grow, by appending characters, into a finite float or a
+/// non-finite spelling. Only a short head is inspected: a doomed head stays
+/// doomed, and a long digit string is not doomed.
+fn open_float_is_doomed(token: &str) -> bool {
+    let end = token
+        .char_indices()
+        .nth(16)
+        .map(|(index, _)| index)
+        .unwrap_or(token.len());
+    float_head_is_doomed(&token[..end])
+}
+
+fn shortest_doomed_float_head(token: &str) -> &str {
+    let mut end = 0;
+    for (index, ch) in token.char_indices() {
+        end = index + ch.len_utf8();
+        if float_head_is_doomed(&token[..end]) {
+            return &token[..end];
+        }
+        if end >= 16 {
+            break;
+        }
+    }
+    &token[..end.max(1).min(token.len())]
+}
+
+fn float_head_is_doomed(head: &str) -> bool {
+    if head.is_empty() || nonfinite_prefix(head) {
+        return false;
+    }
+    const SUFFIXES: &[&str] = &["", "0", "1", "5", ".0", "0.0", "e1", "e+1", "e-1", "0e1"];
+    for suffix in SUFFIXES {
+        let trial = format!("{head}{suffix}");
+        match crate::parser::parse_line_of_n_f64(&trial, 1) {
+            Ok(_) | Err(error::ParseError::NonFiniteValue(_)) => return false,
+            Err(_) => {}
+        }
+    }
+    true
+}
+
+/// `head` is a leading piece of `nan`, `inf`, or `infinity`, ignoring case
+/// and an optional sign. Those spellings are errors, but not this class.
+fn nonfinite_prefix(head: &str) -> bool {
+    let rest = head
+        .strip_prefix('+')
+        .or_else(|| head.strip_prefix('-'))
+        .unwrap_or(head);
+    if rest.is_empty() {
+        return false;
+    }
+    let lower = rest.to_ascii_lowercase();
+    ["nan", "inf", "infinity"]
+        .iter()
+        .any(|word| word.starts_with(&lower))
+}
+
 fn stream_reader(
     reader: &mut dyn std::io::Read,
     prefix: &[u8],
@@ -2248,6 +2365,18 @@ fn stream_reader(
                     }
                 }
                 continue;
+            }
+            // A numeric header token that cannot become a number is already
+            // the error. The rest of its line is not required, so a long run
+            // after the token is not read.
+            if let Some(error) = decided_header_error(&buf[..end], &buf[end..]) {
+                let line =
+                    line_base + buf[..end].iter().filter(|byte| **byte == b'\n').count() as u32 + 1;
+                return Err(LoadError::Parse(error::LocatedParseError::new(
+                    error,
+                    line,
+                    frames.len() as u64,
+                )));
             }
             if frames.is_empty() && file_len > 0 && file_len <= 512 * 1024 * 1024 {
                 while !eof {
@@ -3092,6 +3221,61 @@ Coordinates of Component 1
         err.downcast_ref::<crate::error::ParseError>()
             .map(|err| err.class_name().to_string())
             .unwrap_or_else(|| err.to_string())
+    }
+
+    /// A header token that cannot become a number decides the error.
+    /// Bytes after that token on the same line stay unread.
+    #[test]
+    fn qbad_header_stops_in_the_first_window() {
+        let head = b"user\n{\"con_spec_version\":2}\nbad bad bad ";
+        let window = head.len();
+        let mut bytes = head.to_vec();
+        bytes.extend(std::iter::repeat_n(b'Q', window * 8));
+        let want = frames_from_bytes(&bytes, Some(1)).unwrap_err();
+        let mut src = ProbeRead {
+            data: &bytes,
+            reads: 0,
+            pulled: 0,
+        };
+        let got = stream_reader(&mut src, &[], bytes.len() as u64, window).unwrap_err();
+        assert_eq!(got.to_string(), want.to_string());
+        assert!(
+            src.reads <= 2 && src.pulled <= window * 2,
+            "closed token reads {} pulled {} window {window}",
+            src.reads,
+            src.pulled
+        );
+
+        // `Q` right after the malformed header, then a long run of `Q`.
+        // The unfinished token is long enough to decide. A short field is
+        // still read to its end.
+        let head = b"bad bad bad\nQ\n";
+        let window = head.len() + super::OPEN_DOOMED_TOKEN_MIN;
+        let mut bytes = head.to_vec();
+        bytes.extend(std::iter::repeat_n(b'Q', window * 8));
+        let mut src = ProbeRead {
+            data: &bytes,
+            reads: 0,
+            pulled: 0,
+        };
+        let got = stream_reader(&mut src, &[], bytes.len() as u64, window).unwrap_err();
+        let msg = got.to_string();
+        assert!(msg.contains("invalid float: Q") && msg.len() < 80, "{msg}");
+        assert!(
+            src.reads <= 2 && src.pulled <= window * 2,
+            "open Q reads {} pulled {} window {window}",
+            src.reads,
+            src.pulled
+        );
+
+        // A long legacy line 2 that starts with `Q` can still be a frame.
+        let mut salvage = b"bad bad bad\n".to_vec();
+        salvage.extend(std::iter::repeat_n(b'Q', 40));
+        salvage.extend_from_slice(
+            b"\n10 10 10\n90 90 90\n\n\n1\n1\n1.0\nH\nCoordinates of Component 1\n0 0 0 0 1\n",
+        );
+        let want = frames_from_bytes(&salvage, Some(1)).expect("salvage");
+        assert_eq!(read_window(&salvage, 7), want);
     }
 
     /// A bad cell in the first window must not pull the rest of a long file.
