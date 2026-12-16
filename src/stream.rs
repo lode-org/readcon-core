@@ -46,7 +46,7 @@ pub const DEFAULT_READ_SIZE: usize = 1 << 20;
 /// returns over the bytes read before the failure, up to its first error,
 /// and then the source error.
 /// After an error the reader returns `None`.
-/// A frame already in the buffer is returned before another read.
+/// A settled frame already in the buffer is returned before another read.
 /// A short tail takes its class only after a read returns no bytes,
 /// unless that class is already fixed by the bytes in hand.
 pub struct ConFrameReader<R> {
