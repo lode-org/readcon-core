@@ -35,16 +35,16 @@
      - 20,836,570
      - buffer writer (10×)
    * - ``chemfiles_xyz_path``
-     - 7,641,111
+     - 7,641,137
      - XYZ path → ConFrame (50×)
    * - ``chemfiles_xyz_memory``
-     - 7,432,096
+     - 7,432,122
      - XYZ memory → ConFrame (50×)
    * - ``chemfiles_select_name_O``
-     - 6,473,178
+     - 6,473,204
      - selection ``name O`` (50×)
 
-Generated **2026-12-16T18:27:29Z** from commit ``c675f3b``
+Generated **2026-12-16T21:09:11Z** from commit ``ed70b14``
 (Cargo features: ``chemfiles-from-sources,benchmark``). Metric: Valgrind Cachegrind **I refs**.
 Lower is better for the same scenario. Comparable across commits on the same CI image/Valgrind.
 
