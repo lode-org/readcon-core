@@ -3274,6 +3274,55 @@ Velocities of Component 1
             exact.calls
         );
     }
+
+    /// Deleting the `needs_more` hold in `take_complete_frames` stops on
+    /// the cut. The duplicate id is a hard error, and the velocity probe
+    /// still asks for the next window, so the hold must read it.
+    #[test]
+    fn need_more_hold_reads_the_next_window() {
+        let coords = "\
+user
+{\"con_spec_version\":2,\"ids_persistent\":true}
+10 10 10
+90 90 90
+
+
+1
+2
+1.0
+H
+Coordinates of Component 1
+0 0 0 0 1
+1 0 0 0 1
+";
+        let window = coords.len();
+        let mut text = coords.to_string();
+        text.push_str("\nH\nVelocities of Component 1\n0.1 0.2 0.3 0 1\n0.4 0.5 0.6 0 1\n");
+        text.push_str(&"x".repeat(window * 8));
+        let bytes = text.into_bytes();
+        let mut prefix = super::ConFrameIterator::from_bytes(coords.as_bytes());
+        prefix.mark_prefix();
+        let err = prefix.next().unwrap().unwrap_err();
+        assert_eq!(err.class_name(), "ValidationError");
+        assert!(prefix.needs_more(), "{err}");
+        let mut src = ProbeRead {
+            data: &bytes,
+            reads: 0,
+            pulled: 0,
+        };
+        let got = stream_reader(&mut src, &[], bytes.len() as u64, window).unwrap_err();
+        assert!(got.to_string().contains("ids_persistent"), "{got}");
+        assert!(
+            src.pulled > window,
+            "hold did not read the next window: pulled {} window {window}",
+            src.pulled
+        );
+        assert!(
+            src.pulled <= window * 3,
+            "hold pulled the gap: pulled {} window {window}",
+            src.pulled
+        );
+    }
 }
 
 /// Positions of every frame, one row-major `f64` buffer.
