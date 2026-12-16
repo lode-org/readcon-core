@@ -458,4 +458,72 @@ Coordinates of Component 1
             .expect("parsed");
         assert_eq!(frame, want);
     }
+
+    /// A bad number that a complete parse of the same lines also rejects
+    /// is final. Waiting for EOF would buffer the whole stream.
+    #[test]
+    fn a_stable_error_does_not_read_to_the_end() {
+        let head = b"user\n{\"con_spec_version\":2}\n10 10 nope\n";
+        let mut bytes = head.to_vec();
+        for _ in 0..256 {
+            bytes.extend_from_slice(b"b\n");
+        }
+        struct Count<'a> {
+            data: &'a [u8],
+            pulled: usize,
+        }
+        impl std::io::Read for Count<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(self.data.len());
+                buf[..n].copy_from_slice(&self.data[..n]);
+                self.data = &self.data[n..];
+                self.pulled += n;
+                Ok(n)
+            }
+        }
+        let (_, want) = frames_and_class(&bytes, None);
+        assert_eq!(want.as_deref(), Some("InvalidNumberFormat"));
+        let src = Count {
+            data: &bytes,
+            pulled: 0,
+        };
+        let mut reader = ConFrameReader::with_read_size(src, head.len());
+        let err = reader.next().expect("error").unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ParseError>().map(|err| err.class_name()),
+            want.as_deref()
+        );
+        assert!(
+            reader.src.pulled <= 3 * head.len(),
+            "pulled {} of {}",
+            reader.src.pulled,
+            bytes.len()
+        );
+    }
+
+    /// A source error still wins over a parse error in the bytes read
+    /// before it.
+    #[test]
+    fn a_source_error_after_a_bad_row_is_the_source_error() {
+        struct Fail<'a> {
+            data: &'a [u8],
+        }
+        impl std::io::Read for Fail<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.data.is_empty() {
+                    return Err(io::Error::other("source failed"));
+                }
+                let n = buf.len().min(self.data.len());
+                buf[..n].copy_from_slice(&self.data[..n]);
+                self.data = &self.data[n..];
+                Ok(n)
+            }
+        }
+        let bytes = b"user\n{\"con_spec_version\":2}\n10 10 nope\n";
+        let mut reader = ConFrameReader::new(Fail { data: bytes });
+        let err = reader.next().expect("error").unwrap_err();
+        assert!(err.downcast_ref::<ParseError>().is_none(), "{err}");
+        assert_eq!(err.to_string(), "source failed");
+        assert!(reader.next().is_none());
+    }
 }
