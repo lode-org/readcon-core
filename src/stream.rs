@@ -56,6 +56,11 @@ pub struct ConFrameReader<R> {
     eof: bool,
     failed: Option<io::Error>,
     done: bool,
+    /// The frame already returned had no `sections` key.
+    ///
+    /// The next buffer is only the unread tail. A short blank-led tail at
+    /// EOF is `IncompleteFrame` when this is set, and a bad cell otherwise.
+    follows_legacy: bool,
 }
 
 impl ConFrameReader<Box<dyn Read + Send>> {
@@ -84,13 +89,27 @@ impl<R: Read> ConFrameReader<R> {
             eof: false,
             failed: None,
             done: false,
+            follows_legacy: false,
         }
     }
 
     /// Skip one frame without parsing its atoms, as
     /// [`ConFrameIterator::forward`] does.
     pub fn forward(&mut self) -> Option<Result<(), StreamError>> {
-        self.step(|it| it.forward().map(|r| r.map(|()| ((), it.byte_pos()))))
+        let follows = self.follows_legacy;
+        let after = std::cell::Cell::new(follows);
+        let result = self.step(|it| {
+            it.follows_legacy_frame = follows;
+            let result = it.forward().map(|r| r.map(|()| ((), it.byte_pos())));
+            if result.as_ref().is_some_and(|item| item.is_ok()) {
+                after.set(it.follows_legacy_frame);
+            }
+            result
+        });
+        if result.as_ref().is_some_and(|item| item.is_ok()) {
+            self.follows_legacy = after.get();
+        }
+        result
     }
 
     /// Run `op` on a fresh iterator over the buffered whole lines.
@@ -202,7 +221,20 @@ impl<R: Read> Iterator for ConFrameReader<R> {
     type Item = Result<ConFrame, StreamError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.step(|it| it.next_with_end())
+        let follows = self.follows_legacy;
+        let after = std::cell::Cell::new(follows);
+        let item = self.step(|it| {
+            it.follows_legacy_frame = follows;
+            let result = it.next_with_end();
+            if let Some(Ok((frame, _))) = result.as_ref() {
+                after.set(!frame.header.sections_declared);
+            }
+            result
+        })?;
+        if item.is_ok() {
+            self.follows_legacy = after.get();
+        }
+        Some(item)
     }
 }
 

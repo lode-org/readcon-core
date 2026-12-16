@@ -501,6 +501,49 @@ fn section_plan(line: &str) -> Result<SectionPlan, error::ParseError> {
     }
 }
 
+/// Line 2 of `frame` has no `sections` key.
+///
+/// That is the legacy velocity fallback. An empty array is declared:
+/// the blank after the frame is the next frame, not a legacy tail.
+fn header_omits_sections(frame: &[u8]) -> bool {
+    let Some(nl) = memchr::memchr(b'\n', frame) else {
+        return false;
+    };
+    let mut line = &frame[nl + 1..];
+    if let Some(end) = memchr::memchr(b'\n', line) {
+        line = &line[..end];
+    }
+    if line.last() == Some(&b'\r') {
+        line = &line[..line.len() - 1];
+    }
+    let Ok(text) = std::str::from_utf8(line) else {
+        return false;
+    };
+    matches!(section_plan(text), Ok(SectionPlan::Legacy))
+}
+
+/// A cut span is not the whole file.
+///
+/// `IncompleteFrame` for a short legacy tail is an EOF class. A span that
+/// stops before `bytes.len()` still has a later frame, so the bad cell
+/// stays `InvalidNumberFormat`.
+fn arm_span_at(
+    iter: &mut ConFrameIterator<'_>,
+    bytes: &[u8],
+    boundaries: &[usize],
+    start: usize,
+    end: usize,
+) {
+    iter.buffer_reaches_eof = end >= bytes.len();
+    let index = boundaries.partition_point(|&offset| offset < start);
+    if index > 0 && boundaries.get(index) == Some(&start) {
+        let prev = boundaries[index - 1];
+        if prev < start && start <= bytes.len() {
+            iter.follows_legacy_frame = header_omits_sections(&bytes[prev..start]);
+        }
+    }
+}
+
 /// True when [`ConFrameIterator`] yields nothing from byte `pos` of `bytes`
 /// on, because only whitespace is left (CON-frame.1). Frame scans stop
 /// here, so they find the frames that the iterator yields.
@@ -544,6 +587,16 @@ pub struct ConFrameIterator<'a> {
     frame_origin: u32,
     /// Cross-frame id set when `ids_persistent` is in use (CON-id.11).
     persistent_ids: Option<crate::types::PersistentIds>,
+    /// The frame before this one had no `sections` key.
+    ///
+    /// A short blank-led tail at EOF is then `IncompleteFrame`, matching
+    /// `forward`. A declared list, including an empty one, is not that tail.
+    pub(crate) follows_legacy_frame: bool,
+    /// This buffer runs through the end of the file.
+    ///
+    /// A span that stops at the next frame is not EOF, so a bad cell there
+    /// stays `InvalidNumberFormat` even when the span itself is short.
+    buffer_reaches_eof: bool,
 }
 
 /// Newlines seen and the byte index just past the `n`-th `\n`.
@@ -610,6 +663,8 @@ impl<'a> ConFrameIterator<'a> {
             frame_index: 0,
             frame_origin: 0,
             persistent_ids: None,
+            follows_legacy_frame: false,
+            buffer_reaches_eof: true,
         }
     }
 
@@ -635,6 +690,8 @@ impl<'a> ConFrameIterator<'a> {
             frame_index: 0,
             frame_origin: 0,
             persistent_ids: None,
+            follows_legacy_frame: false,
+            buffer_reaches_eof: true,
         }
     }
 
@@ -1091,6 +1148,7 @@ impl<'a> ConFrameIterator<'a> {
             return match crate::parser::read_zero_atom_tail(|| self.read_line_str()) {
                 Ok(()) => {
                     self.hold_open_zero_atom_tail();
+                    self.follows_legacy_frame = matches!(sections, SectionPlan::Legacy);
                     self.note_skipped_frame()
                 }
                 Err(e) => Some(Err(e)),
@@ -1147,6 +1205,7 @@ impl<'a> ConFrameIterator<'a> {
                 }
             }
         }
+        self.follows_legacy_frame = matches!(sections, SectionPlan::Legacy);
         self.note_skipped_frame()
     }
 
@@ -1260,6 +1319,7 @@ impl<'a> ConFrameIterator<'a> {
         };
         if header.natm_types == 0 {
             self.hold_open_zero_atom_tail();
+            self.follows_legacy_frame = !header.sections_declared;
             return self.note_skipped_frame();
         }
         // A block longer than `usize::MAX` lines never fits the buffer, so a
@@ -1276,6 +1336,7 @@ impl<'a> ConFrameIterator<'a> {
         if let Err(e) = self.skip_declared_sections(&header, end) {
             return Some(Err(e));
         }
+        self.follows_legacy_frame = !header.sections_declared;
         self.note_skipped_frame()
     }
 
@@ -1414,6 +1475,32 @@ impl<'a> ConFrameIterator<'a> {
         }
         line.first() == Some(&b'{')
     }
+
+    /// Line 1 of the frame at `frame_start` is blank.
+    ///
+    /// A legacy tail is the blank that did not open a velocity block.
+    fn frame_opens_blank(&self, frame_start: usize) -> bool {
+        let rest = self.lines.bytes.get(frame_start..).unwrap_or(b"");
+        let mut line = match memchr::memchr(b'\n', rest) {
+            Some(i) => &rest[..i],
+            None => rest,
+        };
+        if line.last() == Some(&b'\r') {
+            line = &line[..line.len() - 1];
+        }
+        is_blank_line(line)
+    }
+
+    /// `InvalidNumberFormat` at EOF is `IncompleteFrame` only for a short
+    /// legacy velocity tail. A finished bad cell stays a bad number.
+    fn legacy_tail_at_eof(&self, frame_start: usize, err: &error::ParseError) -> bool {
+        self.lines.input_complete
+            && self.buffer_reaches_eof
+            && self.follows_legacy_frame
+            && self.truncated_header_number(frame_start, err)
+            && !self.line2_opens_metadata(frame_start)
+            && self.frame_opens_blank(frame_start)
+    }
 }
 
 impl<'a> Iterator for ConFrameIterator<'a> {
@@ -1466,18 +1553,16 @@ impl<'a> Iterator for ConFrameIterator<'a> {
             Ok(f) => f,
             Err(e) => {
                 let err = self.lines.prefer_utf8(e);
-                if self.truncated_header_number(frame_start, &err) {
-                    // The bad token is already complete. While more input can
-                    // arrive, keep `InvalidNumberFormat` and do not ask for
-                    // the rest of the file. A three-line `abc` header is this
-                    // case. `IncompleteFrame` is only the EOF class, and only
-                    // for a legacy tail.
-                    if !self.lines.input_complete {
-                        return Some(Err(err));
-                    }
-                    if !self.line2_opens_metadata(frame_start) {
-                        return Some(Err(error::ParseError::IncompleteFrame));
-                    }
+                // The bad token is already complete. While more input can
+                // arrive, keep `InvalidNumberFormat` and do not ask for
+                // the rest of the file. A three-line `abc` header is this
+                // case. `IncompleteFrame` is only the EOF class of a short
+                // legacy tail: a blank line after a frame with no `sections`
+                // key. A declared list, including `sections: []`, and a
+                // file that starts on the bad cell, stay `InvalidNumberFormat`
+                // (`CON-num.8`, `CON-frame.9`).
+                if self.legacy_tail_at_eof(frame_start, &err) {
+                    return Some(Err(error::ParseError::IncompleteFrame));
                 }
                 return Some(Err(err));
             }
@@ -1504,6 +1589,7 @@ impl<'a> Iterator for ConFrameIterator<'a> {
         if frame.header.natm_types == 0 {
             self.hold_open_zero_atom_tail();
         }
+        self.follows_legacy_frame = !frame.header.sections_declared;
         self.frame_index = self.frame_index.saturating_add(1);
         Some(Ok(frame))
     }
@@ -2819,6 +2905,97 @@ Coordinates of Component 1
         assert_eq!(class(&six), "InvalidNumberFormat");
     }
 
+    /// A finished bad cell stays `InvalidNumberFormat`.
+    ///
+    /// `IncompleteFrame` is the EOF class of a short legacy velocity tail:
+    /// a blank line after a frame with no `sections` key, and fewer than
+    /// six lines from that blank to EOF. `sections: []` makes the blank
+    /// the next frame (`CON-section.1`, `CON-frame.7`), and line 3 is not
+    /// a decimal (`CON-num.8`). A file that starts on that cell is a
+    /// header (`CON-frame.9`), not a tail.
+    #[test]
+    fn finished_bad_cell_stays_invalid_number_format() {
+        let whitespace = " \n\t\n\u{3000}\n";
+        assert_eq!(
+            class_at(whitespace, 0),
+            ("InvalidNumberFormat".to_string(), 3)
+        );
+        let sections = "\
+frame1
+{\"con_spec_version\":3,\"con_spec_minor\":1,\"units\":{\"length\":\"angstrom\",\"energy\":\"eV\"},\"sections\":[]}
+10 10 10
+90 90 90
+a
+b
+1
+1
+1.0
+H
+Coordinates of Component 1
+0 0 0 0 1
+
+H
+Velocities of Component 1
+0 0 0 0 1
+";
+        assert_eq!(
+            class_at(sections, 1),
+            ("InvalidNumberFormat".to_string(), 15)
+        );
+        assert_eq!(stream_class(whitespace), "InvalidNumberFormat");
+        assert_eq!(stream_class(sections), "InvalidNumberFormat");
+
+        let head = "\
+user
+{\"con_spec_version\":2}
+10 10 10
+90 90 90
+
+
+1
+1
+1.0
+H
+Coordinates of Component 1
+0 0 0 0 1
+";
+        let tail = format!("{head}\nH\nVelocities of Component 1\n0 0 0 0\n");
+        assert_eq!(class_at(&tail, 1).0, "IncompleteFrame");
+        let later = format!("{tail}{head}");
+        assert_eq!(class_at(&later, 1).0, "InvalidNumberFormat");
+
+        #[cfg(feature = "parallel")]
+        {
+            let parallel = |text: &str| {
+                frames_from_bytes(text.as_bytes(), Some(8))
+                    .unwrap_err()
+                    .class_name()
+                    .to_string()
+            };
+            assert_eq!(parallel(whitespace), "InvalidNumberFormat");
+            assert_eq!(parallel(sections), "InvalidNumberFormat");
+            assert_eq!(parallel(&tail), "IncompleteFrame");
+            assert_eq!(parallel(&later), "InvalidNumberFormat");
+        }
+    }
+
+    fn class_at(text: &str, nth: usize) -> (String, u32) {
+        let mut iter = super::ConFrameIterator::new(text);
+        let err = iter.nth(nth).unwrap().unwrap_err();
+        let line = iter.error_line(&err);
+        (err.class_name().to_string(), line)
+    }
+
+    fn stream_class(text: &str) -> String {
+        let err =
+            crate::stream::ConFrameReader::with_read_size(std::io::Cursor::new(text.as_bytes()), 1)
+                .find_map(|item| item.err())
+                .expect("stream error");
+        err.downcast_ref::<crate::error::ParseError>()
+            .map(|err| err.class_name().to_string())
+            .unwrap_or_else(|| err.to_string())
+    }
+
     /// A bad cell in the first window must not pull the rest of a long file.
     #[test]
     fn sparse_bad_number_stops_in_the_first_window() {
@@ -3353,11 +3530,13 @@ fn frame_starts(bytes: &[u8]) -> Result<Vec<usize>, error::LocatedParseError> {
 /// Parse one span. The error keeps this frame's file line.
 fn parse_span_located(
     bytes: &[u8],
+    boundaries: &[usize],
     start: usize,
     end: usize,
     frame_index: u64,
 ) -> Result<types::ConFrame, error::LocatedParseError> {
     let mut iter = ConFrameIterator::from_bytes(&bytes[start..end]);
+    arm_span_at(&mut iter, bytes, boundaries, start, end);
     match iter.next() {
         Some(Ok(frame)) => Ok(frame),
         Some(Err(err)) => {
@@ -3415,7 +3594,7 @@ fn fill_position_block(
         });
     }
     let end0 = boundaries.get(1).copied().unwrap_or(bytes.len());
-    let first = parse_span_located(bytes, boundaries[0], end0, 0)?;
+    let first = parse_span_located(bytes, &boundaries, boundaries[0], end0, 0)?;
     let n_atoms = first.positions.nrows();
     let n_frames = boundaries.len();
     let stride = n_atoms.saturating_mul(3);
@@ -3446,7 +3625,7 @@ fn fill_position_spans(
     let write_one = |i: usize, dest: &mut [f64]| {
         let start = boundaries[i];
         let end = boundaries.get(i + 1).copied().unwrap_or(bytes.len());
-        let frame = parse_span_located(bytes, start, end, i as u64)?;
+        let frame = parse_span_located(bytes, boundaries, start, end, i as u64)?;
         copy_positions(&frame, dest).map_err(|error| {
             error::LocatedParseError::new(error, file_line_at_bytes(bytes, start), i as u64)
         })
@@ -3966,6 +4145,7 @@ where
                 crate::parser::set_wide_workers(workers);
             }
             let mut iter = ConFrameIterator::from_bytes(&bytes[byte_start..byte_end]);
+            arm_span_at(&mut iter, bytes, boundaries, byte_start, byte_end);
             OWNED_RANGES.with(|ranges| {
                 let generation = PARSE_GEN.load(std::sync::atomic::Ordering::Relaxed);
                 let mut owned = ranges.borrow_mut();
@@ -4109,10 +4289,12 @@ where
 #[cfg(feature = "parallel")]
 fn parse_byte_span(
     bytes: &[u8],
+    boundaries: &[usize],
     start: usize,
     end: usize,
 ) -> Result<types::ConFrame, error::ParseError> {
     let mut iter = ConFrameIterator::from_bytes(&bytes[start..end]);
+    arm_span_at(&mut iter, bytes, boundaries, start, end);
     match iter.next() {
         Some(result) => result,
         None => Err(error::ParseError::IncompleteFrame),
@@ -4122,10 +4304,12 @@ fn parse_byte_span(
 #[cfg(feature = "parallel")]
 fn parse_text_span(
     text: &str,
+    boundaries: &[usize],
     start: usize,
     end: usize,
 ) -> Result<types::ConFrame, error::ParseError> {
     let mut iter = ConFrameIterator::new(&text[start..end]);
+    arm_span_at(&mut iter, text.as_bytes(), boundaries, start, end);
     match iter.next() {
         Some(result) => result,
         None => Err(error::ParseError::IncompleteFrame),
@@ -4651,7 +4835,7 @@ fn parse_bytes_timed(bytes: &[u8], num_threads: Option<usize>) -> TimedParse {
             bytes.len(),
             &boundaries,
             parse_workers,
-            |start, end| parse_byte_span(bytes, start, end),
+            |start, end| parse_byte_span(bytes, &boundaries, start, end),
         );
         recycle_starts(boundaries);
         (parsed, scan_s, scan_kind, scan_minflt)
@@ -4668,7 +4852,7 @@ fn parse_bytes_timed(bytes: &[u8], num_threads: Option<usize>) -> TimedParse {
             let scan_minflt = process_minflt().saturating_sub(fault0);
             let parsed =
                 parse_into_slots_timed(bytes, bytes.len(), &boundaries, 1, |start, end| {
-                    parse_byte_span(bytes, start, end)
+                    parse_byte_span(bytes, &boundaries, start, end)
                 });
             (0.0, None, (parsed, scan_s, SCAN_SERIAL, scan_minflt))
         }
@@ -5323,7 +5507,7 @@ pub fn parse_frames_parallel_with_threads(
             file_contents.len(),
             &boundaries,
             parse_workers,
-            |start, end| parse_text_span(file_contents, start, end),
+            |start, end| parse_text_span(file_contents, &boundaries, start, end),
         )
     };
     match num_threads {
@@ -5366,7 +5550,7 @@ pub fn parse_frames_at_offsets(
             file_contents.len(),
             boundaries,
             workers,
-            |start, end| parse_text_span(file_contents, start, end),
+            |start, end| parse_text_span(file_contents, boundaries, start, end),
         )
     };
     match num_threads {
@@ -6514,6 +6698,7 @@ fn collect_parallel_located(
                 };
                 let chunk = &file_contents[start..end];
                 let mut iter = ConFrameIterator::new(chunk);
+                arm_span_at(&mut iter, file_contents.as_bytes(), &boundaries, start, end);
                 match iter.next() {
                     Some(Ok(frame)) => Ok(frame),
                     Some(Err(e)) => {
