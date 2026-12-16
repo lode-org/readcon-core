@@ -64,6 +64,7 @@ pub mod distrib_read;
 #[cfg(feature = "mpi")]
 pub mod distrib_write;
 pub mod error;
+pub mod export_xyz;
 pub mod extxyz_scan;
 mod fast_dec;
 #[cfg(feature = "capi")]
