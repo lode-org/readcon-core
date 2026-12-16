@@ -3273,6 +3273,26 @@ Velocities of Component 1
             "exact calls {:?}",
             exact.calls
         );
+
+        // A finished frame ahead of the tail leaves `buf`, so `buf` never
+        // holds `file_len`. Only the short last read marks the confirm.
+        let lead = &text[..text.find("\nH\nVelocities").expect("blank")];
+        let drained = format!("{lead}{text}");
+        let bytes = drained.as_bytes();
+        let want = frames_from_bytes(bytes, Some(1)).unwrap_err();
+        assert!(want.to_string().contains("ended unexpectedly"), "{want}");
+        let window = bytes.len() - 5;
+        let mut src = Watch {
+            data: bytes,
+            calls: Vec::new(),
+        };
+        let got = stream_reader(&mut src, &[], bytes.len() as u64, window).unwrap_err();
+        assert_eq!(got.to_string(), want.to_string());
+        assert!(
+            src.calls.iter().all(|&(asked, got)| got > 0 || asked == 1),
+            "drained calls {:?}",
+            src.calls
+        );
     }
 
     /// Deleting the `needs_more` hold in `take_complete_frames` stops on
