@@ -2979,6 +2979,77 @@ Coordinates of Component 1
         }
     }
 
+    /// The short tail is `IncompleteFrame` only at EOF. A prefix that ends
+    /// on it may still grow, and a span cut at the next frame start has a
+    /// later frame, so both keep `InvalidNumberFormat`.
+    #[test]
+    fn short_tail_before_eof_stays_invalid_number_format() {
+        let head = "\
+user
+{\"con_spec_version\":2}
+10 10 10
+90 90 90
+
+
+1
+1
+1.0
+H
+Coordinates of Component 1
+0 0 0 0 1
+";
+        let tail = format!("{head}\nH\nVelocities of Component 1\n0 0 0 0\n");
+        let mut prefix = super::ConFrameIterator::new(&tail);
+        prefix.mark_prefix();
+        assert!(prefix.next().unwrap().is_ok());
+        assert_eq!(
+            prefix.next().unwrap().unwrap_err().class_name(),
+            "InvalidNumberFormat"
+        );
+
+        let mut skip = super::ConFrameIterator::new(&tail);
+        assert!(skip.forward().unwrap().is_ok());
+        assert_eq!(
+            skip.next().unwrap().unwrap_err().class_name(),
+            "IncompleteFrame"
+        );
+        let mut stream =
+            crate::stream::ConFrameReader::with_read_size(std::io::Cursor::new(tail.as_bytes()), 1);
+        assert!(stream.forward().unwrap().is_ok());
+        let err = stream.next().unwrap().unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::error::ParseError>()
+                .map(|err| err.class_name()),
+            Some("IncompleteFrame")
+        );
+
+        // A frame that opens with a user line or a metadata line 2 is a
+        // header, not a velocity tail.
+        let user = format!("{head}user\n\nabc\n");
+        assert_eq!(class_at(&user, 1).0, "InvalidNumberFormat");
+        let metadata = format!("{head}\n{{\"con_spec_version\":2}}\nabc\n");
+        assert_eq!(class_at(&metadata, 1).0, "InvalidNumberFormat");
+
+        #[cfg(feature = "parallel")]
+        {
+            let later = format!("{tail}{head}");
+            for threads in [Some(1), Some(2)] {
+                let whole = super::parse_frames_at_offsets(&tail, &[0, head.len()], threads);
+                assert_eq!(
+                    whole[1].as_ref().unwrap_err().class_name(),
+                    "IncompleteFrame"
+                );
+                let cut =
+                    super::parse_frames_at_offsets(&later, &[0, head.len(), tail.len()], threads);
+                assert_eq!(
+                    cut[1].as_ref().unwrap_err().class_name(),
+                    "InvalidNumberFormat"
+                );
+                assert!(cut[2].is_ok());
+            }
+        }
+    }
+
     fn class_at(text: &str, nth: usize) -> (String, u32) {
         let mut iter = super::ConFrameIterator::new(text);
         let err = iter.nth(nth).unwrap().unwrap_err();
