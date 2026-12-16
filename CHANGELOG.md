@@ -5,6 +5,42 @@ All notable changes to this project will be documented in this file. See [conven
 
 <!-- towncrier release notes start -->
 
+## v0.27.0 - 2026-12-16
+
+### Bugfixes
+
+- A blank symbol line can still complete a legacy velocity block.
+- A legacy tail cut off at EOF, fewer than six lines from its blank line
+  to the end of the file, reports `IncompleteFrame` from
+  `ConFrameIterator::next`, `read_all_frames` and `frames_from_bytes`,
+  matching `forward`. That covers a short velocity block, a `Forces`
+  label and a four-field row. The Python exception changes from
+  `InvalidNumberFormat` to `IncompleteFrame`; both subclass `ConError`.
+  The C status stays `RKR_STATUS_PARSE_ERROR`. A malformed number with
+  a later frame stays `InvalidNumberFormat`.
+- A negative `con_spec_version` integer is `UnsupportedVersion`.
+- A three-line `abc` header stays `InvalidNumberFormat` while more
+  input can arrive, and that read does not set `need_more`.
+  `IncompleteFrame` is the EOF class of a short legacy velocity tail.
+- In `validate` mode, an angle outside (0, 180) is reported before a
+  later count error.
+- In `validate` mode, cell lengths are checked on the box line before
+  the count line.
+- Major 3 minor 1 reports unknown section `stress` as `UnknownSection`.
+- Reading a plain CON file over 128 MiB by path no longer fails with
+  `InvalidNumberFormat` when an 8 MiB read ends on a zero-atom count
+  line, or on that frame's first blank tail line. The frame is kept.
+- Reading a plain CON file over 128 MiB by path no longer fails with
+  `InvalidNumberFormat` when an 8 MiB read ends right after a frame's
+  last coordinate row; the legacy velocity block is kept.
+- Reading a plain CON file over 128 MiB with `read_all_frames` no longer
+  reparses a legacy velocity block on every 8 MiB read when the block
+  is longer than one read. A finished line that is not a five-field
+  velocity row stops that read.
+- With no `sections` key, an incomplete velocity blank is the next
+  frame.
+
+
 ## v0.26.1 - 2026-12-08
 
 ### Improved Documentation
@@ -2103,6 +2139,7 @@ All notable changes to this project will be documented in this file. See [conven
 - (**version**) v0.1.0 - (fd6972a) - *HaoZeke*
 
 <!-- [[[cog exec(open("scripts/cog_inline.py").read()); emit_changelog_links(cog)]]] -->
+[v0.27.0]: https://github.com/lode-org/readcon-core/compare/v0.26.1...v0.27.0
 [v0.26.1]: https://github.com/lode-org/readcon-core/compare/v0.26.0...v0.26.1
 [v0.26.0]: https://github.com/lode-org/readcon-core/compare/v0.25.1...v0.26.0
 [v0.25.1]: https://github.com/lode-org/readcon-core/compare/v0.25.0...v0.25.1
