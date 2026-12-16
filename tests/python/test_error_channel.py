@@ -225,3 +225,62 @@ def test_non_finite_is_a_con_error_with_a_line():
         assert isinstance(exc, ValueError)
     else:
         raise AssertionError("nan was accepted")
+
+
+def _raises(reader):
+    try:
+        reader()
+    except readcon.ConError as exc:
+        return type(exc)
+    raise AssertionError("reader accepted the cut tail")
+
+
+def test_iterators_agree_on_a_short_tail_at_eof(tmp_path):
+    # A short tail after a frame with no `sections` key is
+    # IncompleteFrame. After `sections: []` the blank is the next frame
+    # (CON-section.1, CON-frame.7), so its line 3 stays a bad number.
+    declared = _good_frame().replace(
+        '{"con_spec_version":2}',
+        '{"con_spec_version":3,"con_spec_minor":1,'
+        '"units":{"length":"angstrom","energy":"eV"},"sections":[]}',
+    )
+    cases = (
+        (
+            _good_frame(),
+            "\nH\nVelocities of Component 1\n0 0 0 0\n",
+            readcon.IncompleteFrame,
+        ),
+        (
+            _good_frame(),
+            "\nPt\nForces of Component 1\n0 0 0 0 0\n",
+            readcon.IncompleteFrame,
+        ),
+        (
+            declared,
+            "\nH\nVelocities of Component 1\n0 0 0 0 1\n",
+            readcon.InvalidNumberFormat,
+        ),
+    )
+    for index, (head, tail, want) in enumerate(cases):
+        text = head + tail
+        path = tmp_path / f"tail-{index}.con"
+        path.write_text(text, encoding="utf-8")
+        name = str(path)
+
+        def forward_then_next(**kwargs):
+            iterator = readcon.iter_con(name, **kwargs)
+            assert iterator.forward() is True
+            next(iterator)
+
+        readers = {
+            "read_con": lambda: readcon.read_con(name),
+            "read_con_string": lambda: readcon.read_con_string(text),
+            "iter_con_string": lambda: list(readcon.iter_con_string(text)),
+            "iter_con": lambda: list(readcon.iter_con(name)),
+            "iter_con mmap": lambda: list(readcon.iter_con(name, mmap=True)),
+            "iter_con stream": lambda: list(readcon.iter_con(name, stream=True)),
+            "forward then next": forward_then_next,
+            "forward then next, stream": lambda: forward_then_next(stream=True),
+        }
+        got = {label: _raises(reader) for label, reader in readers.items()}
+        assert got == dict.fromkeys(readers, want), (index, got)

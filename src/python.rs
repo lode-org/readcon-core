@@ -5284,6 +5284,10 @@ struct PyConFrameIterator {
     /// CON-id.11 across frames. Each `next` builds a fresh cursor, so the
     /// id set cannot live on that cursor.
     persistent_ids: Option<crate::types::PersistentIds>,
+    /// The frame already read had no `sections` key. A short blank-led
+    /// tail at EOF is then `IncompleteFrame`, as in `read_con`. The fresh
+    /// cursor cannot see that frame, so the flag lives here.
+    follows_legacy: bool,
 }
 
 enum FrameSource {
@@ -5360,6 +5364,7 @@ impl PyConFrameIterator {
         // Bytes, so a bad byte inside a field is that field's error.
         let slice = &contents.as_bytes()[*pos..];
         let mut iter = ConFrameIterator::from_bytes(slice);
+        iter.follows_legacy_frame = self.follows_legacy;
         match iter.next_with_end() {
             Some(Ok((frame, consumed))) => {
                 let source_text = std::str::from_utf8(&slice[..consumed])
@@ -5371,6 +5376,7 @@ impl PyConFrameIterator {
                     let line = file_line(self.line_base, iter.error_line(&error));
                     return Err(parse_err_in_frame(py, &error, line, self.frame_index));
                 }
+                self.follows_legacy = !frame.header.sections_declared;
                 let lines = newlines_in(&slice[..consumed]);
                 *pos += consumed;
                 self.line_base = self.line_base.saturating_add(lines);
@@ -5416,8 +5422,10 @@ impl PyConFrameIterator {
         }
         let slice = &contents.as_bytes()[*pos..];
         let mut iter = ConFrameIterator::from_bytes(slice);
+        iter.follows_legacy_frame = self.follows_legacy;
         match iter.forward() {
             Some(Ok(())) => {
+                self.follows_legacy = iter.follows_legacy_frame;
                 let consumed = iter.byte_pos();
                 let lines = newlines_in(&slice[..consumed]);
                 *pos += consumed;
@@ -5499,6 +5507,7 @@ fn iter_con(py: Python<'_>, path: &str, mmap: bool, stream: bool) -> PyResult<Py
         line_base: 0,
         frame_index: 0,
         persistent_ids: None,
+        follows_legacy: false,
     })
 }
 
@@ -5517,6 +5526,7 @@ fn iter_con_string(contents: &str) -> PyResult<PyConFrameIterator> {
         line_base: 0,
         frame_index: 0,
         persistent_ids: None,
+        follows_legacy: false,
     })
 }
 
