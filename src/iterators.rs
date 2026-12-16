@@ -1729,6 +1729,243 @@ fn earlier_parse_or_utf8(bytes: &[u8], err: std::str::Utf8Error) -> Result<&str,
     Err(LoadError::Utf8(err))
 }
 
+/// Missing newline-terminated lines of a legacy velocity block whose first
+/// label is already in `text`.
+///
+/// `None` means this prefix is not that hold. The block may still be only
+/// the coordinate tail, it may already be complete, or a line may show it
+/// is not velocities. The caller then reads one window, as before.
+fn legacy_confirmed_shortfall(text: &str) -> Option<VelocityNeed> {
+    let mut iter = ConFrameIterator::new(text);
+    iter.mark_prefix();
+    iter.lines.clear_peek();
+    if iter.lines.pos >= iter.lines.bytes.len() {
+        return None;
+    }
+    let line1 = iter.read_line_str()?;
+    if line1.starts_with('\u{feff}') {
+        return None;
+    }
+    let line2 = iter.read_line_str()?;
+    if !matches!(section_plan(line2).ok()?, SectionPlan::Legacy) {
+        return None;
+    }
+    iter.advance_lines(4).ok()?;
+    let natm_line = iter.read_line_str()?;
+    let natm_types = *crate::parser::parse_count_line(natm_line, 1)
+        .ok()?
+        .first()?;
+    if natm_types == 0 {
+        return None;
+    }
+    let counts = crate::parser::parse_count_line(iter.read_line_str()?, natm_types).ok()?;
+    if counts.is_empty() || counts.contains(&0) {
+        return None;
+    }
+    iter.advance_lines(1).ok()?;
+    let total = counts
+        .iter()
+        .fold(0usize, |sum, count| sum.saturating_add(*count));
+    let coord_lines = total.saturating_add(counts.len().saturating_mul(2));
+    iter.advance_lines(coord_lines).ok()?;
+    let base = iter.lines.pos;
+    let rest = &iter.lines.bytes[base..];
+    let (blank, after) = split_raw_line(rest)?;
+    if !is_blank_line(blank) {
+        return None;
+    }
+    let origin = base + (rest.len() - after.len());
+    confirmed_velocity_need(after, origin, &counts)
+}
+
+enum VelocityPhase {
+    Symbol,
+    Label,
+    Rows(usize),
+}
+
+/// Where a confirmed legacy velocity block still needs lines, and which
+/// line is expected next. `at` is an index into the buffer that held `text`.
+struct VelocityNeed {
+    at: usize,
+    comp: usize,
+    phase: VelocityPhase,
+    counts: Vec<usize>,
+}
+
+impl VelocityNeed {
+    fn missing(&self) -> usize {
+        let mut missing = match self.phase {
+            VelocityPhase::Symbol => 2 + self.counts[self.comp],
+            VelocityPhase::Label => 1 + self.counts[self.comp],
+            VelocityPhase::Rows(done) => self.counts[self.comp] - done,
+        };
+        for later in &self.counts[self.comp + 1..] {
+            missing = missing.saturating_add(2 + *later);
+        }
+        missing
+    }
+
+    /// Walk newline-terminated lines that arrived after the last check.
+    /// `false` means stop reading: the block is complete, or a finished
+    /// line is not the velocity line this phase expects. An unfinished
+    /// line stays in the buffer and the caller reads another window.
+    fn take_window(&mut self, buf: &[u8], eof: bool) -> bool {
+        if self.at > buf.len() {
+            self.at = buf.len();
+        }
+        let mut rest = &buf[self.at..];
+        loop {
+            if rest.is_empty() {
+                self.at = buf.len();
+                return true;
+            }
+            let Some(nl) = memchr::memchr(b'\n', rest) else {
+                self.at = buf.len() - rest.len();
+                if !eof {
+                    return true;
+                }
+                let Ok(line) = std::str::from_utf8(strip_cr(rest)) else {
+                    return false;
+                };
+                return self.accept_line(line);
+            };
+            let raw = strip_cr(&rest[..nl]);
+            let next = &rest[nl + 1..];
+            let Ok(line) = std::str::from_utf8(raw) else {
+                return false;
+            };
+            if !self.accept_line(line) {
+                return false;
+            }
+            rest = next;
+            self.at = buf.len() - rest.len();
+        }
+    }
+
+    /// `true` when `line` is the velocity line this phase still expects.
+    fn accept_line(&mut self, line: &str) -> bool {
+        match self.phase {
+            VelocityPhase::Symbol => {
+                if line.trim_start().starts_with('{') {
+                    return false;
+                }
+                self.phase = VelocityPhase::Label;
+                true
+            }
+            VelocityPhase::Label => {
+                let expected = format!("Velocities of Component {}", self.comp + 1);
+                if !crate::parser::labels_equal(line, &expected) {
+                    return false;
+                }
+                self.phase = VelocityPhase::Rows(0);
+                true
+            }
+            VelocityPhase::Rows(done) => {
+                if line.split_ascii_whitespace().count() != 5 {
+                    return false;
+                }
+                let done = done + 1;
+                if done < self.counts[self.comp] {
+                    self.phase = VelocityPhase::Rows(done);
+                    return true;
+                }
+                if self.comp + 1 < self.counts.len() {
+                    self.comp += 1;
+                    self.phase = VelocityPhase::Symbol;
+                    return true;
+                }
+                false
+            }
+        }
+    }
+}
+
+/// A newline-terminated line. A tail with no newline is not a row yet.
+fn split_terminated(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let i = memchr::memchr(b'\n', bytes)?;
+    Some((&bytes[..i], &bytes[i + 1..]))
+}
+
+fn confirmed_velocity_need(
+    after_blank: &[u8],
+    origin: usize,
+    counts: &[usize],
+) -> Option<VelocityNeed> {
+    if counts.is_empty() {
+        return None;
+    }
+    let mut rest = after_blank;
+    let mut saw_label = false;
+    let mut comp;
+    let mut phase;
+    for (index, &nrows) in counts.iter().enumerate() {
+        comp = index;
+        phase = VelocityPhase::Symbol;
+        let Some((raw, next)) = split_terminated(rest) else {
+            return velocity_resume(saw_label, origin, after_blank, rest, counts, comp, phase);
+        };
+        let Ok(symbol) = std::str::from_utf8(strip_cr(raw)) else {
+            return None;
+        };
+        if symbol.trim_start().starts_with('{') {
+            return None;
+        }
+        rest = next;
+        phase = VelocityPhase::Label;
+        let Some((raw, next)) = split_terminated(rest) else {
+            return velocity_resume(saw_label, origin, after_blank, rest, counts, comp, phase);
+        };
+        let Ok(label) = std::str::from_utf8(strip_cr(raw)) else {
+            return None;
+        };
+        let expected = format!("Velocities of Component {}", index + 1);
+        if !crate::parser::labels_equal(label, &expected) {
+            return None;
+        }
+        saw_label = true;
+        rest = next;
+        for done in 0..nrows {
+            phase = VelocityPhase::Rows(done);
+            let Some((raw, next)) = split_terminated(rest) else {
+                return velocity_resume(true, origin, after_blank, rest, counts, comp, phase);
+            };
+            let Ok(row) = std::str::from_utf8(strip_cr(raw)) else {
+                return None;
+            };
+            if row.split_ascii_whitespace().count() != 5 {
+                return None;
+            }
+            rest = next;
+        }
+    }
+    None
+}
+
+/// Lines still required once a velocity label has matched.
+/// Before that match the next frame may not be a velocity block, so the
+/// caller must not read a whole block of later frames.
+fn velocity_resume(
+    saw_label: bool,
+    origin: usize,
+    after_blank: &[u8],
+    rest: &[u8],
+    counts: &[usize],
+    comp: usize,
+    phase: VelocityPhase,
+) -> Option<VelocityNeed> {
+    let confirmed = matches!(phase, VelocityPhase::Rows(_)) || saw_label;
+    if !confirmed {
+        return None;
+    }
+    Some(VelocityNeed {
+        at: origin + (after_blank.len() - rest.len()),
+        comp,
+        phase,
+        counts: counts.to_vec(),
+    })
+}
+
 fn stream_reader(
     reader: &mut dyn std::io::Read,
     prefix: &[u8],
@@ -1772,17 +2009,50 @@ fn stream_reader(
                 }
             }
         };
-        let text = utf8_text(&buf[..end], eof)?;
-        let (parsed, consumed, held) =
-            take_complete_frames(text, eof, line_base, frames.len() as u64)?;
+        let (parsed, consumed, held, shortfall) = {
+            let text = utf8_text(&buf[..end], eof)?;
+            let (parsed, consumed, held) =
+                take_complete_frames(text, eof, line_base, frames.len() as u64)?;
+            let shortfall = if consumed == 0 && !eof && held {
+                legacy_confirmed_shortfall(text)
+            } else {
+                None
+            };
+            (parsed, consumed, held, shortfall)
+        };
         if consumed == 0 && !eof {
             // The window holds the start of one frame and nothing else.
             // Parsing again after every 8 MiB rereads that prefix. Pull
             // the rest of a single oversized frame, then parse it once.
-            // A legacy frame held for its velocity block is already one
-            // frame, so one more window decides it. Slurping would keep
-            // every later frame's text.
-            if !held && frames.is_empty() && file_len > 0 && file_len <= 512 * 1024 * 1024 {
+            // A held legacy velocity block can be longer than one window.
+            // Once its label has matched, read the missing rows and parse
+            // that frame once. A finished line that is not a five-field
+            // velocity row stops the read. Slurping would keep later frames.
+            if held {
+                if let Some(mut need) = shortfall {
+                    while !eof {
+                        let before = buf.len();
+                        read_more(&mut buf, &mut eof)?;
+                        if buf.len() == before {
+                            if !eof {
+                                eof = true;
+                            }
+                            break;
+                        }
+                        if !need.take_window(&buf, eof) {
+                            break;
+                        }
+                    }
+                } else {
+                    let before = buf.len();
+                    read_more(&mut buf, &mut eof)?;
+                    if buf.len() == before && !eof {
+                        eof = true;
+                    }
+                }
+                continue;
+            }
+            if frames.is_empty() && file_len > 0 && file_len <= 512 * 1024 * 1024 {
                 while !eof {
                     let before = buf.len();
                     read_more(&mut buf, &mut eof)?;
@@ -1823,12 +2093,19 @@ fn stream_reader(
     Ok(frames)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TAKE_COMPLETE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn take_complete_frames(
     text: &str,
     eof: bool,
     line_base: u32,
     frame_base: u64,
 ) -> Result<(Vec<types::ConFrame>, usize, bool), LoadError> {
+    #[cfg(test)]
+    TAKE_COMPLETE_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
     let mut iter = ConFrameIterator::new(text);
     // A window that is not the end of the file is a prefix. A legacy
     // velocity block cut on that boundary is not closed yet.
@@ -2218,6 +2495,190 @@ Coordinates of Component 1\n0 0 0 0 0\n"
             }
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn shortfall_counts_missing_velocity_rows_only() {
+        let partial = "\
+user
+{\"con_spec_version\":2}
+10 10 10
+90 90 90
+
+
+1
+2
+1.0
+H
+Coordinates of Component 1
+0 0 0 0 1
+1 0 0 0 2
+
+H
+Velocities of Component 1
+0.1 0.2 0.3 0 1
+";
+        assert_eq!(
+            super::legacy_confirmed_shortfall(partial).map(|need| need.missing()),
+            Some(1)
+        );
+        let complete = format!("{partial}0.4 0.5 0.6 0 2\n");
+        assert!(super::legacy_confirmed_shortfall(&complete).is_none());
+        let at_coords = "\
+user
+{\"con_spec_version\":2}
+10 10 10
+90 90 90
+
+
+1
+2
+1.0
+H
+Coordinates of Component 1
+0 0 0 0 1
+1 0 0 0 2
+";
+        assert_eq!(
+            super::legacy_confirmed_shortfall(at_coords).map(|need| need.missing()),
+            None
+        );
+    }
+
+    /// The velocity block is longer than three windows, and a later frame follows.
+    #[test]
+    fn velocity_across_three_windows_matches_the_whole_file() {
+        let natoms = 4usize;
+        let mut text = String::from(
+            "user\n{\"con_spec_version\":2}\n10 10 10\n90 90 90\n\n\n1\n4\n1.0\nH\n\
+Coordinates of Component 1\n",
+        );
+        for id in 1..=natoms {
+            text.push_str(&format!("0 0 0 0 {id}\n"));
+        }
+        let block_at = text.len();
+        text.push_str("\nH\nVelocities of Component 1\n");
+        let label_end = text.len();
+        let num = format!("0.{}", "123456789".repeat(12));
+        for id in 1..=natoms {
+            text.push_str(&format!("{num} {num} {num} 0 {id}\n"));
+        }
+        let block_len = text.len() - block_at;
+        assert!(
+            block_len >= 3 * label_end,
+            "block {block_len} label_end {label_end}"
+        );
+        text.push_str(
+            "next\n{\"con_spec_version\":2}\n10 10 10\n90 90 90\n\n\n1\n1\n1.0\nH\n\
+Coordinates of Component 1\n3 0 0 0 9\n",
+        );
+        let bytes = text.into_bytes();
+        let want = frames_from_bytes(&bytes, Some(1)).expect("whole file");
+        assert_eq!(want.len(), 2);
+        assert!(want[0].has_velocities());
+        assert!(!want[1].has_velocities());
+        let got = read_window(&bytes, label_end);
+        assert_eq!(got, want);
+    }
+
+    struct ProbeRead<'a> {
+        data: &'a [u8],
+        reads: usize,
+        pulled: usize,
+    }
+
+    impl std::io::Read for ProbeRead<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            let n = buf.len().min(self.data.len());
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            self.pulled += n;
+            Ok(n)
+        }
+    }
+
+    fn legacy_header(natoms: usize) -> String {
+        format!(
+            "user\n{{\"con_spec_version\":2}}\n10 10 10\n90 90 90\n\n\n1\n{natoms}\n1.0\nH\n\
+Coordinates of Component 1\n"
+        )
+    }
+
+    /// A finished non-row that starts on the next window must not pull the
+    /// declared remainder. The newline count used to do that.
+    #[test]
+    fn bad_velocity_line_past_the_label_stops_within_one_window() {
+        for closer in ["{yyyyyyyyyyyyyyyy\n", "0.1 0.2\n", "nope\n", "STOP\n"] {
+            let natoms = 80usize;
+            let mut text = legacy_header(natoms);
+            for id in 1..=natoms {
+                text.push_str(&format!("0 0 0 0 {id}\n"));
+            }
+            text.push_str("\nH\nVelocities of Component 1\n");
+            let window = text.len();
+            text.push_str(closer);
+            while text.len() < window * 6 {
+                text.push_str("0.1 0.2 0.3 0 1\n");
+            }
+            let bytes = text.into_bytes();
+            let want = frames_from_bytes(&bytes, Some(1)).unwrap_err();
+            let mut src = ProbeRead {
+                data: &bytes,
+                reads: 0,
+                pulled: 0,
+            };
+            let got = stream_reader(&mut src, &[], bytes.len() as u64, window).unwrap_err();
+            assert_eq!(got.to_string(), want.to_string(), "{closer}");
+            assert!(
+                src.reads <= 2,
+                "{closer} reads {} pulled {}",
+                src.reads,
+                src.pulled
+            );
+            assert!(src.pulled <= window * 2, "{closer} pulled {}", src.pulled);
+        }
+    }
+
+    /// Frame equality cannot see a shortfall that was forced off.
+    /// A block several windows long is parsed in one pass after the label.
+    #[test]
+    fn long_velocity_block_is_parsed_once() {
+        let mut text = legacy_header(6);
+        for id in 1..=6 {
+            text.push_str(&format!("0 0 0 0 {id}\n"));
+        }
+        text.push_str("\nH\nVelocities of Component 1\n");
+        let window = text.len();
+        let mut row = String::from("0.1 0.2 0.3 0 1");
+        row.push_str(&" ".repeat(window - row.len() - 1));
+        row.push('\n');
+        assert_eq!(row.len(), window);
+        assert_eq!(row.split_ascii_whitespace().count(), 5);
+        for _ in 0..6 {
+            text.push_str(&row);
+        }
+        text.push_str(
+            "next\n{\"con_spec_version\":2}\n10 10 10\n90 90 90\n\n\n1\n1\n1.0\nH\n\
+Coordinates of Component 1\n3 0 0 0 9\n",
+        );
+        let bytes = text.into_bytes();
+        let want = frames_from_bytes(&bytes, Some(1)).expect("whole file");
+        assert!(want[0].has_velocities());
+        super::TAKE_COMPLETE_CALLS.with(|calls| calls.set(0));
+        let mut src = ProbeRead {
+            data: &bytes,
+            reads: 0,
+            pulled: 0,
+        };
+        let got = stream_reader(&mut src, &[], bytes.len() as u64, window).expect("stream");
+        let calls = super::TAKE_COMPLETE_CALLS.with(|calls| calls.get());
+        assert_eq!(got, want);
+        assert!(
+            calls <= 4,
+            "take_complete_frames calls {calls}, reads {}",
+            src.reads
+        );
     }
 }
 
