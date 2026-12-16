@@ -2133,9 +2133,35 @@ fn stream_reader(
         if *eof {
             return Ok(());
         }
+        // The read after a short one, or after `buf` already holds
+        // `file_len`, confirms EOF. Filling `window` first would zero
+        // that span, about 8 MiB, when the read returns nothing. One
+        // byte tells EOF from a longer file. A byte that arrives is
+        // kept, and the rest of the window follows it.
+        let mut primed = 0usize;
+        let mut prime = [0u8; 1];
+        let at_end =
+            window > 0 && (short_read.get() || (file_len > 0 && buf.len() as u64 >= file_len));
+        if at_end {
+            let n = reader.read(&mut prime).map_err(LoadError::Io)?;
+            if n == 0 {
+                *eof = true;
+                return Ok(());
+            }
+            primed = 1;
+        }
         let start = buf.len();
         buf.resize(start + window, 0);
-        let got = reader.read(&mut buf[start..]).map_err(LoadError::Io)?;
+        if primed == 1 {
+            buf[start] = prime[0];
+        }
+        let dest = start + primed;
+        let more = if dest < start + window {
+            reader.read(&mut buf[dest..]).map_err(LoadError::Io)?
+        } else {
+            0
+        };
+        let got = primed + more;
         buf.truncate(start + got);
         short_read.set(got < window);
         if got == 0 {
@@ -2166,8 +2192,9 @@ fn stream_reader(
             take_complete_frames(text, eof, line_base, frames.len() as u64)
         };
         // A short read may already be the whole file. One more read tells
-        // EOF from a prefix. A full window is not probed: a finished bad
-        // velocity row must not pull the rest of the file.
+        // EOF from a prefix. That read is the one-byte probe in `read_more`.
+        // A full window is not probed: a finished bad velocity row must not
+        // pull the rest of the file.
         let was_short = short_read.get();
         let taken = match taken {
             Err(err) if !eof && (was_short || (file_len > 0 && buf.len() as u64 >= file_len)) => {
@@ -3166,6 +3193,182 @@ Velocities of Component 1
         };
         let got = stream_reader(&mut src, &[], bytes.len() as u64, window).unwrap_err();
         assert_eq!(got.to_string(), want.to_string());
+    }
+
+    /// The EOF confirm must not zero-fill `window`. A file that ends on a
+    /// short velocity row takes that read, and it returns nothing.
+    #[test]
+    fn eof_confirm_reads_one_byte() {
+        let text = "\
+user
+{\"con_spec_version\":2}
+10 10 10
+90 90 90
+
+
+1
+2
+1.0
+H
+Coordinates of Component 1
+0 0 0 0 1
+1 0 0 0 2
+
+H
+Velocities of Component 1
+0 0 0 0 0
+";
+        let bytes = text.as_bytes();
+        let marker = b"Velocities of Component 1\n";
+        let window = bytes
+            .windows(marker.len())
+            .position(|chunk| chunk == marker)
+            .expect("label")
+            + marker.len();
+        assert!(window < bytes.len());
+        let want = frames_from_bytes(bytes, Some(1)).unwrap_err();
+        struct Watch<'a> {
+            data: &'a [u8],
+            calls: Vec<(usize, usize)>,
+        }
+        impl std::io::Read for Watch<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.data.is_empty() {
+                    self.calls.push((buf.len(), 0));
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.data.len());
+                buf[..n].copy_from_slice(&self.data[..n]);
+                self.data = &self.data[n..];
+                self.calls.push((buf.len(), n));
+                Ok(n)
+            }
+        }
+        let mut src = Watch {
+            data: bytes,
+            calls: Vec::new(),
+        };
+        let got = stream_reader(&mut src, &[], bytes.len() as u64, window).unwrap_err();
+        assert_eq!(got.to_string(), want.to_string());
+        assert!(
+            src.calls.iter().all(|&(asked, got)| got > 0 || asked == 1),
+            "window {window} calls {:?}",
+            src.calls
+        );
+
+        // The whole file filled one window, so that read was not short.
+        // The confirm still has to be one byte: `buf` already holds
+        // `file_len`.
+        let mut exact = Watch {
+            data: bytes,
+            calls: Vec::new(),
+        };
+        let got = stream_reader(&mut exact, &[], bytes.len() as u64, bytes.len()).unwrap_err();
+        assert_eq!(got.to_string(), want.to_string());
+        assert!(
+            exact
+                .calls
+                .iter()
+                .all(|&(asked, got)| got > 0 || asked == 1),
+            "exact calls {:?}",
+            exact.calls
+        );
+
+        // A finished frame ahead of the tail leaves `buf`, so `buf` never
+        // holds `file_len`. Only the short last read marks the confirm.
+        let lead = &text[..text.find("\nH\nVelocities").expect("blank")];
+        let drained = format!("{lead}{text}");
+        let bytes = drained.as_bytes();
+        let want = frames_from_bytes(bytes, Some(1)).unwrap_err();
+        assert!(want.to_string().contains("ended unexpectedly"), "{want}");
+        let window = bytes.len() - 5;
+        let mut src = Watch {
+            data: bytes,
+            calls: Vec::new(),
+        };
+        let got = stream_reader(&mut src, &[], bytes.len() as u64, window).unwrap_err();
+        assert_eq!(got.to_string(), want.to_string());
+        assert!(
+            src.calls.iter().all(|&(asked, got)| got > 0 || asked == 1),
+            "drained calls {:?}",
+            src.calls
+        );
+    }
+
+    /// A read can come back short before EOF. The next read then opens
+    /// with the one-byte probe, and the byte it gets belongs to the file.
+    #[test]
+    fn short_reads_keep_the_probed_byte() {
+        let bytes = include_bytes!("../resources/test/tiny_multi_cuh2.con").repeat(4);
+        let want = frames_from_bytes(&bytes, Some(1)).expect("whole file");
+        assert!(want.len() >= 4);
+        struct Chunked<'a> {
+            data: &'a [u8],
+            cap: usize,
+        }
+        impl std::io::Read for Chunked<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(self.data.len()).min(self.cap);
+                buf[..n].copy_from_slice(&self.data[..n]);
+                self.data = &self.data[n..];
+                Ok(n)
+            }
+        }
+        for (window, cap) in [(64, 23), (200, 7), (bytes.len(), 100)] {
+            let mut src = Chunked { data: &bytes, cap };
+            let got = stream_reader(&mut src, &[], bytes.len() as u64, window)
+                .unwrap_or_else(|err| panic!("window {window} cap {cap}: {err}"));
+            assert_eq!(got, want, "window {window} cap {cap}");
+        }
+    }
+
+    /// Deleting the `needs_more` hold in `take_complete_frames` stops on
+    /// the cut. The duplicate id is a hard error, and the velocity probe
+    /// still asks for the next window, so the hold must read it.
+    #[test]
+    fn need_more_hold_reads_the_next_window() {
+        let coords = "\
+user
+{\"con_spec_version\":2,\"ids_persistent\":true}
+10 10 10
+90 90 90
+
+
+1
+2
+1.0
+H
+Coordinates of Component 1
+0 0 0 0 1
+1 0 0 0 1
+";
+        let window = coords.len();
+        let mut text = coords.to_string();
+        text.push_str("\nH\nVelocities of Component 1\n0.1 0.2 0.3 0 1\n0.4 0.5 0.6 0 1\n");
+        text.push_str(&"x".repeat(window * 8));
+        let bytes = text.into_bytes();
+        let mut prefix = super::ConFrameIterator::from_bytes(coords.as_bytes());
+        prefix.mark_prefix();
+        let err = prefix.next().unwrap().unwrap_err();
+        assert_eq!(err.class_name(), "ValidationError");
+        assert!(prefix.needs_more(), "{err}");
+        let mut src = ProbeRead {
+            data: &bytes,
+            reads: 0,
+            pulled: 0,
+        };
+        let got = stream_reader(&mut src, &[], bytes.len() as u64, window).unwrap_err();
+        assert!(got.to_string().contains("ids_persistent"), "{got}");
+        assert!(
+            src.pulled > window,
+            "hold did not read the next window: pulled {} window {window}",
+            src.pulled
+        );
+        assert!(
+            src.pulled <= window * 3,
+            "hold pulled the gap: pulled {} window {window}",
+            src.pulled
+        );
     }
 }
 
