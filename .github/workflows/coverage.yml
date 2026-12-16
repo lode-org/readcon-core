@@ -86,8 +86,15 @@ jobs:
           READCON_COV_FEATURES: capi,parallel,chemfiles-from-sources,zstd,grammar,metatensor
         run: |
           unset RUSTC_WRAPPER || true
-          CAPNP_BIN="$(pixi r -e default bash -c 'dirname "$(command -v capnp)"')"
-          export PATH="${CAPNP_BIN}:${PATH}"
+          # The pixi env bin also contains conda cargo. Prepending that
+          # directory shadows rustup, so scripts/package-cxx.sh ignores
+          # RUSTUP_TOOLCHAIN=1.88.0 and the cxx wrap pin does not match.
+          # Expose capnp alone.
+          capnp_real="$(pixi r -e default bash -c 'command -v capnp')"
+          capnp_dir="${RUNNER_TEMP}/capnp-bin"
+          mkdir -p "${capnp_dir}"
+          ln -sfn "${capnp_real}" "${capnp_dir}/capnp"
+          export PATH="${capnp_dir}:${PATH}"
           bash scripts/run_coverage_rust.sh rust_codecov.json lcov.info
           test -s lcov.info
           test -s rust_codecov.json
