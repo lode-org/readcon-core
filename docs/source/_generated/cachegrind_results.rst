@@ -32,19 +32,19 @@
      - 31,251,514
      - 5-col str::parse (10k)
    * - ``write_100_frames``
-     - 20,835,369
+     - 20,836,569
      - buffer writer (10×)
    * - ``chemfiles_xyz_path``
-     - 7,641,116
+     - 7,641,020
      - XYZ path → ConFrame (50×)
    * - ``chemfiles_xyz_memory``
-     - 7,432,101
+     - 7,432,005
      - XYZ memory → ConFrame (50×)
    * - ``chemfiles_select_name_O``
-     - 6,473,183
+     - 6,473,155
      - selection ``name O`` (50×)
 
-Generated **2026-12-17T03:14:38Z** from commit ``9f06ed7``
+Generated **2026-12-17T11:50:41Z** from commit ``a6c2aeb``
 (Cargo features: ``chemfiles-from-sources,benchmark``). Metric: Valgrind Cachegrind **I refs**.
 Lower is better for the same scenario. Comparable across commits on the same CI image/Valgrind.
 
