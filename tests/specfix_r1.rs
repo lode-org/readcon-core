@@ -12,7 +12,7 @@
 //! non-integer stays `InvalidMetadataJson`.
 //! A `con_spec_minor` of 2^64 is `InvalidMetadataJson`.
 
-use readcon_core::iterators::ConFrameIterator;
+use readcon_core::iterators::{ConFrameIterator, frames_from_text_located};
 
 fn class_of(text: &str) -> String {
     match ConFrameIterator::new(text).next() {
@@ -197,4 +197,82 @@ Coordinates of Component 1
     let err = iter.next().unwrap().unwrap_err();
     assert_eq!(err.class_name(), "InvalidMetadataJson");
     assert_eq!(iter.error_line(&err), 2);
+}
+
+/// `1e20` is an exponent, not a decimal integer above an unsigned
+/// 64-bit value, so a missing version stays `MissingSpecVersion`.
+#[test]
+fn exponent_minor_without_a_version_is_missing_spec_version() {
+    assert_eq!(
+        class_of("user\n{\"con_spec_minor\":1e20}\n10 10 10\n"),
+        "MissingSpecVersion"
+    );
+}
+
+/// CON-error.6, CON-line2.22, CON-line2.3. Seed 1 case 2729.
+/// `con_spec_minor` does not fit in an unsigned 64-bit integer, and
+/// the object omits `con_spec_version`. The integer check is
+/// `InvalidMetadataJson` on line 2, before `MissingSpecVersion`.
+#[test]
+fn oversized_minor_precedes_a_missing_version() {
+    let text = "\
+gen
+{\"con_spsion\":3,\"con_spec_minor\":18446744073709551616,\"units\":{\"length\":\"angstrom\",\"energy\":\"eV\"}}
+10.0 10H0 10.0
+90.0 90.0 90.0
+
+
+1
+2
+1.0
+H
+Coordinates of Component 1
+0Coordinates of Component 10 0.0 0.0 0 0
+1.0 1.0 1.0 0 1
+";
+    let err = frames_from_text_located(text, Some(1)).unwrap_err();
+    assert_eq!(err.error.class_name(), "InvalidMetadataJson");
+    assert_eq!(err.line, 2);
+    assert_eq!(err.frame_index, 0);
+    assert!(
+        err.error
+            .to_string()
+            .contains("fits in an unsigned 64-bit integer"),
+        "{err:?}"
+    );
+}
+
+/// CON-error.6, CON-line2.19, CON-units.1. Seed 1 case 5.
+/// `lattice_vectors` holds `1e999`, and the units key is `units180`.
+/// The reserved non-finite number is `InvalidMetadataJson` on line 2,
+/// before `InvalidUnits`.
+#[test]
+fn non_finite_lattice_precedes_invalid_units() {
+    let text = "\
+gen
+{\"con_spec_version\":3,\"con_spec_minor\":1,\"units180\":{\"length\":\"angstrom\",\"energy\":\"eV\"},\"lattice_vectors\":[[10,0,0],[0,10,0],[0,0,1e999]]}
+10.0 10.0 10.0
+90.0 90.0 90.0
+
+
+1
+2
+1.0
+H
+Coordinates of Component 1
+0.0 0
+Pt
+Velocities of Component 1
+0 0 0 0 0
+0 0.0 0 0
+1.0 1.0 1.0 0 1
+";
+    let err = frames_from_text_located(text, Some(1)).unwrap_err();
+    assert_eq!(err.error.class_name(), "InvalidMetadataJson");
+    assert_eq!(err.line, 2);
+    assert_eq!(err.frame_index, 0);
+    assert!(
+        err.error.to_string().contains("number out of range"),
+        "{err:?}"
+    );
 }

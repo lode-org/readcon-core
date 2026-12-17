@@ -14,10 +14,10 @@ Specification
 -------------
 
 Version
-    4.0.4 (major 4, minor 0, patch 4)
+    4.0.5 (major 4, minor 0, patch 5)
 
 Date
-    2026-11-19
+    2026-12-16
 
 Status
     Stable
@@ -814,6 +814,9 @@ CON-error.4 \:\: MUST
 CON-error.5 \:\: MUST
     When one line can fail more than one check, the reader MUST report the class the clause for that line names. ``CON-error.4`` selects the lowest line. On a count line the count class of ``CON-count.10`` precedes the field-count class of ``CON-num.9``. On the angles line, the cell check of ``CON-cell.7`` is ``ValidationError``.
 
+CON-error.6 \:\: MUST
+    On line 2, a reader that stops at the first failure MUST report ``InvalidMetadataJson`` when the line is malformed JSON (``CON-line2.2``), when a reserved key that must hold a finite number has a JSON number that is not a finite binary64 (``CON-line2.19``), or when ``con_spec_version``, ``con_spec_minor``, or ``con_spec_patch`` is a decimal integer above an unsigned 64-bit value (``CON-line2.22``), and MUST apply those checks before ``MissingSpecVersion`` for an object that omits ``con_spec_version`` (``CON-line2.3``) and before ``InvalidUnits`` for a missing, mistyped, or wrong-dimension unit (``CON-units.1``, ``CON-units.16``). A negative token, an exponent, or a trailing ``.0`` on those version fields is not that decimal integer.
+
 .. _conformance:
 
 Conformance
@@ -864,6 +867,8 @@ Version chronology
     +---------+------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
     |   4.0.4 | 2026-11-19 | Case-sensitive unit symbols, the symbol spelling of the natural unit, and no consumer override of the velocity time. Column 5 may be omitted. ``units.velocity`` does not replace the assigned time.  |
     +---------+------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+    |   4.0.5 | 2026-12-16 | Line 2 reports ``InvalidMetadataJson`` before ``MissingSpecVersion`` and ``InvalidUnits`` for malformed JSON, a reserved non-finite binary64, or a version integer above an unsigned 64-bit value.    |
+    +---------+------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
 
 The major version moved from 3 to 4 because the meaning of ``units.time`` changed.
 
@@ -873,7 +878,7 @@ Version 3.1 defined the new meaning in ``CON-units.10`` of that text: from minor
 
 That change altered the meaning of an existing key inside one major, so it is not a minor revision (``CON-status.5``). Major 4 carries the version 3.1 meaning: ``units.time`` is authoritative for velocities. Every minor of major 3 carries the version 3.0 meaning: velocities are ``units.length`` per the natural time unit, and ``units.time`` MUST NOT be trusted. A reader of major 3 MUST NOT apply ``units.time`` and MUST NOT reject a velocities section for a missing ``units.time``.
 
-The specification identity is major.minor.patch (``CON-status.3``). Any change to normative text increases at least the patch (``CON-status.4``). This text is 4.0.4.
+The specification identity is major.minor.patch (``CON-status.3``). Any change to normative text increases at least the patch (``CON-status.4``). This text is 4.0.5.
 
 Version 3.1, dated 2026-10-11, is the last stable text before major 4. Every normative change since that text is one of the following, and each is carried by the version named with it.
 
@@ -932,6 +937,10 @@ Changes in 4.0.4:
 - A writer may omit column 5. When the column is present the ids are unique within the frame. When it is omitted the reader uses the 0-based position (``CON-id.3``, ``CON-id.9``).
 
 - ``units.velocity``, when present, equals length divided by the time the version assigns. It does not replace ``units.time``, and a major-3 label does not decide the quotient (``CON-units.21``).
+
+Changes in 4.0.5:
+
+- On line 2, malformed JSON, a reserved JSON number that is not a finite binary64, or a decimal integer above an unsigned 64-bit value on ``con_spec_version``, ``con_spec_minor``, or ``con_spec_patch`` is ``InvalidMetadataJson``, and that class comes before ``MissingSpecVersion`` and ``InvalidUnits`` (``CON-error.6``).
 
 Normative changes on 2026-10-11, by decision:
 
