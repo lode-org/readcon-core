@@ -6468,6 +6468,14 @@ fn read_compressed_phased(
     let t_open = std::time::Instant::now();
     let file = std::fs::read(path)?;
     let open_s = t_open.elapsed().as_secs_f64();
+    compressed_bytes_phased(&file, open_s, num_threads)
+}
+
+fn compressed_bytes_phased(
+    file: &[u8],
+    open_s: f64,
+    num_threads: Option<usize>,
+) -> Result<PhasedFrames, Box<dyn std::error::Error>> {
     let t_all = std::time::Instant::now();
     #[cfg(feature = "parallel")]
     let piped_threads = match num_threads {
@@ -6561,10 +6569,106 @@ fn path_is_compressed(path: &Path) -> bool {
     )
 }
 
+/// Phased read of a pipe or other non-file.
+///
+/// The path is opened once. The probe is filled until four bytes or end
+/// of file, and those bytes stay in front of the rest of that handle.
+/// One `read` is not enough: a pipe can return the bytes already queued.
+/// A plain input with fewer than two threads uses the window reader.
+/// Two or more threads, and any compressed input, read the chained bytes
+/// into one buffer.
+fn read_phased_nonfile(
+    path: &Path,
+    num_threads: Option<usize>,
+) -> Result<PhasedFrames, Box<dyn std::error::Error>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    // gzip needs 2 magic bytes and zstd needs 4. A pipe read returns only
+    // what is queued, so fill the probe until four bytes or end of file.
+    let mut magic = Vec::with_capacity(4);
+    (&file).take(4).read_to_end(&mut magic)?;
+    let compression = crate::compression::detect_compression(&magic);
+    if !matches!(compression, crate::compression::Compression::None) {
+        let t_open = std::time::Instant::now();
+        let mut bytes = magic;
+        file.read_to_end(&mut bytes)?;
+        let open_s = t_open.elapsed().as_secs_f64();
+        return compressed_bytes_phased(&bytes, open_s, num_threads);
+    }
+    if !matches!(num_threads, Some(count) if count >= 2) {
+        let t_all = std::time::Instant::now();
+        // A pipe has no file length. Zero keeps the window reader from
+        // treating a reported length of 0 as a known end, and from
+        // slurping. `stream_frames` passes the same length.
+        let frames = stream_reader(&mut file, &magic, 0, 8 << 20).map_err(public_load_error)?;
+        let elapsed = t_all.elapsed().as_secs_f64();
+        let n_frames = frames.len() as u64;
+        return Ok(PhasedFrames {
+            frames,
+            n_bytes: 0,
+            chunk_s: vec![elapsed],
+            scan_kind: SCAN_SERIAL,
+            worker_minflt: Vec::new(),
+            share_frames: vec![n_frames],
+            share_bytes: Vec::new(),
+            phases: ReadPhaseTimes {
+                worker_parse_s: elapsed,
+                worker_sum_s: elapsed,
+                worker_max_s: elapsed,
+                ..ReadPhaseTimes::default()
+            },
+            #[cfg(feature = "parallel")]
+            pool: None,
+        });
+    }
+    let t_open = std::time::Instant::now();
+    let mut bytes = magic;
+    file.read_to_end(&mut bytes)?;
+    let open_mmap_s = t_open.elapsed().as_secs_f64();
+    let n_bytes = bytes.len();
+    let phased = frames_from_bytes_phased_located(&bytes, num_threads)?;
+    let parse_minflt = phased.worker_minflt.iter().sum();
+    Ok(PhasedFrames {
+        frames: phased.frames,
+        n_bytes,
+        chunk_s: phased.chunk_s,
+        scan_kind: phased.scan_kind,
+        worker_minflt: phased.worker_minflt,
+        share_frames: phased.share_frames,
+        share_bytes: phased.share_bytes,
+        phases: ReadPhaseTimes {
+            open_mmap_s,
+            pool_s: phased.pool_s,
+            pool_join_s: phased.pool_join_s,
+            scan_s: phased.scan_s,
+            slot_alloc_s: phased.slot_alloc_s,
+            worker_parse_s: phased.worker_parse_s,
+            finish_s: phased.finish_s,
+            worker_sum_s: phased.worker_sum_s,
+            worker_max_s: phased.worker_max_s,
+            scan_minflt: phased.scan_minflt,
+            parse_minflt,
+            llc_misses: phased.llc_misses,
+            numa_remote: phased.numa_remote,
+            ..ReadPhaseTimes::default()
+        },
+        #[cfg(feature = "parallel")]
+        pool: phased.pool,
+    })
+}
+
 pub fn read_all_frames_phased(
     path: &Path,
     num_threads: Option<usize>,
 ) -> Result<PhasedFrames, Box<dyn std::error::Error>> {
+    // A named pipe or other non-file cannot be opened twice. Probing
+    // for compression and then opening the path again drops the first
+    // four bytes. Keep them on this handle.
+    if let Ok(meta) = std::fs::metadata(path) {
+        if !meta.is_file() {
+            return read_phased_nonfile(path, num_threads);
+        }
+    }
     if path_is_compressed(path) {
         return read_compressed_phased(path, num_threads);
     }
@@ -8457,5 +8561,302 @@ Coordinates of Component 1
         assert!(frames_from_bytes(bad.as_bytes(), Some(1)).is_err());
         assert!(frames_from_bytes_phased(bad.as_bytes(), Some(1)).is_err());
         assert_eq!(crate::units::cached_unit_table_addr(), addr);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod nonfile_phased {
+    use super::{frames_from_bytes, read_all_frames_phased};
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    fn plain_fixture() -> Vec<u8> {
+        std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/test/tiny_cuh2.con"))
+            .expect("fixture")
+    }
+
+    fn make_fifo(dir: &Path, name: &str) -> std::path::PathBuf {
+        let path = dir.join(name);
+        let mut raw = path.as_os_str().as_bytes().to_vec();
+        raw.push(0);
+        // SAFETY: `raw` is a NUL-terminated path. `mkfifo` only creates that node.
+        let rc = unsafe { libc::mkfifo(raw.as_ptr().cast(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo: {}", std::io::Error::last_os_error());
+        path
+    }
+
+    /// Write `first`, wait `pause`, then write `rest`.
+    ///
+    /// A pipe returns only the bytes queued at the moment of a `read`.
+    /// The pause leaves the first chunk alone so a one-shot probe can see
+    /// a short count.
+    fn write_paused(
+        path: &std::path::Path,
+        first: Vec<u8>,
+        rest: Vec<u8>,
+        pause: std::time::Duration,
+    ) -> std::thread::JoinHandle<std::io::Result<()>> {
+        let path = path.to_path_buf();
+        std::thread::spawn(move || {
+            let mut out = std::fs::File::create(&path)?;
+            #[cfg(target_os = "linux")]
+            {
+                // SAFETY: `out` is the write end of this fifo. The call only
+                // changes that pipe's capacity.
+                let rc = unsafe { libc::fcntl(out.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
+                if rc < 4096 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            out.write_all(&first)?;
+            if !rest.is_empty() {
+                std::thread::sleep(pause);
+                out.write_all(&rest)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn read_fifo(
+        dir: &Path,
+        name: &str,
+        bytes: &[u8],
+        threads: Option<usize>,
+    ) -> Vec<crate::types::ConFrame> {
+        let path = dir.join(name);
+        let mut raw = path.as_os_str().as_bytes().to_vec();
+        raw.push(0);
+        // SAFETY: `raw` is a NUL-terminated path. `mkfifo` only creates that node.
+        let rc = unsafe { libc::mkfifo(raw.as_ptr().cast(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo: {}", std::io::Error::last_os_error());
+        let path_w = path.clone();
+        let payload = bytes.to_vec();
+        let writer = std::thread::spawn(move || {
+            let mut out = std::fs::File::create(&path_w).expect("open fifo for write");
+            // A payload that fits in the pipe can be written and closed
+            // before a second open. Bytes still buffered are discarded, and
+            // that open waits forever. Shrink the pipe so the write blocks
+            // with the unread tail still available.
+            #[cfg(target_os = "linux")]
+            {
+                // SAFETY: `out` is the write end of this fifo. The call only
+                // changes that pipe's capacity.
+                let rc = unsafe { libc::fcntl(out.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
+                assert!(
+                    rc >= 4096,
+                    "F_SETPIPE_SZ: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            out.write_all(&payload).expect("write fifo");
+        });
+        let phased = read_all_frames_phased(&path, threads).expect("phased fifo");
+        writer.join().expect("writer thread");
+        phased.frames
+    }
+
+    /// A named pipe is not opened twice. The four probe bytes stay in the
+    /// frame, for a plain stream and for gzip.
+    #[test]
+    fn phased_fifo_keeps_the_probed_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = plain_fixture();
+        let mut many = Vec::new();
+        for _ in 0..32 {
+            many.extend_from_slice(&plain);
+        }
+        assert!(many.len() > 8192, "payload {}", many.len());
+        let want = frames_from_bytes(&many, Some(1)).expect("plain");
+        assert!(
+            want[0].header.prebox_header.user.starts_with("Rand"),
+            "fixture user line"
+        );
+        assert_eq!(want.len(), 32);
+        for (name, threads) in [("plain-none", None), ("plain-two", Some(2))] {
+            let got = read_fifo(dir.path(), name, &many, threads);
+            assert_eq!(
+                got[0].header.prebox_header.user, want[0].header.prebox_header.user,
+                "{name} dropped the probed bytes"
+            );
+            assert_eq!(got.len(), want.len(), "{name}");
+            assert_eq!(got, want, "{name}");
+        }
+
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+        gzip.write_all(&many).unwrap();
+        let gzip = gzip.finish().unwrap();
+        assert_eq!(&gzip[..2], b"\x1f\x8b");
+        assert!(gzip.len() > 8192, "gzip {}", gzip.len());
+        let got = read_fifo(dir.path(), "gzip-none", &gzip, None);
+        assert_eq!(got, want, "gzip fifo");
+
+        let regular = dir.path().join("regular.con");
+        std::fs::write(&regular, &plain).unwrap();
+        let one = frames_from_bytes(&plain, Some(1)).expect("one");
+        let got = read_all_frames_phased(&regular, None).expect("regular");
+        assert_eq!(got.frames, one);
+    }
+
+    /// The first gzip byte is queued alone. The probe waits for the rest.
+    #[test]
+    fn phased_fifo_gzip_split_magic_matches_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = plain_fixture();
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+        gzip.write_all(&plain).unwrap();
+        let gzip = gzip.finish().unwrap();
+        assert_eq!(&gzip[..2], b"\x1f\x8b");
+        let want = frames_from_bytes(&plain, Some(1)).expect("plain");
+        let pause = std::time::Duration::from_millis(200);
+        for (name, threads) in [("gz-none", None), ("gz-one", Some(1)), ("gz-two", Some(2))] {
+            let path = make_fifo(dir.path(), name);
+            let writer = write_paused(&path, gzip[..1].to_vec(), gzip[1..].to_vec(), pause);
+            let got = read_all_frames_phased(&path, threads);
+            let wrote = writer.join().expect("writer thread");
+            let got = got.unwrap_or_else(|err| panic!("{name}: {err}"));
+            wrote.unwrap_or_else(|err| panic!("{name} writer: {err}"));
+            assert_eq!(got.frames, want, "{name}");
+        }
+    }
+
+    /// Three zstd magic bytes are not a frame yet. The fourth arrives later.
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn phased_fifo_zstd_split_magic_matches_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = plain_fixture();
+        let compressed = zstd::stream::encode_all(plain.as_slice(), 3).expect("zstd");
+        assert!(compressed.len() > 4, "zstd {}", compressed.len());
+        assert_eq!(&compressed[..4], &[0x28, 0xb5, 0x2f, 0xfd]);
+        let want = frames_from_bytes(&plain, Some(1)).expect("plain");
+        let pause = std::time::Duration::from_millis(200);
+        for (name, threads) in [
+            ("zst-none", None),
+            ("zst-one", Some(1)),
+            ("zst-two", Some(2)),
+        ] {
+            let path = make_fifo(dir.path(), name);
+            let writer = write_paused(
+                &path,
+                compressed[..3].to_vec(),
+                compressed[3..].to_vec(),
+                pause,
+            );
+            let got = read_all_frames_phased(&path, threads);
+            let wrote = writer.join().expect("writer thread");
+            let got = got.unwrap_or_else(|err| panic!("{name}: {err}"));
+            wrote.unwrap_or_else(|err| panic!("{name} writer: {err}"));
+            assert_eq!(got.frames, want, "{name}");
+        }
+    }
+
+    /// A short zstd magic plus junk is the same error as that regular file.
+    #[test]
+    fn phased_fifo_zstd_junk_split_matches_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut junk = vec![0x28, 0xb5, 0x2f, 0xfd];
+        junk.extend(std::iter::repeat_n(0x11, 64));
+        let pause = std::time::Duration::from_millis(200);
+        for (name, threads) in [("junk-none", None), ("junk-two", Some(2))] {
+            let path = make_fifo(dir.path(), name);
+            let writer = write_paused(&path, junk[..3].to_vec(), junk[3..].to_vec(), pause);
+            let fifo = read_all_frames_phased(&path, threads);
+            let _wrote = writer.join().expect("writer thread");
+            let regular = dir.path().join(format!("{name}.bin"));
+            std::fs::write(&regular, &junk).unwrap();
+            let file_err = match read_all_frames_phased(&regular, threads) {
+                Err(err) => err.to_string(),
+                Ok(_) => panic!("{name}: regular junk parsed"),
+            };
+            let fifo_err = match fifo {
+                Err(err) => err.to_string(),
+                Ok(_) => panic!("{name}: junk pipe parsed"),
+            };
+            assert_eq!(fifo_err, file_err, "{name}");
+            assert!(
+                !fifo_err.contains("utf-8") && !fifo_err.contains("UTF-8"),
+                "{fifo_err}"
+            );
+        }
+    }
+
+    /// Fewer than two threads stay on the window reader. Two threads slurp.
+    ///
+    /// Swapping that condition reports the other byte count.
+    #[test]
+    fn phased_fifo_thread_branch_sets_the_byte_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = plain_fixture();
+        let cases = [
+            ("branch-none", None, 0usize),
+            ("branch-one", Some(1), 0),
+            ("branch-two", Some(2), plain.len()),
+        ];
+        for (name, threads, n_bytes) in cases {
+            let path = make_fifo(dir.path(), name);
+            let writer = write_paused(&path, plain.clone(), Vec::new(), std::time::Duration::ZERO);
+            let got = read_all_frames_phased(&path, threads)
+                .unwrap_or_else(|err| panic!("{name}: {err}"));
+            writer
+                .join()
+                .expect("writer thread")
+                .unwrap_or_else(|err| panic!("{name} writer: {err}"));
+            assert_eq!(got.frames.len(), 1, "{name}");
+            assert_eq!(got.n_bytes, n_bytes, "{name}");
+        }
+    }
+
+    /// The serial pipe passes length 0 into the window reader.
+    ///
+    /// Length 1 slurps a still-open header. The window path stops once the
+    /// open token cannot become a number, and the writer's tail sees a
+    /// broken pipe. Two or more threads slurp as well.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn serial_pipe_stops_on_a_doomed_open_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = make_fifo(dir.path(), "doomed");
+        let mut prefix = b"user\n{\"con_spec_version\":2}\n".to_vec();
+        prefix.extend(std::iter::repeat_n(b'Q', 200));
+        let tail = vec![b'Q'; 256 * 1024];
+        let path_w = path.clone();
+        let writer = std::thread::spawn(move || {
+            let mut out = std::fs::File::create(&path_w).expect("open fifo for write");
+            // SAFETY: `out` is the write end of this fifo. The call only
+            // changes that pipe's capacity. One later read cannot hold the tail.
+            let rc = unsafe { libc::fcntl(out.as_raw_fd(), libc::F_SETPIPE_SZ, 65536) };
+            assert!(
+                rc >= 65536,
+                "F_SETPIPE_SZ: {}",
+                std::io::Error::last_os_error()
+            );
+            out.write_all(&prefix).expect("prefix");
+            let start = std::time::Instant::now();
+            loop {
+                let mut avail: libc::c_int = 0;
+                // SAFETY: `out` is open. `FIONREAD` stores how many bytes are queued.
+                let rc = unsafe { libc::ioctl(out.as_raw_fd(), libc::FIONREAD, &mut avail) };
+                assert_eq!(rc, 0, "FIONREAD: {}", std::io::Error::last_os_error());
+                if avail == 0 {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(5),
+                    "reader left the prefix queued"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            out.write_all(&tail)
+        });
+        let err = match read_all_frames_phased(&path, None) {
+            Err(err) => err,
+            Ok(_) => panic!("doomed pipe parsed"),
+        };
+        let wrote = writer.join().expect("writer thread");
+        assert!(err.to_string().contains("invalid float"), "{err}");
+        let wrote = wrote.expect_err("tail should be unread");
+        assert_eq!(wrote.kind(), std::io::ErrorKind::BrokenPipe, "{wrote}");
     }
 }
