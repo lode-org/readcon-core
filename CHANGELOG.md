@@ -5,6 +5,70 @@ All notable changes to this project will be documented in this file. See [conven
 
 <!-- towncrier release notes start -->
 
+## v0.27.1 - 2026-12-17
+
+### Bugfixes
+
+- Reading one field of an `AtomView` copies that field. It no longer
+  builds a snapshot of the symbol and every other column.
+
+  An `Atom` field other than the coordinates is the class field
+  getter when the global interpreter lock is held. `x`, `y`, and `z`
+  still read the live buffer. A free-threaded build waits for a
+  writer. A store through `Atom`, the view, or `xyz` is what the
+  next read returns.
+- The Coverage job puts only `capnp` from the pixi environment on `PATH`.
+  Conda `cargo` no longer hides rustup, so the cxx archive is packaged
+  with toolchain `1.88.0` and matches the recorded wrap pin.
+- When `read_all_frames_phased` opens a named pipe, it fills the
+  probe until four bytes or end of file and keeps those bytes on
+  that handle.
+
+  A plain pipe with fewer than two threads goes through the window
+  reader. The probed bytes are the prefix and the length passed down
+  is zero, matching `stream_frames` for a plain pipe. Two or more
+  threads read the chained bytes into one buffer. A gzip or zstd
+  pipe on this path uses that buffer with `compressed_bytes_phased`.
+
+  A plain file from one byte through 128 MiB is opened three times
+  with `O_RDONLY` on the serial path. `Some(2)` opens that file
+  twice. A broken symlink is opened twice, and both opens return
+  `ENOENT`.
+- When `read_all_frames` holds the rest of a plain CON file over 128 MiB
+  in one buffer, such as one frame that runs to EOF, it confirms EOF with
+  a one-byte read. It no longer zero-fills another 8 MiB window for a
+  read that returns nothing, and peak memory is about 4 MB lower.
+- When `read_all_frames` reads a plain CON file over 128 MiB in windows,
+  a box-length or angle token that cannot become a number now stops the
+  read in the window that holds it.
+  It no longer reads a long run of data after that token.
+  An unfinished token of 256 bytes or more is reported by its shortest
+  leading part that cannot become a number, not by the whole run.
+- `ConFrameReader` and `readcon.iter_con(path, stream=True)` report
+  `IncompleteFrame` for a short legacy tail at EOF when the input ends
+  exactly where a read stops, as `ConFrameIterator::from_bytes` does.
+  They reported `InvalidNumberFormat` before.
+- `stream_reader` reads the next window when an unfinished box or
+  angle line ends in a carriage return. That byte may start a CRLF
+  pair. The read is one whole window, the same read used for any
+  other unfinished line. A carriage return earlier in the line
+  leaves the decision in place. A closed token stops in the window
+  that holds it. An open token of 256 bytes stops once its leading
+  bytes are already illegal, and the error names that short head.
+  A run of carriage returns is read by whole windows. When the next
+  window finishes the line, the error matches
+  `frames_from_bytes_located`.
+
+  `read_all_frames` uses that reader for an empty file, a plain
+  pipe, and a plain file over 128 MiB. A gzip or zstd pipe is
+  opened again after the four-byte probe. The serial
+  `read_all_frames_phased` path uses the reader for a plain pipe
+  under two threads.
+
+  A plain file from one byte through 128 MiB stays on the
+  whole-file reader. A compressed file is still loaded whole.
+
+
 ## v0.27.0 - 2026-12-16
 
 ### Bugfixes
@@ -2143,6 +2207,7 @@ All notable changes to this project will be documented in this file. See [conven
 - (**version**) v0.1.0 - (fd6972a) - *HaoZeke*
 
 <!-- [[[cog exec(open("scripts/cog_inline.py").read()); emit_changelog_links(cog)]]] -->
+[v0.27.1]: https://github.com/lode-org/readcon-core/compare/v0.27.0...v0.27.1
 [v0.27.0]: https://github.com/lode-org/readcon-core/compare/v0.26.1...v0.27.0
 [v0.26.1]: https://github.com/lode-org/readcon-core/compare/v0.26.0...v0.26.1
 [v0.26.0]: https://github.com/lode-org/readcon-core/compare/v0.25.1...v0.26.0
