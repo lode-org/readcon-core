@@ -2337,6 +2337,16 @@ fn stream_reader(
             (parsed, consumed, held, shortfall)
         };
         if consumed == 0 && !eof {
+            // A carriage return at the end of the buffer may begin a
+            // CRLF pair. Read the next whole window, then decide.
+            // A carriage return earlier in the line leaves that
+            // decision here: a closed token stops in this window, and
+            // an open token of 256 bytes stops once its leading bytes
+            // are already illegal.
+            if buf[end..].ends_with(b"\r") {
+                read_more(&mut buf, &mut eof)?;
+                continue;
+            }
             // The window holds the start of one frame and nothing else.
             // Parsing again after every 8 MiB rereads that prefix. Pull
             // the rest of a single oversized frame, then parse it once.
@@ -2490,7 +2500,7 @@ fn take_complete_frames(
 
 #[cfg(test)]
 mod window_cut_tests {
-    use super::{frames_from_bytes, stream_reader};
+    use super::{LoadError, frames_from_bytes, frames_from_bytes_located, stream_reader};
     use std::io::Cursor;
 
     fn with_velocities() -> Vec<u8> {
@@ -3278,6 +3288,540 @@ Coordinates of Component 1
         );
         let want = frames_from_bytes(&salvage, Some(1)).expect("salvage");
         assert_eq!(read_window(&salvage, 7), want);
+    }
+
+    /// A carriage return followed by a line feed finishes a header line.
+    /// A bad cell stops without the rest of the file. When the line feed is
+    /// already in the window, that is one read. A window that ends on the
+    /// carriage return reads the next window.
+    #[test]
+    fn crlf_bad_header_stops_in_the_first_window() {
+        let heads: &[(&[u8], &str)] = &[
+            (b"user\r\n{\"con_spec_version\":2}\r\nbad bad bad\r", "box"),
+            (
+                b"user\r\n{\"con_spec_version\":2}\r\n10 10 nope\r",
+                "box nope",
+            ),
+            (
+                b"user\r\n{\"con_spec_version\":2}\r\n10 10 10\r\n90 90 nope\r",
+                "angles",
+            ),
+        ];
+        for (head, label) in heads {
+            let window = head.len();
+            let mut bytes = head.to_vec();
+            bytes.push(b'\n');
+            bytes.extend(std::iter::repeat_n(b'Q', 1 << 20));
+            let want = frames_from_bytes(&bytes, Some(1)).unwrap_err();
+            for file_len in [bytes.len() as u64, 0] {
+                let mut src = ProbeRead {
+                    data: &bytes,
+                    reads: 0,
+                    pulled: 0,
+                };
+                let got = stream_reader(&mut src, &[], file_len, window).unwrap_err();
+                assert_eq!(
+                    got.to_string(),
+                    want.to_string(),
+                    "{label} file_len {file_len}"
+                );
+                assert_eq!(
+                    src.reads, 2,
+                    "{label} file_len {file_len} reads {}",
+                    src.reads
+                );
+                assert_eq!(
+                    src.pulled,
+                    window * 2,
+                    "{label} file_len {file_len} pulled {}",
+                    src.pulled
+                );
+            }
+
+            let mut with_lf = head.to_vec();
+            with_lf.push(b'\n');
+            let held = with_lf.len();
+            with_lf.extend(std::iter::repeat_n(b'Q', 1 << 20));
+            for file_len in [with_lf.len() as u64, 0] {
+                let mut src = ProbeRead {
+                    data: &with_lf,
+                    reads: 0,
+                    pulled: 0,
+                };
+                let got = stream_reader(&mut src, &[], file_len, held).unwrap_err();
+                assert_eq!(
+                    got.to_string(),
+                    want.to_string(),
+                    "{label} with line feed file_len {file_len}"
+                );
+                assert_eq!(src.reads, 1, "{label} with line feed file_len {file_len}");
+                assert_eq!(
+                    src.pulled, held,
+                    "{label} with line feed file_len {file_len}"
+                );
+            }
+        }
+
+        let valid = b"user\r\n{\"con_spec_version\":2}\r\n10 10 10\r\n90 90 90\r\n\r\n\r\n1\r\n1\r\n1.0\r\nH\r\nCoordinates of Component 1\r\n0 0 0 0 1\r\n";
+        let want = frames_from_bytes(valid, Some(1)).expect("valid crlf");
+        for marker in [b"10 10 10\r".as_slice(), b"90 90 90\r".as_slice()] {
+            let window = valid
+                .windows(marker.len())
+                .position(|chunk| chunk == marker)
+                .expect("marker")
+                + marker.len();
+            assert_eq!(valid[window - 1], b'\r');
+            assert_eq!(read_window(valid, window), want, "window {window}");
+        }
+    }
+
+    fn header_cell(cell: &[u8]) -> Vec<u8> {
+        let mut bytes = b"user\n{\"con_spec_version\":2}\n".to_vec();
+        bytes.extend_from_slice(cell);
+        bytes
+    }
+
+    /// Class, line, and message of a windowed read against the whole buffer.
+    fn window_error_matches(bytes: &[u8], window: usize, file_len: u64) -> Result<(), String> {
+        let want = match frames_from_bytes_located(bytes, Some(1)) {
+            Err(err) => err,
+            Ok(_) => return Err(format!("window {window}: whole file parsed")),
+        };
+        let mut src = ProbeRead {
+            data: bytes,
+            reads: 0,
+            pulled: 0,
+        };
+        let got = match stream_reader(&mut src, &[], file_len, window) {
+            Err(LoadError::Parse(err)) => err,
+            Err(err) => return Err(format!("window {window}: {err}")),
+            Ok(_) => return Err(format!("window {window}: stream parsed")),
+        };
+        if got.error.class_name() != want.error.class_name()
+            || got.line != want.line
+            || got.frame_index != want.frame_index
+            || got.to_string() != want.to_string()
+        {
+            return Err(format!(
+                "window {window} file_len {file_len}: stream {} line {} frame {} {:?} vs whole {} line {} frame {} {:?}",
+                got.error.class_name(),
+                got.line,
+                got.frame_index,
+                got.to_string(),
+                want.error.class_name(),
+                want.line,
+                want.frame_index,
+                want.to_string()
+            ));
+        }
+        Ok(())
+    }
+
+    /// A CR inside a token is not a line end. The window reader must report
+    /// the same error as the whole buffer, including a window that ends on
+    /// that CR and a window of 8 MiB that ends on it.
+    #[test]
+    fn interior_cr_matches_the_whole_file() {
+        let mut missed = Vec::new();
+        for cell in [b"10 10\r10".as_slice(), b"10 10 nan\rX".as_slice()] {
+            let bytes = header_cell(cell);
+            let on_cr = bytes.iter().position(|byte| *byte == b'\r').unwrap() + 1;
+            assert_eq!(bytes[on_cr - 1], b'\r');
+            for file_len in [bytes.len() as u64, 0] {
+                for window in 1..=bytes.len() {
+                    if let Err(err) = window_error_matches(&bytes, window, file_len) {
+                        missed.push(format!("{} {err}", String::from_utf8_lossy(cell)));
+                    }
+                }
+            }
+        }
+
+        let cr_at = (8 << 20) - 1;
+        let mut wide = vec![b' '; cr_at + 1 + 3 + 64];
+        let head = b"user\n{\"con_spec_version\":2}\n10 10";
+        wide[..head.len()].copy_from_slice(head);
+        wide[cr_at] = b'\r';
+        wide[cr_at + 1] = b'1';
+        wide[cr_at + 2] = b'0';
+        wide[cr_at + 3] = b'\n';
+        for byte in &mut wide[cr_at + 4..] {
+            *byte = b'Q';
+        }
+        assert_eq!(wide[cr_at], b'\r');
+        if let Err(err) = window_error_matches(&wide, 8 << 20, 0) {
+            missed.push(format!("wide {err}"));
+        }
+        assert!(missed.is_empty(), "{}", missed.join("\n"));
+    }
+
+    /// A window that ends on CR, then a long CR run, then a token.
+    /// The stream error must name the whole token. Growth is whole
+    /// windows: seven reads at window 64, three at 8 MiB.
+    ///
+    /// A pad after the newline stays unread. Dropping the trailing-CR
+    /// read slurps that pad when the length is known.
+    #[test]
+    fn long_cr_run_matches_the_located_reader() {
+        let box_head = b"user\n{\"con_spec_version\":2}\n10 10 ";
+        let angle_head = b"user\n{\"con_spec_version\":2}\n10 10 10\n90 90 ";
+        let mut missed = Vec::new();
+        for (label, head, window, extra, tail, reads_at) in [
+            (
+                "box-small-x",
+                box_head.as_slice(),
+                64usize,
+                300usize,
+                b"X\nQ".as_slice(),
+                7usize,
+            ),
+            ("box-small-10", box_head, 64, 300, b"10\nQ", 7),
+            ("angles-small-x", angle_head, 64, 300, b"X\nQ", 7),
+            ("box-wide-x", box_head, 8 << 20, 300, b"X\nQ", 3),
+        ] {
+            let bytes = cr_run_bytes(head, window, extra, tail);
+            assert_eq!(bytes[window - 1], b'\r', "{label}");
+            for file_len in [bytes.len() as u64, 0] {
+                let mut src = ProbeRead {
+                    data: &bytes,
+                    reads: 0,
+                    pulled: 0,
+                };
+                let got = match stream_reader(&mut src, &[], file_len, window) {
+                    Err(LoadError::Parse(err)) => err,
+                    Err(err) => {
+                        missed.push(format!("{label} file_len {file_len}: {err}"));
+                        continue;
+                    }
+                    Ok(_) => {
+                        missed.push(format!("{label} file_len {file_len}: stream parsed"));
+                        continue;
+                    }
+                };
+                let want = match frames_from_bytes_located(&bytes, Some(1)) {
+                    Err(err) => err,
+                    Ok(_) => {
+                        missed.push(format!("{label} file_len {file_len}: whole file parsed"));
+                        continue;
+                    }
+                };
+                if got.error.class_name() != want.error.class_name()
+                    || got.line != want.line
+                    || got.frame_index != want.frame_index
+                    || got.to_string() != want.to_string()
+                {
+                    missed.push(format!(
+                        "{label} file_len {file_len} reads {} pulled {}: stream {} line {} {:?} vs whole {} line {} {:?}",
+                        src.reads,
+                        src.pulled,
+                        got.error.class_name(),
+                        got.line,
+                        got.to_string(),
+                        want.error.class_name(),
+                        want.line,
+                        want.to_string()
+                    ));
+                }
+                if src.reads != reads_at || src.pulled != bytes.len() {
+                    missed.push(format!(
+                        "{label} file_len {file_len} reads {} pulled {} want reads {reads_at} pulled {}",
+                        src.reads,
+                        src.pulled,
+                        bytes.len()
+                    ));
+                }
+            }
+        }
+        let mut pad = b"X\n".to_vec();
+        pad.extend(std::iter::repeat_n(b'Q', 64 * 40));
+        let padded = cr_run_bytes(box_head, 64, 300, &pad);
+        assert!(padded.len() > 384, "pad {}", padded.len());
+        for file_len in [padded.len() as u64, 0] {
+            let mut src = ProbeRead {
+                data: &padded,
+                reads: 0,
+                pulled: 0,
+            };
+            let got = match stream_reader(&mut src, &[], file_len, 64) {
+                Err(LoadError::Parse(err)) => err,
+                Err(err) => {
+                    missed.push(format!("pad file_len {file_len}: {err}"));
+                    continue;
+                }
+                Ok(_) => {
+                    missed.push(format!("pad file_len {file_len}: stream parsed"));
+                    continue;
+                }
+            };
+            let want = match frames_from_bytes_located(&padded, Some(1)) {
+                Err(err) => err,
+                Ok(_) => {
+                    missed.push(format!("pad file_len {file_len}: whole file parsed"));
+                    continue;
+                }
+            };
+            if got.to_string() != want.to_string()
+                || got.line != want.line
+                || got.frame_index != want.frame_index
+                || src.reads != 6
+                || src.pulled != 384
+            {
+                missed.push(format!(
+                    "pad file_len {file_len} reads {} pulled {} line {} {:?} vs line {} {:?}",
+                    src.reads,
+                    src.pulled,
+                    got.line,
+                    got.to_string(),
+                    want.line,
+                    want.to_string()
+                ));
+            }
+        }
+        assert!(missed.is_empty(), "{}", missed.join("\n"));
+    }
+
+    fn cr_run_bytes(head: &[u8], window: usize, extra: usize, tail: &[u8]) -> Vec<u8> {
+        assert!(window > head.len());
+        let mut bytes = vec![b' '; window];
+        bytes[..head.len()].copy_from_slice(head);
+        bytes[window - 1] = b'\r';
+        bytes.extend(std::iter::repeat_n(b'\r', extra));
+        bytes.extend_from_slice(tail);
+        bytes
+    }
+
+    /// Every window of a valid file whose newlines are CRLF agrees with
+    /// the whole-buffer parse. Length zero uses the same reader.
+    ///
+    /// A trailing CR is still open. A bad box whose window ends on CR
+    /// reads one more window and then stops, including when the length
+    /// is known.
+    #[test]
+    fn crlf_file_agrees_at_every_byte() {
+        let complete = b"user\n{\"con_spec_version\":2}\n";
+        for partial in [
+            b"10 10\r".as_slice(),
+            b"10 10 nope\r".as_slice(),
+            b"10 10 nope \r".as_slice(),
+            b"bad bad bad\r".as_slice(),
+        ] {
+            assert!(
+                super::decided_header_error(complete, partial).is_none(),
+                "{}",
+                String::from_utf8_lossy(partial)
+            );
+        }
+
+        let raw = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/resources/test/tiny_cuh2.con"
+        ))
+        .expect("tiny fixture");
+        let mut bytes = Vec::with_capacity(raw.len() * 2);
+        for byte in raw {
+            if byte == b'\n' {
+                bytes.push(b'\r');
+            }
+            bytes.push(byte);
+        }
+        let want = frames_from_bytes(&bytes, Some(1)).expect("crlf fixture");
+        for file_len in [bytes.len() as u64, 0] {
+            for window in 1..=bytes.len() {
+                let mut src = ProbeRead {
+                    data: &bytes,
+                    reads: 0,
+                    pulled: 0,
+                };
+                let got = stream_reader(&mut src, &[], file_len, window)
+                    .unwrap_or_else(|err| panic!("window {window} file_len {file_len}: {err}"));
+                assert_eq!(got, want, "window {window} file_len {file_len}");
+            }
+        }
+
+        let head = b"user\r\n{\"con_spec_version\":2}\r\n10 10 nope\r";
+        let window = head.len();
+        let mut bad = head.to_vec();
+        bad.push(b'\n');
+        bad.extend(std::iter::repeat_n(b'Q', 1 << 20));
+        let want_err = frames_from_bytes_located(&bad, Some(1)).unwrap_err();
+        for file_len in [bad.len() as u64, 0] {
+            let mut src = ProbeRead {
+                data: &bad,
+                reads: 0,
+                pulled: 0,
+            };
+            let got = stream_reader(&mut src, &[], file_len, window).unwrap_err();
+            assert_eq!(got.to_string(), want_err.to_string(), "file_len {file_len}");
+            assert_eq!(src.reads, 2, "file_len {file_len} reads {}", src.reads);
+            assert_eq!(
+                src.pulled,
+                window * 2,
+                "file_len {file_len} pulled {}",
+                src.pulled
+            );
+        }
+    }
+
+    struct CountRead<R> {
+        inner: R,
+        reads: usize,
+        pulled: usize,
+    }
+
+    impl<R: std::io::Read> std::io::Read for CountRead<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            let n = self.inner.read(buf)?;
+            self.pulled += n;
+            Ok(n)
+        }
+    }
+
+    fn parse_stop(bytes: &[u8], file_len: u64, window: usize) -> (LoadError, usize, usize) {
+        let mut src = ProbeRead {
+            data: bytes,
+            reads: 0,
+            pulled: 0,
+        };
+        let err = stream_reader(&mut src, &[], file_len, window).unwrap_err();
+        (err, src.reads, src.pulled)
+    }
+
+    /// A closed token that contains CR, and an open token of 256 bytes
+    /// that contains CR, stop in the window that already holds them.
+    #[test]
+    fn closed_or_doomed_cr_token_stops_in_the_first_window() {
+        let float_cr = "invalid number format: invalid float: \r";
+        let float_q = "invalid number format: invalid float: Q";
+        let mut q_cr_x = b"10 10 ".to_vec();
+        q_cr_x.extend(std::iter::repeat_n(b'Q', 256));
+        q_cr_x.push(b'\r');
+        q_cr_x.push(b'X');
+        let mut cr_q = b"10 10 \r".to_vec();
+        cr_q.extend(std::iter::repeat_n(b'Q', 400));
+        let mut angles = b"10 10 10\n90 90 \r".to_vec();
+        angles.extend(std::iter::repeat_n(b'Q', 400));
+        let cases: &[(&str, &[u8], &str, u32, bool)] = &[
+            ("bad", b"bad\r ", "", 3, true),
+            ("split", b"10 10\r10 ", "", 3, true),
+            ("nope", b"10 10 nope\r ", "", 3, true),
+            ("q-cr-x", &q_cr_x, float_q, 3, false),
+            ("cr-q", &cr_q, float_cr, 3, false),
+            ("angles-cr-q", &angles, float_cr, 4, false),
+        ];
+        for &(label, cell, short_msg, line, match_located) in cases {
+            let prefix = header_cell(cell);
+            let window = prefix.len();
+            let mut bytes = prefix.clone();
+            bytes.extend(std::iter::repeat_n(b'Z', window * 8));
+            let located = frames_from_bytes_located(&bytes, Some(1)).unwrap_err();
+            for file_len in [bytes.len() as u64, 0] {
+                let (got, reads, pulled) = parse_stop(&bytes, file_len, window);
+                let LoadError::Parse(err) = &got else {
+                    panic!("{label} file_len {file_len}: {got}");
+                };
+                assert_eq!(err.line, line, "{label} file_len {file_len}");
+                assert_eq!(err.frame_index, 0, "{label} file_len {file_len}");
+                assert_eq!(reads, 1, "{label} file_len {file_len}");
+                assert_eq!(pulled, window, "{label} file_len {file_len}");
+                if match_located {
+                    assert_eq!(
+                        got.to_string(),
+                        located.to_string(),
+                        "{label} file_len {file_len}"
+                    );
+                } else {
+                    assert_eq!(got.to_string(), *short_msg, "{label} file_len {file_len}");
+                    assert_ne!(
+                        got.to_string(),
+                        located.to_string(),
+                        "{label} file_len {file_len} named the whole token"
+                    );
+                    assert_eq!(got.to_string().len(), 39, "{label}");
+                }
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(format!("{label}.con"));
+            std::fs::write(&path, &bytes).unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            let mut src = CountRead {
+                inner: file,
+                reads: 0,
+                pulled: 0,
+            };
+            let got = stream_reader(&mut src, &[], bytes.len() as u64, window).unwrap_err();
+            assert_eq!(src.reads, 1, "{label} file");
+            assert_eq!(src.pulled, window, "{label} file pulled {}", src.pulled);
+            if match_located {
+                assert_eq!(got.to_string(), located.to_string(), "{label} file");
+            } else {
+                assert_eq!(got.to_string(), *short_msg, "{label} file");
+            }
+        }
+
+        let mut gradual = b"user\n{\"con_spec_version\":2}\n10 10 \r".to_vec();
+        assert_eq!(gradual.len(), 35);
+        let cr_at = gradual.len() - 1;
+        gradual.extend(std::iter::repeat_n(b'Q', 4096));
+        let window = 64usize;
+        let reads_need = (cr_at + super::OPEN_DOOMED_TOKEN_MIN).div_ceil(window);
+        assert_eq!(reads_need, 5);
+        let (got, reads, pulled) = parse_stop(&gradual, 0, window);
+        assert_eq!(reads, 5);
+        assert_eq!(pulled, 320);
+        assert_eq!(got.to_string(), float_cr);
+        let LoadError::Parse(err) = got else {
+            panic!("gradual");
+        };
+        assert_eq!(err.line, 3);
+        assert_eq!(err.frame_index, 0);
+
+        let located = frames_from_bytes_located(&gradual, Some(1)).unwrap_err();
+        let (got, _reads, pulled) = parse_stop(&gradual, gradual.len() as u64, window);
+        assert_eq!(pulled, gradual.len());
+        assert_eq!(got.to_string(), located.to_string());
+        assert!(got.to_string().len() > 39);
+    }
+
+    /// A zero read after a buffer that ends in CR marks end of file.
+    /// Further zero reads are an error from this reader, so a missing
+    /// end flag fails the test instead of spinning.
+    #[test]
+    fn trailing_cr_sets_eof_and_matches_the_located_reader() {
+        struct EndWatch<'a> {
+            data: &'a [u8],
+            zeros: usize,
+        }
+        impl std::io::Read for EndWatch<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.data.is_empty() {
+                    self.zeros += 1;
+                    if self.zeros > 2 {
+                        return Err(std::io::Error::other("eof flag was not set"));
+                    }
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.data.len());
+                buf[..n].copy_from_slice(&self.data[..n]);
+                self.data = &self.data[n..];
+                Ok(n)
+            }
+        }
+        let bytes = header_cell(b"10 10 nope\r");
+        let want = frames_from_bytes_located(&bytes, Some(1)).unwrap_err();
+        for file_len in [bytes.len() as u64, 0] {
+            let mut src = EndWatch {
+                data: &bytes,
+                zeros: 0,
+            };
+            let got = stream_reader(&mut src, &[], file_len, bytes.len()).unwrap_err();
+            assert_eq!(got.to_string(), want.to_string(), "file_len {file_len}");
+            assert!(src.zeros <= 2, "file_len {file_len} zeros {}", src.zeros);
+            let LoadError::Parse(err) = got else {
+                panic!("file_len {file_len}");
+            };
+            assert_eq!(err.line, 3);
+            assert_eq!(err.frame_index, 0);
+        }
     }
 
     /// Box lengths are line 3 and angles are line 4.
@@ -8566,7 +9110,7 @@ Coordinates of Component 1
 
 #[cfg(all(test, unix))]
 mod nonfile_phased {
-    use super::{frames_from_bytes, read_all_frames_phased};
+    use super::{frames_from_bytes, read_all_frames, read_all_frames_phased, stream_reader};
     use std::io::Write;
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
@@ -8858,5 +9402,245 @@ mod nonfile_phased {
         assert!(err.to_string().contains("invalid float"), "{err}");
         let wrote = wrote.expect_err("tail should be unread");
         assert_eq!(wrote.kind(), std::io::ErrorKind::BrokenPipe, "{wrote}");
+    }
+
+    struct CountRead<R> {
+        inner: R,
+        reads: usize,
+        pulled: usize,
+    }
+
+    impl<R: std::io::Read> std::io::Read for CountRead<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            let n = self.inner.read(buf)?;
+            self.pulled += n;
+            Ok(n)
+        }
+    }
+
+    /// `reader` runs against a fifo whose writer has queued `prefix` and
+    /// is still holding the pipe. The tail is written only after the
+    /// reader returns, or after the wait, so a blocked reader fails
+    /// here and then unblocks.
+    #[cfg(target_os = "linux")]
+    fn held_prefix<T: Send + 'static>(
+        name: &str,
+        prefix: &[u8],
+        reader: impl FnOnce(&std::path::Path) -> T + Send + 'static,
+    ) -> (std::time::Duration, T, std::io::Result<()>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = make_fifo(dir.path(), name);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let path_w = path.clone();
+        let prefix = prefix.to_vec();
+        let writer = std::thread::spawn(move || {
+            let mut out = std::fs::File::create(&path_w).expect("open fifo for write");
+            // SAFETY: `out` is the write end of this fifo. The call only
+            // changes that pipe's capacity.
+            let rc = unsafe { libc::fcntl(out.as_raw_fd(), libc::F_SETPIPE_SZ, 1 << 20) };
+            assert!(
+                rc >= 1 << 20,
+                "F_SETPIPE_SZ: {}",
+                std::io::Error::last_os_error()
+            );
+            out.write_all(&prefix).expect("prefix");
+            let _ = release_rx.recv_timeout(std::time::Duration::from_millis(800));
+            let tail = vec![b'Z'; 64 * 1024];
+            out.write_all(&tail)
+        });
+        let path_r = path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let value = reader(&path_r);
+            let _ = tx.send((started.elapsed(), value));
+        });
+        let outcome = rx.recv_timeout(std::time::Duration::from_millis(500));
+        let _ = release_tx.send(());
+        let wrote = writer.join().expect("writer thread");
+        reader.join().expect("reader thread");
+        // The fifo node lives in `dir`. Keep the directory until both
+        // threads have joined.
+        drop(dir);
+        let (elapsed, value) = outcome.expect("reader blocked while the writer held the pipe");
+        (elapsed, value, wrote)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cr_token_on_a_held_fifo_stops() {
+        let float_cr = "invalid number format: invalid float: \r";
+        let float_q = "invalid number format: invalid float: Q";
+        let mut bodies: Vec<(&str, Vec<u8>, &str)> = vec![
+            ("bad", b"bad\r ".to_vec(), "invalid float: bad\r"),
+            ("split", b"10 10\r10 ".to_vec(), "invalid float: 10\r10"),
+            ("nope", b"10 10 nope\r ".to_vec(), "invalid float: nope\r"),
+        ];
+        let mut cr_q = b"10 10 \r".to_vec();
+        cr_q.extend(std::iter::repeat_n(b'Q', 400));
+        bodies.push(("cr-q", cr_q, float_cr));
+        let mut q_cr_x = b"10 10 ".to_vec();
+        q_cr_x.extend(std::iter::repeat_n(b'Q', 256));
+        q_cr_x.push(b'\r');
+        q_cr_x.push(b'X');
+        bodies.push(("q-cr-x", q_cr_x, float_q));
+        let mut plain_q = b"10 10 ".to_vec();
+        plain_q.extend(std::iter::repeat_n(b'Q', 400));
+        bodies.push(("plain-q", plain_q, float_q));
+
+        for (label, cell, fragment) in &bodies {
+            let mut prefix = b"user\n{\"con_spec_version\":2}\n".to_vec();
+            prefix.extend_from_slice(cell);
+            let prefix_len = prefix.len();
+            let (elapsed, counts, wrote) = held_prefix(label, &prefix, move |path| {
+                let file = std::fs::File::open(path).expect("open fifo");
+                let mut src = CountRead {
+                    inner: file,
+                    reads: 0,
+                    pulled: 0,
+                };
+                let err = stream_reader(&mut src, &[], 0, 8 << 20).expect_err("parsed");
+                (err.to_string(), src.reads, src.pulled)
+            });
+            assert!(
+                elapsed < std::time::Duration::from_millis(400),
+                "{label} {elapsed:?}"
+            );
+            let (message, reads, pulled) = counts;
+            assert!(
+                message.contains(fragment),
+                "{label} {message} missing {fragment}"
+            );
+            assert!(message.len() < 80, "{label} message len {}", message.len());
+            assert_eq!(reads, 1, "{label}");
+            assert_eq!(pulled, prefix_len, "{label} pulled {pulled}");
+            let wrote = wrote.expect_err("tail should be unread");
+            assert_eq!(
+                wrote.kind(),
+                std::io::ErrorKind::BrokenPipe,
+                "{label} {wrote}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn public_readers_stop_on_a_held_cr_token() {
+        let mut cr_q = b"user\n{\"con_spec_version\":2}\n10 10 \r".to_vec();
+        cr_q.extend(std::iter::repeat_n(b'Q', 400));
+        let mut plain_q = b"user\n{\"con_spec_version\":2}\n10 10 ".to_vec();
+        plain_q.extend(std::iter::repeat_n(b'Q', 400));
+        let closed = b"user\n{\"con_spec_version\":2}\n10 10 nope\r ".to_vec();
+        let cases = [
+            ("cr-q-all", cr_q.clone(), "all", "invalid float: \r"),
+            ("cr-q-phased", cr_q.clone(), "phased", "invalid float: \r"),
+            ("cr-q-one", cr_q, "one", "invalid float: \r"),
+            ("plain-all", plain_q.clone(), "all", "invalid float: Q"),
+            ("plain-phased", plain_q, "phased", "invalid float: Q"),
+            ("closed-all", closed.clone(), "all", "invalid float: nope\r"),
+            ("closed-phased", closed, "phased", "invalid float: nope\r"),
+        ];
+        for (label, prefix, which, fragment) in cases {
+            let (elapsed, message, wrote) = held_prefix(label, &prefix, move |path| {
+                let err = if which == "all" {
+                    match read_all_frames(path) {
+                        Err(err) => err.to_string(),
+                        Ok(_) => panic!("parsed"),
+                    }
+                } else if which == "one" {
+                    match read_all_frames_phased(path, Some(1)) {
+                        Err(err) => err.to_string(),
+                        Ok(_) => panic!("parsed"),
+                    }
+                } else {
+                    match read_all_frames_phased(path, None) {
+                        Err(err) => err.to_string(),
+                        Ok(_) => panic!("parsed"),
+                    }
+                };
+                err
+            });
+            assert!(
+                elapsed < std::time::Duration::from_millis(400),
+                "{label} {elapsed:?}"
+            );
+            assert!(
+                message.contains(fragment),
+                "{label} {message} missing {fragment}"
+            );
+            assert!(message.len() < 80, "{label} message len {}", message.len());
+            let wrote = wrote.expect_err("tail should be unread");
+            assert_eq!(
+                wrote.kind(),
+                std::io::ErrorKind::BrokenPipe,
+                "{label} {wrote}"
+            );
+        }
+    }
+
+    /// One byte at a time, so a probe that stops after two reads has
+    /// only `28 b5` and disagrees with the regular file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn phased_fifo_zstd_junk_one_byte_reads_all_four() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut junk = vec![0x28, 0xb5, 0x2f, 0xfd];
+        junk.extend(std::iter::repeat_n(0x11, 64));
+        let path = make_fifo(dir.path(), "junk-bytes");
+        let path_w = path.clone();
+        let payload = junk.clone();
+        let writer = std::thread::spawn(move || {
+            let mut out = std::fs::File::create(&path_w).expect("open fifo for write");
+            // SAFETY: `out` is the write end of this fifo. The call only
+            // changes that pipe's capacity.
+            let rc = unsafe { libc::fcntl(out.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
+            assert!(
+                rc >= 4096,
+                "F_SETPIPE_SZ: {}",
+                std::io::Error::last_os_error()
+            );
+            let cuts = [1usize, 2, 3, payload.len()];
+            let mut from = 0usize;
+            for (i, end) in cuts.into_iter().enumerate() {
+                out.write_all(&payload[from..end]).expect("byte");
+                from = end;
+                if i + 1 == cuts.len() {
+                    break;
+                }
+                let start = std::time::Instant::now();
+                loop {
+                    let mut avail: libc::c_int = 0;
+                    // SAFETY: `out` is open. `FIONREAD` stores how many bytes are queued.
+                    let rc = unsafe { libc::ioctl(out.as_raw_fd(), libc::FIONREAD, &mut avail) };
+                    assert_eq!(rc, 0, "FIONREAD: {}", std::io::Error::last_os_error());
+                    if avail == 0 {
+                        break;
+                    }
+                    assert!(
+                        start.elapsed() < std::time::Duration::from_secs(5),
+                        "byte {i} stayed queued"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        });
+        let fifo = read_all_frames_phased(&path, None);
+        writer.join().expect("writer thread");
+        let regular = dir.path().join("junk.bin");
+        std::fs::write(&regular, &junk).unwrap();
+        let file_err = match read_all_frames_phased(&regular, None) {
+            Err(err) => err.to_string(),
+            Ok(_) => panic!("regular junk parsed"),
+        };
+        let fifo_err = match fifo {
+            Err(err) => err.to_string(),
+            Ok(_) => panic!("junk pipe parsed"),
+        };
+        assert_eq!(fifo_err, file_err);
+        assert!(
+            !fifo_err.contains("utf-8") && !fifo_err.contains("UTF-8"),
+            "{fifo_err}"
+        );
     }
 }
