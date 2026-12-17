@@ -18,9 +18,7 @@ fn boxl_to_edges33(boxl: &[f64; 3]) -> [f64; 9] {
 /// Convert crystallographic lengths `[lx, ly, lz]` and angles `[alpha, beta, gamma]`
 /// (degrees) into a row-major 3x3 cell edge matrix `[ax, ay, az, bx, by, bz, cx, cy, cz]`.
 pub fn boxl_angles_to_edges33(boxl: &[f64; 3], angles: &[f64; 3]) -> [f64; 9] {
-    let ortho = angles
-        .iter()
-        .all(|&a| a == 0.0 || (a - 90.0).abs() < 1e-9);
+    let ortho = angles.iter().all(|&a| a == 0.0 || (a - 90.0).abs() < 1e-9);
     if ortho {
         return boxl_to_edges33(boxl);
     }
