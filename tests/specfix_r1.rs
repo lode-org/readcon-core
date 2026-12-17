@@ -276,3 +276,90 @@ Velocities of Component 1
         "{err:?}"
     );
 }
+
+/// Class and line of the first error for a frame whose line 2 is `l2`.
+fn line2_verdict(l2: &str) -> String {
+    let text = format!(
+        "gen\n{l2}\n10.0 10.0 10.0\n90.0 90.0 90.0\n\n\n1\n1\n1.0\nH\nCoordinates of Component 1\n0.0 0.0 0.0 0 0\n"
+    );
+    match frames_from_text_located(&text, Some(1)) {
+        Ok(_) => "ok".into(),
+        Err(err) => format!("{}@{}", err.error.class_name(), err.line),
+    }
+}
+
+/// CON-error.6, CON-line2.2. Malformed JSON is `InvalidMetadataJson` on
+/// line 2, with no version and beside a mistyped units key.
+#[test]
+fn malformed_json_precedes_a_missing_version_and_bad_units() {
+    for body in [
+        "\"a\":[1",
+        "\"a\":1} x",
+        "\"a\":1,}",
+        "\"a\":NaN}",
+        "\"a\":+1}",
+    ] {
+        for head in ["", "\"con_spec_version\":4,\"unitz\":{},"] {
+            let l2 = format!("{{{head}{body}");
+            assert_eq!(line2_verdict(&l2), "InvalidMetadataJson@2", "{l2}");
+        }
+    }
+}
+
+/// CON-error.6, CON-line2.22. `con_spec_version` and `con_spec_patch`
+/// above an unsigned 64-bit value are `InvalidMetadataJson` on line 2,
+/// before `MissingSpecVersion` and before `InvalidUnits`.
+#[test]
+fn oversized_patch_and_version_precede_a_missing_version_and_bad_units() {
+    let big = "18446744073709551616";
+    for l2 in [
+        format!("{{\"con_spec_patch\":{big}}}"),
+        format!("{{\"con_spec_version\":4,\"unitz\":{{}},\"con_spec_patch\":{big}}}"),
+        format!("{{\"con_spec_version\":4,\"unitz\":{{}},\"con_spec_minor\":{big}}}"),
+        format!(
+            "{{\"con_spec_version\":3,\"units\":{{\"length\":\"eV\",\"energy\":\"eV\"}},\"con_spec_patch\":{big}}}"
+        ),
+        format!("{{\"unitz\":{{}},\"con_spec_version\":{big}}}"),
+    ] {
+        assert_eq!(line2_verdict(&l2), "InvalidMetadataJson@2", "{l2}");
+    }
+}
+
+/// CON-error.6. A negative token, an exponent, and a trailing `.0` on a
+/// version field are not the oversized integer. With no version the
+/// frame is `MissingSpecVersion`. With a version and a mistyped units key
+/// it is `InvalidUnits`.
+#[test]
+fn version_field_exclusions_keep_the_later_classes() {
+    for field in ["con_spec_minor", "con_spec_patch"] {
+        for token in [
+            "-1",
+            "-18446744073709551616",
+            "1e20",
+            "1.0",
+            "18446744073709551616.0",
+        ] {
+            let bare = format!("{{\"{field}\":{token}}}");
+            assert_eq!(line2_verdict(&bare), "MissingSpecVersion@2", "{bare}");
+            let units = format!("{{\"con_spec_version\":4,\"unitz\":{{}},\"{field}\":{token}}}");
+            assert_eq!(line2_verdict(&units), "InvalidUnits@2", "{units}");
+        }
+    }
+}
+
+/// CON-error.6, CON-line2.19. A reserved number that is not a finite
+/// binary64 is `InvalidMetadataJson` on line 2, before
+/// `MissingSpecVersion` and before a wrong-dimension unit. The same
+/// number under an unreserved key leaves the later class.
+#[test]
+fn non_finite_reserved_number_precedes_a_missing_version() {
+    for l2 in [
+        "{\"energy\":1e999}",
+        "{\"con_spec_minor\":1e999}",
+        "{\"lattice_vectors\":[[1e999,0,0],[0,10,0],[0,0,10]]}",
+        "{\"con_spec_version\":4,\"units\":{\"length\":\"eV\",\"energy\":\"eV\"},\"timestep\":-1e999}",
+    ] {
+        assert_eq!(line2_verdict(l2), "InvalidMetadataJson@2", "{l2}");
+    }
+    assert_eq!(line2_verdict("{\"foo\":1e999}"), "MissingSpecVersion@2");
+}
