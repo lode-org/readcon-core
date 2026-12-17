@@ -7031,7 +7031,7 @@ fn compressed_bytes_phased(
     };
     #[cfg(feature = "parallel")]
     if piped_threads >= 2 {
-        if let Some((frames, alloc_s, scope_s)) = piped_stock_frames(&file, piped_threads)? {
+        if let Some((frames, alloc_s, scope_s)) = piped_stock_frames(file, piped_threads)? {
             let elapsed = t_all.elapsed().as_secs_f64();
             let n_frames = frames.len() as u64;
             return Ok(PhasedFrames {
@@ -7055,7 +7055,7 @@ fn compressed_bytes_phased(
             });
         }
     }
-    crate::compression::with_inflated_plain(&file, |plain| {
+    crate::compression::with_inflated_plain(file, |plain| {
         let open_mmap_s = open_s + t_all.elapsed().as_secs_f64();
         let n_bytes = plain.len();
         let phased = frames_from_bytes_phased_located(plain, num_threads)
@@ -9543,7 +9543,7 @@ mod nonfile_phased {
         ];
         for (label, prefix, which, fragment) in cases {
             let (elapsed, message, wrote) = held_prefix(label, &prefix, move |path| {
-                let err = if which == "all" {
+                if which == "all" {
                     match read_all_frames(path) {
                         Err(err) => err.to_string(),
                         Ok(_) => panic!("parsed"),
@@ -9558,8 +9558,7 @@ mod nonfile_phased {
                         Err(err) => err.to_string(),
                         Ok(_) => panic!("parsed"),
                     }
-                };
-                err
+                }
             });
             assert!(
                 elapsed < std::time::Duration::from_millis(400),
