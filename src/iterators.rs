@@ -3785,6 +3785,10 @@ Coordinates of Component 1
     /// A zero read after a buffer that ends in CR marks end of file.
     /// Further zero reads are an error from this reader, so a missing
     /// end flag fails the test instead of spinning.
+    ///
+    /// With the length known, that zero is the one-byte confirm read.
+    /// With length 0, it is the window read, which must set the flag
+    /// itself rather than leave it to a second, one-byte read.
     #[test]
     fn trailing_cr_sets_eof_and_matches_the_located_reader() {
         struct EndWatch<'a> {
@@ -3795,7 +3799,7 @@ Coordinates of Component 1
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
                 if self.data.is_empty() {
                     self.zeros += 1;
-                    if self.zeros > 2 {
+                    if self.zeros > 1 {
                         return Err(std::io::Error::other("eof flag was not set"));
                     }
                     return Ok(0);
@@ -3815,7 +3819,7 @@ Coordinates of Component 1
             };
             let got = stream_reader(&mut src, &[], file_len, bytes.len()).unwrap_err();
             assert_eq!(got.to_string(), want.to_string(), "file_len {file_len}");
-            assert!(src.zeros <= 2, "file_len {file_len} zeros {}", src.zeros);
+            assert_eq!(src.zeros, 1, "file_len {file_len}");
             let LoadError::Parse(err) = got else {
                 panic!("file_len {file_len}");
             };
