@@ -2337,13 +2337,23 @@ fn stream_reader(
             (parsed, consumed, held, shortfall)
         };
         if consumed == 0 && !eof {
-            // A carriage return at the end of the buffer may begin a
-            // CRLF pair. Read the next whole window, then decide.
-            // A carriage return earlier in the line leaves that
-            // decision here: a closed token stops in this window, and
-            // an open token of 256 bytes stops once its leading bytes
-            // are already illegal.
-            if buf[end..].ends_with(b"\r") {
+            // A carriage return at the end of an unfinished box or angle
+            // line may begin a CRLF pair. Read the next whole window,
+            // then decide. A carriage return earlier in the line leaves
+            // that decision here: a closed token stops in this window,
+            // and an open token of 256 bytes stops once its leading
+            // bytes are already illegal. Other lines keep the held-block
+            // and known-length reads below.
+            if buf[end..].ends_with(b"\r")
+                && matches!(
+                    buf[..end]
+                        .iter()
+                        .filter(|byte| **byte == b'\n')
+                        .take(4)
+                        .count(),
+                    2 | 3
+                )
+            {
                 read_more(&mut buf, &mut eof)?;
                 continue;
             }
@@ -3373,6 +3383,46 @@ Coordinates of Component 1
             assert_eq!(valid[window - 1], b'\r');
             assert_eq!(read_window(valid, window), want, "window {window}");
         }
+    }
+
+    /// A window that ends on the CR of a coordinate line is not a header
+    /// decision. With the length known, the unfinished first frame reads
+    /// the rest of the file and parses it once, as when the window ends
+    /// on the line feed.
+    #[test]
+    fn crlf_coordinate_cr_on_the_window_edge_keeps_the_known_length_read() {
+        let raw = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/resources/test/tiny_cuh2.con"
+        ))
+        .expect("tiny fixture");
+        let mut frame = Vec::with_capacity(raw.len() * 2);
+        for byte in raw {
+            if byte == b'\n' {
+                frame.push(b'\r');
+            }
+            frame.push(byte);
+        }
+        let mut bytes = Vec::new();
+        for _ in 0..32 {
+            bytes.extend_from_slice(&frame);
+        }
+        let want = frames_from_bytes(&bytes, Some(1)).expect("crlf frames");
+        let marker = b"Coordinates of Component 2\r";
+        let on_cr = bytes
+            .windows(marker.len())
+            .position(|chunk| chunk == marker)
+            .expect("marker")
+            + marker.len();
+        assert!(on_cr < frame.len());
+        assert_eq!(bytes[on_cr - 1], b'\r');
+        let mut calls = Vec::new();
+        for window in [on_cr, on_cr + 1] {
+            super::TAKE_COMPLETE_CALLS.with(|calls| calls.set(0));
+            assert_eq!(read_window(&bytes, window), want, "window {window}");
+            calls.push(super::TAKE_COMPLETE_CALLS.with(|calls| calls.get()));
+        }
+        assert_eq!(calls[0], calls[1], "take_complete_frames calls {calls:?}");
     }
 
     fn header_cell(cell: &[u8]) -> Vec<u8> {
