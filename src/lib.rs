@@ -163,8 +163,9 @@ pub const CON_SPEC_VERSION: u32 = 4;
 /// For major 3 that minor is 1.
 pub const CON_SPEC_MINOR: u32 = 0;
 
-/// The patch writers stamp on a new frame. This is not the patch of
-/// the specification text.
+/// Patch of the specification text that writers stamp on a new frame.
+/// The identity is major.minor.patch (CON-status.3). A reader of
+/// major 4 accepts every earlier patch (CON-status.1).
 pub const CON_SPEC_PATCH: u32 = 6;
 
 /// Library version string, taken from the package version at compile time.
