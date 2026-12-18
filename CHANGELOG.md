@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file. See [conven
 
 <!-- towncrier release notes start -->
 
+## v0.27.2 - 2026-12-17
+
+### Bugfixes
+
+- A non-finite number under `bonds`, such as an index `1e999`, is
+  `InvalidMetadataJson` on line 2. That class also comes before a
+  missing `con_spec_version`. `CON-line2.19` names the reserved keys
+  that must hold a finite number.
+- A version 2 line whose length or energy unit has the wrong dimension
+  is `InvalidUnits` on line 2. So is a unit spelling the specification
+  does not list, such as `furlong` or an empty string, which was also
+  accepted before. The same units with another key were already that
+  class. The two lines now agree, including when `con_spec_minor` is
+  present. A stock line `{"con_spec_version":2}` is unchanged.
+
+
 ## v0.27.1 - 2026-12-17
 
 ### Bugfixes
@@ -2207,6 +2223,7 @@ All notable changes to this project will be documented in this file. See [conven
 - (**version**) v0.1.0 - (fd6972a) - *HaoZeke*
 
 <!-- [[[cog exec(open("scripts/cog_inline.py").read()); emit_changelog_links(cog)]]] -->
+[v0.27.2]: https://github.com/lode-org/readcon-core/compare/v0.27.1...v0.27.2
 [v0.27.1]: https://github.com/lode-org/readcon-core/compare/v0.27.0...v0.27.1
 [v0.27.0]: https://github.com/lode-org/readcon-core/compare/v0.26.1...v0.27.0
 [v0.26.1]: https://github.com/lode-org/readcon-core/compare/v0.26.0...v0.26.1

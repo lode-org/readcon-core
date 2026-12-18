@@ -1,8 +1,8 @@
 [wrap-file]
-directory = readcon-core-cxx-0.27.1
-source_url = https://github.com/lode-org/readcon-core/releases/download/v0.27.1/readcon-core-cxx-0.27.1.tar.gz
-source_filename = readcon-core-cxx-0.27.1.tar.gz
-source_hash = 7601be709f33b283ae0b36bee1cce319e3d8c8a0cb8eae6ea133f36c201ee1ea
+directory = readcon-core-cxx-0.27.2
+source_url = https://github.com/lode-org/readcon-core/releases/download/v0.27.2/readcon-core-cxx-0.27.2.tar.gz
+source_filename = readcon-core-cxx-0.27.2.tar.gz
+source_hash = unrecorded
 
 [provide]
 dependency_names = readcon-core
