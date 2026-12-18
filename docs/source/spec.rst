@@ -14,10 +14,10 @@ Specification
 -------------
 
 Version
-    4.0.5 (major 4, minor 0, patch 5)
+    4.0.6 (major 4, minor 0, patch 6)
 
 Date
-    2026-12-16
+    2026-12-17
 
 Status
     Stable
@@ -252,7 +252,7 @@ CON-line2.18 \:\: MUST
     A reader MUST accept line 2 when the nesting depth of its JSON value, counting the outer value, is at most 127, and MUST reject a greater depth as ``InvalidMetadataJson``. That rejection MUST NOT require stack space proportional to the depth.
 
 CON-line2.19 \:\: MUST
-    A reserved key that must hold a finite number, and whose JSON number is not a finite binary64, MUST be ``InvalidMetadataJson``.
+    A reserved key that must hold a finite number, and whose JSON number is not a finite binary64, MUST be ``InvalidMetadataJson``. Those keys are ``con_spec_version``, ``con_spec_minor``, ``con_spec_patch``, ``energy``, ``time``, ``timestep``, ``convergence_fmax``, ``convergence_energy``, ``fmax``, ``frame_index``, ``neb_bead``, ``neb_band``, ``lattice_vectors``, ``section_arity``, and ``bonds``.
 
 CON-line2.20 \:\: MUST
     A reader MUST apply the every-mode type check of a reserved key before the checks of ``CON-validate.4``. A wrong type MUST be ``InvalidMetadataJson``.
@@ -869,6 +869,8 @@ Version chronology
     +---------+------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
     |   4.0.5 | 2026-12-16 | Line 2 reports ``InvalidMetadataJson`` before ``MissingSpecVersion`` and ``InvalidUnits`` for malformed JSON, a reserved non-finite binary64, or a version integer above an unsigned 64-bit value.    |
     +---------+------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+    |   4.0.6 | 2026-12-17 | ``CON-line2.19`` names the reserved finite-number keys. A non-finite number under ``bonds`` is ``InvalidMetadataJson``.                                                                               |
+    +---------+------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
 
 The major version moved from 3 to 4 because the meaning of ``units.time`` changed.
 
@@ -878,7 +880,7 @@ Version 3.1 defined the new meaning in ``CON-units.10`` of that text: from minor
 
 That change altered the meaning of an existing key inside one major, so it is not a minor revision (``CON-status.5``). Major 4 carries the version 3.1 meaning: ``units.time`` is authoritative for velocities. Every minor of major 3 carries the version 3.0 meaning: velocities are ``units.length`` per the natural time unit, and ``units.time`` MUST NOT be trusted. A reader of major 3 MUST NOT apply ``units.time`` and MUST NOT reject a velocities section for a missing ``units.time``.
 
-The specification identity is major.minor.patch (``CON-status.3``). Any change to normative text increases at least the patch (``CON-status.4``). This text is 4.0.5.
+The specification identity is major.minor.patch (``CON-status.3``). Any change to normative text increases at least the patch (``CON-status.4``). This text is 4.0.6.
 
 Version 3.1, dated 2026-10-11, is the last stable text before major 4. Every normative change since that text is one of the following, and each is carried by the version named with it.
 
@@ -941,6 +943,10 @@ Changes in 4.0.4:
 Changes in 4.0.5:
 
 - On line 2, malformed JSON, a reserved JSON number that is not a finite binary64, or a decimal integer above an unsigned 64-bit value on ``con_spec_version``, ``con_spec_minor``, or ``con_spec_patch`` is ``InvalidMetadataJson``, and that class comes before ``MissingSpecVersion`` and ``InvalidUnits`` (``CON-error.6``).
+
+Changes in 4.0.6:
+
+- ``CON-line2.19`` names the reserved keys that must hold a finite number. A JSON number under ``bonds`` that is not a finite binary64 is ``InvalidMetadataJson``.
 
 Normative changes on 2026-10-11, by decision:
 

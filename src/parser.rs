@@ -3208,6 +3208,12 @@ fn is_json_number(token: &str) -> bool {
     i == bytes.len()
 }
 
+/// Top-level keys whose JSON numbers must be finite binary64 values.
+///
+/// `bonds` carries integer indices and an optional integer `order`.
+/// `potential` is an object. A number inside it is not required to be
+/// finite, so that key is not in this set. `pbc` is three booleans; a
+/// number there is the wrong type and is rejected with this same class.
 fn reserved_number_key(key: &str) -> bool {
     matches!(
         key,
@@ -3226,6 +3232,7 @@ fn reserved_number_key(key: &str) -> bool {
             | meta::LATTICE_VECTORS
             | meta::PBC
             | meta::SECTION_ARITY
+            | meta::BONDS
     )
 }
 

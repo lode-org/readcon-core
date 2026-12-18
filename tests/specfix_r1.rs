@@ -13,6 +13,7 @@
 //! A `con_spec_minor` of 2^64 is `InvalidMetadataJson`.
 //! A version 2 units object with the wrong dimension is `InvalidUnits`
 //! on line 2, with or without another key.
+//! A non-finite number under `bonds` is `InvalidMetadataJson`.
 
 use readcon_core::iterators::{ConFrameIterator, frames_from_text_located};
 
@@ -430,6 +431,45 @@ fn version_two_unit_dimensions_match_with_or_without_an_extra_key() {
             mismatches.push(format!(
                 "shape {shape}\n  plain {plain}\n  extra {with_key}\n  expect {expect}"
             ));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// CON-line2.19. Bond indices are integers. A JSON number under `bonds`
+/// that is not a finite binary64 is `InvalidMetadataJson` on line 2,
+/// including before a missing version. A finite index stays accepted.
+/// `potential` is an object and a number inside it is not that class.
+#[test]
+fn non_finite_bond_index_is_invalid_metadata() {
+    let rejected = [
+        r#"{"con_spec_version":4,"units":{"length":"angstrom","energy":"eV"},"bonds":[[0,1e999]]}"#,
+        r#"{"con_spec_version":2,"bonds":[[0,1e999]]}"#,
+        r#"{"bonds":[[0,1e999]]}"#,
+        r#"{"con_spec_version":2,"bonds":[{"i":0,"j":1e999}]}"#,
+        r#"{"con_spec_version":2,"bonds":[{"i":0,"j":1,"order":1e999}]}"#,
+        r#"{"con_spec_version":3,"units":{"length":"angstrom","energy":"eV"},"bonds":[[1e999,0]]}"#,
+    ];
+    let mut mismatches = Vec::new();
+    for shape in rejected {
+        let got = line2_verdict(shape);
+        if got != "InvalidMetadataJson@2" {
+            mismatches.push(format!(
+                "shape {shape}\n  got {got}\n  expect InvalidMetadataJson@2"
+            ));
+        }
+    }
+    let accepted = [
+        r#"{"con_spec_version":2,"bonds":[[0,1]]}"#,
+        r#"{"con_spec_version":4,"units":{"length":"angstrom","energy":"eV"},"bonds":[{"i":0,"j":1,"order":2}]}"#,
+        r#"{"con_spec_version":4,"units":{"length":"angstrom","energy":"eV"},"potential":{"k":1e999}}"#,
+        r#"{"foo":1e999}"#,
+    ];
+    let accepted_expect = ["ok", "ok", "ok", "MissingSpecVersion@2"];
+    for (shape, expect) in accepted.iter().zip(accepted_expect) {
+        let got = line2_verdict(shape);
+        if got != expect {
+            mismatches.push(format!("shape {shape}\n  got {got}\n  expect {expect}"));
         }
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
