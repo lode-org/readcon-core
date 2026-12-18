@@ -11,8 +11,8 @@
 //! A negative `con_spec_version` integer is `UnsupportedVersion`. A
 //! non-integer stays `InvalidMetadataJson`.
 //! A `con_spec_minor` of 2^64 is `InvalidMetadataJson`.
-//! A version 2 units object with the wrong dimension is `InvalidUnits`
-//! on line 2, with or without another key.
+//! A version 2 units object with the wrong dimension or an unknown unit
+//! is `InvalidUnits` on line 2, with or without another key.
 //! A non-finite number under `bonds` is `InvalidMetadataJson`.
 
 use readcon_core::iterators::{ConFrameIterator, frames_from_text_located};
@@ -380,8 +380,9 @@ fn with_unreserved_note(shape: &str) -> String {
 }
 
 /// CON-units.7, CON-units.16. Version 2 may carry `units`. A wrong
-/// dimension is `InvalidUnits` on line 2, and that verdict matches the
-/// same units plus an unreserved key. A matching dimension stays accepted.
+/// dimension or an unknown spelling is `InvalidUnits` on line 2, and that
+/// verdict matches the same units plus an unreserved key. A matching
+/// dimension stays accepted.
 #[test]
 fn version_two_unit_dimensions_match_with_or_without_an_extra_key() {
     let cases = [
@@ -411,6 +412,14 @@ fn version_two_unit_dimensions_match_with_or_without_an_extra_key() {
         ),
         (
             r#"{"con_spec_version":2,"units":{"length":"angstrom","energy":"angstrom"}}"#,
+            "InvalidUnits@2",
+        ),
+        (
+            r#"{"con_spec_version":2,"units":{"length":"furlong"}}"#,
+            "InvalidUnits@2",
+        ),
+        (
+            r#"{"con_spec_version":2,"units":{"energy":""}}"#,
             "InvalidUnits@2",
         ),
         (
