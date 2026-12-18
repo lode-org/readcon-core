@@ -2,7 +2,7 @@
 The CON File Format Specification
 =================================
 
-    :Date: 2026-11-18
+    :Date: 2026-12-17
 
 
 Requirement words

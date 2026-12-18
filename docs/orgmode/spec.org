@@ -1,5 +1,5 @@
 #+title: The CON File Format Specification
-#+date: 2026-11-18
+#+date: 2026-12-17
 #+options: toc:nil num:nil ^:nil
 
 #+INCLUDE: "rfc2119-note.inc"
