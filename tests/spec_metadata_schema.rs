@@ -93,6 +93,37 @@ fn spec_violations_rejected() {
     assert_invalid(&v, r#"{"con_spec_version":2,"bonds":[[0]]}"#);
 }
 
+/// `bonds` order is an integer. Endpoints are the signed
+/// 64-bit bounds. A fraction is not an integer.
+#[test]
+fn bond_order_matches_the_parser_integer_range() {
+    let v = schema_validator();
+    assert_valid(
+        &v,
+        r#"{"con_spec_version":2,"bonds":[{"i":0,"j":1,"order":1}]}"#,
+    );
+    assert_valid(
+        &v,
+        r#"{"con_spec_version":2,"bonds":[{"i":0,"j":1,"order":-1}]}"#,
+    );
+    assert_valid(
+        &v,
+        r#"{"con_spec_version":2,"bonds":[{"i":0,"j":1,"order":9223372036854775807}]}"#,
+    );
+    assert_valid(
+        &v,
+        r#"{"con_spec_version":2,"bonds":[{"i":0,"j":1,"order":-9223372036854775808}]}"#,
+    );
+    assert_invalid(
+        &v,
+        r#"{"con_spec_version":2,"bonds":[{"i":0,"j":1,"order":1.5}]}"#,
+    );
+    assert_invalid(
+        &v,
+        r#"{"con_spec_version":2,"bonds":[{"i":0,"j":1,"order":9223372036854775808}]}"#,
+    );
+}
+
 #[test]
 fn reference_writer_output_validates() {
     let v = schema_validator();
@@ -159,4 +190,40 @@ fn writer_line2_canonicalizes_unit_aliases() {
         !line2.contains("\"A\""),
         "alias must not remain on line 2: {line2}"
     );
+}
+
+/// `CON-line2.24`. An integer one below the signed 64-bit minimum
+/// is still schema-valid. The strict check rejects it.
+#[test]
+fn bond_order_just_below_i64_min_is_schema_valid_and_strict_rejected() {
+    let v = schema_validator();
+    let order = "-9223372036854775809";
+    assert_valid(
+        &v,
+        &format!(r#"{{"con_spec_version":2,"bonds":[{{"i":0,"j":1,"order":{order}}}]}}"#),
+    );
+    let text = format!(
+        "\
+gen
+{{\"con_spec_version\":2,\"sections\":[],\"validate\":true,\"bonds\":[{{\"i\":0,\"j\":0,\"order\":{order}}}]}}
+10.0 10.0 10.0
+90.0 90.0 90.0
+
+
+1
+1
+1.0
+H
+Coordinates of Component 1
+0.0 0.0 0.0 0 0
+"
+    );
+    let err = ConFrameIterator::new(&text)
+        .next()
+        .expect("a frame result")
+        .expect_err("strict check rejects the order");
+    assert_eq!(err.class_name(), "InvalidMetadataJson");
+    assert_eq!(err.line(), 2);
+    let msg = err.to_string();
+    assert!(msg.contains("order must be an integer"), "{msg}");
 }

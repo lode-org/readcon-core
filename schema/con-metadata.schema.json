@@ -96,7 +96,12 @@
             "properties": {
               "i": { "type": "integer", "minimum": 0 },
               "j": { "type": "integer", "minimum": 0 },
-              "order": { "type": "number" }
+              "order": {
+                "type": "integer",
+                "minimum": -9223372036854775808,
+                "maximum": 9223372036854775807,
+                "description": "Optional bond order. Endpoints are the signed 64-bit bounds. Informative (CON-line2.24): some integers just below the minimum still validate."
+              }
             },
             "additionalProperties": true
           }
