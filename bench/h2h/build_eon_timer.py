@@ -27,7 +27,7 @@ BINARY = BENCH / "work" / "eon_time"
 FLAGS = BENCH / "work" / "eon_time.flags"
 STUB = BENCH / "eon_stub"
 SOURCE = BENCH / "eon_time.cpp"
-PIN = "579738a9387e8d0ea55496f45dd057812cfab892"
+PIN = "64774a7bc7d3b6d4c4b19fd64cb14052abe89e58"
 TIMER_FLAGS = "-O3"
 
 
@@ -88,29 +88,64 @@ def recompile_without_mirror(item: dict) -> None:
     subprocess.run(patched, cwd=item["directory"], shell=True, check=True)
     if not output.is_file():
         raise SystemExit(f"missing recompiled {output}")
+    symbols = subprocess.run(
+        ["nm", str(output)],
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    for line in symbols.stdout.splitlines():
+        if " U " in f" {line}" and "corpus_extend_ok" in line:
+            raise SystemExit(f"{output} still calls the real corpus mirror")
+
+
+def relink_library() -> None:
+    """Link libeonclib.so again without asking ninja to compile.
+
+    The client version header depends on a phony input, so another ninja
+    run recompiles ConFileIO.cpp from the eOn tree and drops the stub.
+    """
+    completed = subprocess.run(
+        ["ninja", "-C", str(EON_BUILD), "-t", "commands", "client/libeonclib.so"],
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    link = None
+    for line in completed.stdout.splitlines():
+        if " -shared " in line and " -o client/libeonclib.so " in line:
+            link = line
+    if link is None:
+        raise SystemExit("libeonclib.so link line was not in the ninja commands")
+    subprocess.run(link, cwd=EON_BUILD, shell=True, check=True)
 
 
 def link_timer() -> None:
     library = EON_BUILD / "client" / "libeonclib.so"
+    # Older eOn trees ship this beside the client library. v3.8.0 archives
+    # readcon into libeonclib.so, so the separate file is optional.
     readcon = EON_BUILD / "subprojects" / "readcon-core" / "libreadcon_core.so"
-    if not library.is_file() or not readcon.is_file():
-        raise SystemExit(f"missing {library} or {readcon}")
+    if not library.is_file():
+        raise SystemExit(f"missing {library}")
     item = confile_command()
     includes = [
         token for token in item["command"].split() if token.startswith(("-I", "-D"))
     ]
-    rpath = os.pathsep.join(
-        [
-            str(library.parent),
-            str(readcon.parent),
-            str(EON_BUILD / "client" / "potentials" / "EMT"),
-            str(EON_BUILD / "client" / "potentials" / "ExtPot"),
-            str(EON_BUILD / "client" / "potentials" / "SocketNWChem"),
-            str(EON_BUILD / "client" / "potentials" / "Rgpot"),
-            str(EON_BUILD / "client" / "potentials" / "LAMMPS"),
-            str(EON_BUILD / "subprojects" / "rgpot" / "CppCore"),
-        ]
-    )
+    rpath_dirs = [
+        str(library.parent),
+        str(EON_BUILD / "client" / "potentials" / "EMT"),
+        str(EON_BUILD / "client" / "potentials" / "ExtPot"),
+        str(EON_BUILD / "client" / "potentials" / "SocketNWChem"),
+        str(EON_BUILD / "client" / "potentials" / "Rgpot"),
+        str(EON_BUILD / "client" / "potentials" / "LAMMPS"),
+        str(EON_BUILD / "subprojects" / "rgpot" / "CppCore"),
+        str(EON_BUILD / "subprojects" / "readcon-db"),
+    ]
+    libs = [str(library)]
+    if readcon.is_file():
+        rpath_dirs.insert(1, str(readcon.parent))
+        libs.append(str(readcon))
+    rpath = os.pathsep.join(rpath_dirs)
     BINARY.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         "c++",
@@ -122,8 +157,7 @@ def link_timer() -> None:
         str(SOURCE),
         "-o",
         str(BINARY),
-        str(library),
-        str(readcon),
+        *libs,
         "-pthread",
         "-ldl",
         "-lm",
@@ -157,7 +191,7 @@ def main() -> None:
         )
     run(["ninja", "-C", str(EON_BUILD), "client/libeonclib.so"])
     recompile_without_mirror(confile_command())
-    run(["ninja", "-C", str(EON_BUILD), "client/libeonclib.so"])
+    relink_library()
     link_timer()
     print(BINARY, flush=True)
 

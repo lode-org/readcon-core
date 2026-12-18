@@ -42,7 +42,7 @@ from sample_protocol import (
 ROOT = Path(__file__).resolve().parents[2]
 BENCH = Path(__file__).resolve().parent
 WORK = BENCH / "work"
-EON_PIN = "579738a9387e8d0ea55496f45dd057812cfab892"
+EON_PIN = "64774a7bc7d3b6d4c4b19fd64cb14052abe89e58"
 EON_SRC = WORK / "eon-src"
 SIZES = (("1k", 1_000), ("100k", 100_000), ("1M", 1_000_000))
 THREADS = (1, 2, 4, 8)
@@ -131,26 +131,30 @@ def interleaved(arms: list[dict], repeats: int, lines: list[str], tag: str) -> d
 
 
 def ensure_eon() -> None:
-    needed = [
-        EON_SRC / "eon" / "__init__.py",
-        EON_SRC / "eon" / "fileio.py",
-        EON_SRC / "eon" / "structure.py",
-        EON_SRC / "eon" / "geometry" / "cell.py",
-    ]
-    base = f"https://raw.githubusercontent.com/TheochemUI/eOn/{EON_PIN}/"
-    for rel in (
+    modules = (
         "eon/__init__.py",
         "eon/fileio.py",
         "eon/structure.py",
         "eon/geometry/cell.py",
-    ):
+        "eon/_forksafe.py",
+        "eon/concorpus.py",
+    )
+    needed = [EON_SRC / rel for rel in modules]
+    pin_path = EON_SRC / "eon" / ".pin"
+    recorded = (
+        pin_path.read_text(encoding="utf-8").strip() if pin_path.is_file() else ""
+    )
+    refresh = recorded != EON_PIN
+    base = f"https://raw.githubusercontent.com/TheochemUI/eOn/{EON_PIN}/"
+    for rel in modules:
         dest = EON_SRC / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        if dest.is_file() and dest.stat().st_size > 0:
+        if not refresh and dest.is_file() and dest.stat().st_size > 0:
             continue
         urllib.request.urlretrieve(base + rel, dest)
-    if any(not path.is_file() for path in needed):
+    if any(not path.is_file() or path.stat().st_size == 0 for path in needed):
         raise SystemExit("eon python sources did not download")
+    pin_path.write_text(EON_PIN + "\n", encoding="utf-8")
     # The upstream package init pulls neighbor lists. loadcons only needs
     # the cell transform, which structure.py imports by module path.
     (EON_SRC / "eon" / "geometry" / "__init__.py").write_text("")
