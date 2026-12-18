@@ -3585,9 +3585,10 @@ fn intern_repeated_line(line: &str) -> std::sync::Arc<str> {
 
 /// Spec line limited to `con_spec_version`, optional `con_spec_minor`, and `units`.
 ///
-/// Returns the major version when the object is exactly that shape and, for
-/// version 3 or newer, `length` and `energy` are valid units. Anything else
-/// is `None` so the general JSON parser can accept or reject it.
+/// Returns the major version when the object is exactly that shape and a
+/// present `length` or `energy` has the matching dimension. Version 3 or
+/// newer also requires both. Anything else is `None` so the general JSON
+/// parser can accept or reject it.
 fn simple_metadata_version(line: &str) -> Option<u32> {
     let bytes = line.as_bytes();
     let mut i = 0usize;
@@ -3740,6 +3741,21 @@ fn simple_metadata_version(line: &str) -> Option<u32> {
         }
         crate::units::validate_unit_for_quantity("length", length).ok()?;
         crate::units::validate_unit_for_quantity("energy", energy).ok()?;
+    }
+    // Version 2 may carry units. A present length or energy that has the
+    // wrong dimension falls through, so the verdict is the general parser's
+    // InvalidUnits on line 2, including when a minor is present.
+    if ver < 3 {
+        if let Some(value) = length
+            && crate::units::validate_unit_for_quantity("length", value).is_err()
+        {
+            return None;
+        }
+        if let Some(value) = energy
+            && crate::units::validate_unit_for_quantity("energy", value).is_err()
+        {
+            return None;
+        }
     }
     Some(ver)
 }

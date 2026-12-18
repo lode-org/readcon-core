@@ -11,6 +11,8 @@
 //! A negative `con_spec_version` integer is `UnsupportedVersion`. A
 //! non-integer stays `InvalidMetadataJson`.
 //! A `con_spec_minor` of 2^64 is `InvalidMetadataJson`.
+//! A version 2 units object with the wrong dimension is `InvalidUnits`
+//! on line 2, with or without another key.
 
 use readcon_core::iterators::{ConFrameIterator, frames_from_text_located};
 
@@ -362,4 +364,73 @@ fn non_finite_reserved_number_precedes_a_missing_version() {
         assert_eq!(line2_verdict(l2), "InvalidMetadataJson@2", "{l2}");
     }
     assert_eq!(line2_verdict("{\"foo\":1e999}"), "MissingSpecVersion@2");
+}
+
+/// The same metadata with one extra unreserved key.
+fn with_unreserved_note(shape: &str) -> String {
+    assert!(
+        shape.ends_with('}'),
+        "line 2 object must end with a brace: {shape}"
+    );
+    let mut extra = shape.to_string();
+    extra.pop();
+    extra.push_str(r#","note":1}"#);
+    extra
+}
+
+/// CON-units.7, CON-units.16. Version 2 may carry `units`. A wrong
+/// dimension is `InvalidUnits` on line 2, and that verdict matches the
+/// same units plus an unreserved key. A matching dimension stays accepted.
+#[test]
+fn version_two_unit_dimensions_match_with_or_without_an_extra_key() {
+    let cases = [
+        (
+            r#"{"con_spec_version":2,"units":{"length":"eV","energy":"eV"}}"#,
+            "InvalidUnits@2",
+        ),
+        (
+            r#"{"units":{"length":"eV","energy":"eV"},"con_spec_version":2}"#,
+            "InvalidUnits@2",
+        ),
+        (
+            r#"{"con_spec_version":2,"con_spec_minor":0,"units":{"length":"eV","energy":"eV"}}"#,
+            "InvalidUnits@2",
+        ),
+        (
+            r#"{"con_spec_minor":18446744073709551615,"con_spec_version":2,"units":{"energy":"angstrom","length":"eV"}}"#,
+            "InvalidUnits@2",
+        ),
+        (
+            r#"{"con_spec_version": 2, "units": {"length": "eV", "energy": "eV"}}"#,
+            "InvalidUnits@2",
+        ),
+        (
+            r#"{"con_spec_version":2,"units":{"length":"eV"}}"#,
+            "InvalidUnits@2",
+        ),
+        (
+            r#"{"con_spec_version":2,"units":{"length":"angstrom","energy":"angstrom"}}"#,
+            "InvalidUnits@2",
+        ),
+        (
+            r#"{"con_spec_version":2,"units":{"length":"angstrom","energy":"eV"}}"#,
+            "ok",
+        ),
+        (
+            r#"{"con_spec_version":2,"con_spec_minor":1,"units":{"length":"A","energy":"ev"}}"#,
+            "ok",
+        ),
+    ];
+    let mut mismatches = Vec::new();
+    for (shape, expect) in cases {
+        let extra = with_unreserved_note(shape);
+        let plain = line2_verdict(shape);
+        let with_key = line2_verdict(&extra);
+        if plain != with_key || plain != expect {
+            mismatches.push(format!(
+                "shape {shape}\n  plain {plain}\n  extra {with_key}\n  expect {expect}"
+            ));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
