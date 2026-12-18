@@ -96,7 +96,7 @@ fn spec_violations_rejected() {
 /// `bonds` order is an integer. Endpoints are the signed
 /// 64-bit bounds. A fraction is not an integer.
 #[test]
-fn bond_order_matches_the_parser_integer_range() {
+fn bond_order_schema_endpoints_are_informative() {
     let v = schema_validator();
     assert_valid(
         &v,
