@@ -101,10 +101,15 @@ text the caller already holds carries those keys.
 Indexing ``frames[i]`` takes that frame out of the stored list.
 ``columns()`` then raises ``OSError``. Call ``columns()`` before any index.
 
-``write_columns(path, columns, symbol="Cu", n_threads=None)`` writes the
-dict. Every atom is ``symbol``. The NumPy arrays are borrowed once and the
-file is formatted with the GIL released. There is no per-atom Python loop.
-``n_threads`` of 2 or more is the parallel writer.
+``write_columns(path, columns, symbol="Cu", n_threads=None,
+spec_version=None, spec_patch=None)`` writes the dict. Every atom is
+``symbol``. The NumPy arrays are borrowed once and the file is formatted
+with the GIL released. There is no per-atom Python loop. ``n_threads`` of
+2 or more is the parallel writer. ``spec_version`` is 3 or 4 and defaults
+to 4. ``spec_patch`` sets ``con_spec_patch`` on a major 4 header; when it
+is omitted the writer stamps the current patch. ``spec_version=3`` with
+``spec_patch`` raises ``ValueError``, because a major 3 header has no
+patch.
 
 .. code:: python
 
