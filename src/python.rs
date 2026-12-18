@@ -3862,7 +3862,9 @@ impl SharedColumn {
 /// different stores.
 ///
 /// `spec_patch`, when set, is written as `con_spec_patch`. The builder
-/// stamps the current patch when the argument is omitted.
+/// stamps the current patch when the argument is omitted. A major 3
+/// header has no patch, so `spec_version=3` with `spec_patch` set raises
+/// `ValueError`.
 #[pyfunction]
 #[pyo3(signature = (path, columns, symbol="Cu", n_threads=None, spec_version=None, spec_patch=None))]
 fn write_columns(
@@ -3884,6 +3886,12 @@ fn write_columns(
             )));
         }
     };
+    if written_spec < 4 && spec_patch.is_some() {
+        return Err(PyValueError::new_err(format!(
+            "spec_patch needs spec_version {}, not {written_spec}",
+            crate::CON_SPEC_VERSION
+        )));
+    }
     let positions = columns
         .get_item("positions")?
         .ok_or_else(|| PyValueError::new_err("positions"))?;

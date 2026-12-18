@@ -7,9 +7,11 @@ is the slow path these tests keep as the oracle.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 
 def _write_convel(path: Path) -> None:
@@ -153,6 +155,47 @@ def test_write_columns_matches_the_frame_writer(tmp_path: Path) -> None:
     assert columns_path.read_bytes() == frames_path.read_bytes()
     readcon.write_columns(str(columns_path), cols, n_threads=4)
     assert columns_path.read_bytes() == frames_path.read_bytes()
+
+
+def _line2(path: Path) -> dict:
+    return json.loads(path.read_bytes().split(b"\n")[1])
+
+
+def test_write_columns_spec_patch_changes_only_the_patch(tmp_path: Path) -> None:
+    import readcon
+
+    src = tmp_path / "in.convel"
+    default = tmp_path / "default.con"
+    unset = tmp_path / "unset.con"
+    four = tmp_path / "four.con"
+    _write_convel(src)
+    cols = readcon.read_con(str(src), n_threads=1).columns()
+    readcon.write_columns(str(default), cols, n_threads=1)
+    readcon.write_columns(str(unset), cols, n_threads=1, spec_patch=None)
+    readcon.write_columns(str(four), cols, n_threads=1, spec_patch=4)
+    assert unset.read_bytes() == default.read_bytes()
+    current = _line2(default)["con_spec_patch"]
+    assert current != 4
+    assert _line2(four)["con_spec_patch"] == 4
+    old = f'"con_spec_patch":{current}'.encode()
+    assert default.read_bytes().count(old) == 1
+    assert four.read_bytes() == default.read_bytes().replace(old, b'"con_spec_patch":4')
+
+
+def test_write_columns_refuses_a_patch_it_cannot_write(tmp_path: Path) -> None:
+    import readcon
+
+    src = tmp_path / "in.convel"
+    dst = tmp_path / "out.con"
+    _write_convel(src)
+    cols = readcon.read_con(str(src), n_threads=1).columns()
+    with pytest.raises(ValueError, match="spec_patch"):
+        readcon.write_columns(str(dst), cols, spec_version=3, spec_patch=4)
+    with pytest.raises(OverflowError):
+        readcon.write_columns(str(dst), cols, spec_patch=-1)
+    with pytest.raises(OverflowError):
+        readcon.write_columns(str(dst), cols, spec_patch=2**32)
+    assert not dst.exists()
 
 
 def test_conbin_round_trip_keeps_masses_constraints_and_cell(tmp_path: Path) -> None:
