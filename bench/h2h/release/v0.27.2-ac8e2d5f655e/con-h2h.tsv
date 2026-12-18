@@ -1,7 +1,4 @@
 file	reader	op	warm_median_s	warm_iqr_s	cold_median_s	cold_iqr_s
 con-1e6	eon	read	0.429161	0.0338182	0.441659	0.0215918
-con-1e6	eon	write				
 con-h2h-mask	eon	read	0.433203	0.0213757	0.464163	0.031333
-con-h2h-mask	eon	write				
 con-h2h	eon	read	0.518946	0.005543	0.570146	0.0296837
-con-h2h	eon	write				

@@ -8,7 +8,7 @@
   "numpy": "2.5.4",
   "extxyz": "0.4.6",
   "eon": "64774a7bc7d3b6d4c4b19fd64cb14052abe89e58",
-  "eon_readcon": "694e808080c49979ee3099afcfa18e5420c40433",
+  "eon_readcon": "fa192b95817bbeb8732e258b694e62d08af42241",
   "eon_cxx": "-O3 -std=c++20 -DNDEBUG",
   "readcon": "0.23.2"
 }
