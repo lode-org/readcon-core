@@ -4303,6 +4303,7 @@ fn format_column_parallel(
     (coord, side)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn column_header(
     cell: &[f64],
     counts: &[usize],
@@ -4311,6 +4312,7 @@ fn column_header(
     has_velocity: bool,
     has_force: bool,
     written_spec: u32,
+    written_patch: Option<u32>,
 ) -> Result<Vec<u8>, WriteError> {
     let mut builder =
         ConFrameBuilder::new([cell[0], cell[1], cell[2]], [cell[3], cell[4], cell[5]]);
@@ -4324,7 +4326,18 @@ fn column_header(
     if has_force {
         builder.with_force([0.0, 0.0, 0.0]);
     }
+    // The builder stamps the current patch unless `con_spec_patch` is set.
+    if let Some(patch) = written_patch {
+        let mut given = BTreeMap::new();
+        given.insert(
+            meta::CON_SPEC_PATCH.to_string(),
+            Value::from(u64::from(patch)),
+        );
+        builder.metadata(given);
+    }
     let mut frame = builder.build().map_err(WriteError::Format)?;
+    let kept_patch =
+        written_patch.and_then(|_| frame.header.metadata.to_map().remove(meta::CON_SPEC_PATCH));
     frame.header.natm_types = counts.len();
     frame.header.natms_per_type = counts.to_vec();
     frame.header.masses_per_type = mass_values.to_vec();
@@ -4337,6 +4350,9 @@ fn column_header(
     let mut metadata = BTreeMap::new();
     metadata.insert(meta::CON_SPEC_MINOR.to_string(), json!(1));
     metadata.insert(meta::CON_SPEC_VERSION.to_string(), json!(2));
+    if let Some(patch) = kept_patch {
+        metadata.insert(meta::CON_SPEC_PATCH.to_string(), patch);
+    }
     frame.header.metadata = crate::types::FrameMeta::from_map(metadata);
     binding_header_bytes_at(&frame, written_spec)
 }
@@ -4373,6 +4389,7 @@ pub fn write_binding_columns(
         symbol,
         workers,
         crate::CON_SPEC_VERSION,
+        None,
     )?;
     publish_new(path, WriteError::Io, |file| {
         file.write_all(&file_bytes).map_err(WriteError::Io)
@@ -4397,6 +4414,7 @@ pub(crate) fn format_binding_columns(
     symbol: &str,
     workers: usize,
     written_spec: u32,
+    written_patch: Option<u32>,
 ) -> Result<(), WriteError> {
     let workers = if workers == 0 {
         physical_cores()
@@ -4422,6 +4440,7 @@ pub(crate) fn format_binding_columns(
             vel.is_some(),
             force.is_some(),
             written_spec,
+            written_patch,
         )?;
         file_bytes.extend_from_slice(&header);
         let mut offset = 0usize;

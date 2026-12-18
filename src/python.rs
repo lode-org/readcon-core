@@ -3860,8 +3860,11 @@ impl SharedColumn {
 /// into the same NumPy arrays during a call, each output float is one
 /// untorn value from that array, but different elements can come from
 /// different stores.
+///
+/// `spec_patch`, when set, is written as `con_spec_patch`. The builder
+/// stamps the current patch when the argument is omitted.
 #[pyfunction]
-#[pyo3(signature = (path, columns, symbol="Cu", n_threads=None, spec_version=None))]
+#[pyo3(signature = (path, columns, symbol="Cu", n_threads=None, spec_version=None, spec_patch=None))]
 fn write_columns(
     py: Python<'_>,
     path: &str,
@@ -3869,6 +3872,7 @@ fn write_columns(
     symbol: &str,
     n_threads: Option<usize>,
     spec_version: Option<u32>,
+    spec_patch: Option<u32>,
 ) -> PyResult<()> {
     let written_spec = match spec_version {
         None => crate::CON_SPEC_VERSION,
@@ -4000,6 +4004,7 @@ fn write_columns(
                 symbol,
                 workers,
                 written_spec,
+                spec_patch,
             )
         })
         .map_err(|err| PyIOError::new_err(err.to_string()))?;

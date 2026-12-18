@@ -821,9 +821,16 @@ def write_readcon(
     _guard_spec(spec)
     import readcon
 
+    # v0.25.1, v0.26.1, and v0.27.1 measured the one-million-atom file at
+    # spec patch 4. The builder stamps the current patch unless the caller
+    # sets one, so this generator asks for 4.
+    spec_patch = 4 if _is_million_one_frame(spec) else None
+
     path.unlink(missing_ok=True)
     if compression is None:
-        readcon.write_columns(os.fspath(path), _columns(spec), n_threads=1)
+        readcon.write_columns(
+            os.fspath(path), _columns(spec), n_threads=1, spec_patch=spec_patch
+        )
         if verify_pin and _is_million_one_frame(spec, path):
             try:
                 _require_pinned_million_con(path)
@@ -834,7 +841,9 @@ def write_readcon(
     plain = path.with_suffix("")
     if plain.suffix == "":
         plain = path.parent / (path.name + ".plain.con")
-    readcon.write_columns(os.fspath(plain), _columns(spec), n_threads=1)
+    readcon.write_columns(
+        os.fspath(plain), _columns(spec), n_threads=1, spec_patch=spec_patch
+    )
     is_million = _is_million_one_frame(spec, plain)
     if is_million:
         try:
