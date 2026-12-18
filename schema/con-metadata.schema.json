@@ -17,6 +17,12 @@
       "minimum": 0,
       "description": "Spec minor. Absent or 0 is v3.0. Minor 1 is v3.1. Unknown minors of major 3 are accepted."
     },
+    "con_spec_patch": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615,
+      "description": "Spec patch. Absent or 0 is patch 0. A JSON integer greater than or equal to 0 that fits in an unsigned 64-bit integer."
+    },
     "section_arity": {
       "type": "object",
       "description": "Value-field count of each data row, excluding the flag and the optional id (1 scalar, 3 vector). A reserved name must use that table arity. A reader skips an unknown section of a newer minor when the count is present.",

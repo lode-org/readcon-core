@@ -124,6 +124,25 @@ fn bond_order_matches_the_parser_integer_range() {
     );
 }
 
+/// `CON-line2.15`, `CON-line2.22`. `con_spec_patch` is an integer
+/// from 0 through 2^64-1. A negative, a fraction, and a string are not.
+#[test]
+fn con_spec_patch_is_an_unsigned_64_bit_integer() {
+    let v = schema_validator();
+    assert_valid(&v, r#"{"con_spec_version":2}"#);
+    assert_valid(
+        &v,
+        r#"{"con_spec_version":4,"units":{"length":"angstrom","energy":"eV"},"con_spec_patch":0}"#,
+    );
+    assert_valid(
+        &v,
+        r#"{"con_spec_version":4,"units":{"length":"angstrom","energy":"eV"},"con_spec_patch":18446744073709551615}"#,
+    );
+    assert_invalid(&v, r#"{"con_spec_version":2,"con_spec_patch":-1}"#);
+    assert_invalid(&v, r#"{"con_spec_version":2,"con_spec_patch":1.5}"#);
+    assert_invalid(&v, r#"{"con_spec_version":2,"con_spec_patch":"0"}"#);
+}
+
 #[test]
 fn reference_writer_output_validates() {
     let v = schema_validator();
