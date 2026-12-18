@@ -165,7 +165,7 @@ pub const CON_SPEC_MINOR: u32 = 0;
 
 /// The patch writers stamp on a new frame. This is not the patch of
 /// the specification text.
-pub const CON_SPEC_PATCH: u32 = 4;
+pub const CON_SPEC_PATCH: u32 = 6;
 
 /// Library version string, taken from the package version at compile time.
 /// `build.rs` checks that it matches the `VERSION` file.
@@ -191,7 +191,7 @@ mod tests {
     fn test_spec_version_is_current() {
         assert_eq!(CON_SPEC_VERSION, 4);
         assert_eq!(CON_SPEC_MINOR, 0);
-        assert_eq!(CON_SPEC_PATCH, 4);
+        assert_eq!(CON_SPEC_PATCH, 6);
         #[cfg(feature = "capi")]
         assert_eq!(ffi::RKR_CON_SPEC_VERSION, CON_SPEC_VERSION);
     }
