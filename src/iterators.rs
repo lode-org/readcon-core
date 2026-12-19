@@ -1819,7 +1819,14 @@ fn stream_frames(path: &Path) -> Result<Vec<types::ConFrame>, LoadError> {
     let sniff = sniff_magic(&mut file).map_err(LoadError::Io)?;
     let compression = crate::compression::detect_compression(sniff.bytes());
     if matches!(compression, crate::compression::Compression::None) {
-        let file_len = path.metadata().map(|m| m.len()).unwrap_or(0);
+        // A length of 0 is not a pipe. `/proc/self/auxv` is a regular
+        // file, reports that length, and still holds bytes. Pipe-ness
+        // is the file type. A missing type stays a pipe, matching the
+        // old length-0 fallback.
+        let (file_len, pipe) = match path.metadata() {
+            Ok(meta) => (meta.len(), !meta.file_type().is_file()),
+            Err(_) => (0, true),
+        };
         // A modest plain file stays mapped, the same way the coordinate
         // read does. Copying it into a buffer first was a visible share of
         // a million-atom frame read. The windowed reader stays for a long
@@ -1832,12 +1839,13 @@ fn stream_frames(path: &Path) -> Result<Vec<types::ConFrame>, LoadError> {
             return frames_from_bytes_located(source.as_slice(), Some(1)).map_err(LoadError::Parse);
         }
         // The sniff hit end of file before four bytes. That is the whole
-        // pipe. A regular file of that size is one buffer, and the pipe
-        // uses that parser for every one of those bytes.
-        if file_len == 0 && sniff.saw_eof && sniff.n > 0 && sniff.n < 4 {
+        // pipe, and only a pipe. A regular file is not selected by a
+        // length of 0. The pipe uses the one-buffer parser for every
+        // one of those bytes.
+        if pipe && sniff.saw_eof && sniff.n > 0 && sniff.n < 4 {
             return frames_from_short_pipe(sniff.bytes());
         }
-        return stream_reader(&mut file, sniff.bytes(), file_len, 8 << 20);
+        return stream_reader(&mut file, sniff.bytes(), file_len, 8 << 20, pipe);
     }
     let seekable = match sniff.seekable {
         Some(value) => value,
@@ -1933,14 +1941,42 @@ fn frames_from_short_pipe(bytes: &[u8]) -> Result<Vec<types::ConFrame>, LoadErro
 
 /// Decode `bytes`.
 ///
-/// A regular file uses the byte cursor. A window that is not UTF-8 uses
-/// that cursor too, so a pipe reports the file's class. A cut window whose
-/// cursor still needs input keeps the raw UTF-8 error.
-fn utf8_text(bytes: &[u8], eof: bool, line_base: u32, frame_base: u64) -> Result<&str, LoadError> {
+/// `pipe` is set for a pipe or other non-file. A pipe then uses
+/// [`plain_window_error`], so its class matches a one-buffer file.
+/// A regular file returns the raw UTF-8 error, including a file whose
+/// reported length is 0. At end of that file, a hard error in the
+/// valid prefix still wins.
+fn utf8_text(
+    bytes: &[u8],
+    eof: bool,
+    line_base: u32,
+    frame_base: u64,
+    pipe: bool,
+) -> Result<&str, LoadError> {
     match std::str::from_utf8(bytes) {
         Ok(text) => Ok(text),
-        Err(err) => Err(plain_window_error(bytes, eof, err, line_base, frame_base)),
+        Err(err) if pipe => Err(plain_window_error(bytes, eof, err, line_base, frame_base)),
+        Err(err) if eof => earlier_parse_or_utf8(bytes, err),
+        Err(err) => Err(LoadError::Utf8(err)),
     }
+}
+
+/// At end of a regular file, a hard error in the valid prefix wins.
+///
+/// A frame cut off by the bad byte stays the raw UTF-8 error. A finished
+/// frame that already failed is the error to keep.
+fn earlier_parse_or_utf8(bytes: &[u8], err: std::str::Utf8Error) -> Result<&str, LoadError> {
+    let valid = err.valid_up_to();
+    if valid > 0 {
+        if let Ok(prefix) = std::str::from_utf8(&bytes[..valid]) {
+            if let Err(located) = frames_from_text_located(prefix, Some(1)) {
+                if !error_needs_more_input(&located.error) {
+                    return Err(LoadError::Parse(located));
+                }
+            }
+        }
+    }
+    Err(LoadError::Utf8(err))
 }
 
 fn error_needs_more_input(error: &error::ParseError) -> bool {
@@ -1955,10 +1991,14 @@ fn error_needs_more_input(error: &error::ParseError) -> bool {
     )
 }
 
-/// The byte cursor's error for a window that is not UTF-8.
+/// The one-buffer parser's error for a pipe window that is not UTF-8.
 ///
-/// Kept out of the parse loop. A large plain file never takes this path,
-/// and inlining it would sit the cursor's parser in that loop.
+/// Runs only for a pipe: `utf8_text` calls it when the handle is not a
+/// regular file. A reported length of 0 does not select it. A regular
+/// file does not call this, including a file past the one-buffer cutoff
+/// and a file whose `st_size` is 0. That file keeps the raw UTF-8 error,
+/// or, at end of file, a hard error already present in the valid prefix.
+/// Kept cold so the large-file loop does not inline this parser.
 #[cold]
 #[inline(never)]
 fn plain_window_error(
@@ -2353,6 +2393,7 @@ fn stream_reader(
     prefix: &[u8],
     file_len: u64,
     window: usize,
+    pipe: bool,
 ) -> Result<Vec<types::ConFrame>, LoadError> {
     let mut buf = Vec::with_capacity(window);
     buf.extend_from_slice(prefix);
@@ -2420,7 +2461,7 @@ fn stream_reader(
             }
         };
         let taken = {
-            let text = utf8_text(&buf[..end], eof, line_base, frames.len() as u64)?;
+            let text = utf8_text(&buf[..end], eof, line_base, frames.len() as u64, pipe)?;
             take_complete_frames(text, eof, line_base, frames.len() as u64)
         };
         // A short read may already be the whole file. One more read tells
@@ -2440,7 +2481,7 @@ fn stream_reader(
             other => other?,
         };
         let (parsed, consumed, held, shortfall) = {
-            let text = utf8_text(&buf[..end], eof, line_base, frames.len() as u64)?;
+            let text = utf8_text(&buf[..end], eof, line_base, frames.len() as u64, pipe)?;
             let (parsed, consumed, held) = taken;
             let shortfall = if consumed == 0 && !eof && held {
                 legacy_confirmed_shortfall(text)
@@ -2635,7 +2676,7 @@ Coordinates of Component 1\n0 0 0 0 0\n\nH\nVelocities of Component 1\n\
 
     fn read_window(bytes: &[u8], window: usize) -> Vec<crate::types::ConFrame> {
         let mut cur = Cursor::new(bytes);
-        stream_reader(&mut cur, &[], bytes.len() as u64, window)
+        stream_reader(&mut cur, &[], bytes.len() as u64, window, false)
             .unwrap_or_else(|err| panic!("window {window}: {err}"))
     }
 
@@ -2724,7 +2765,8 @@ Coordinates of Component 1\n2 0 0 0 0\n",
 
     fn try_read(bytes: &[u8], window: usize) -> Result<Vec<crate::types::ConFrame>, String> {
         let mut cur = Cursor::new(bytes);
-        stream_reader(&mut cur, &[], bytes.len() as u64, window).map_err(|err| err.to_string())
+        stream_reader(&mut cur, &[], bytes.len() as u64, window, false)
+            .map_err(|err| err.to_string())
     }
 
     fn try_read_prefixed(
@@ -2733,8 +2775,14 @@ Coordinates of Component 1\n2 0 0 0 0\n",
         window: usize,
     ) -> Result<Vec<crate::types::ConFrame>, String> {
         let mut cur = Cursor::new(&bytes[prefix..]);
-        stream_reader(&mut cur, &bytes[..prefix], bytes.len() as u64, window)
-            .map_err(|err| err.to_string())
+        stream_reader(
+            &mut cur,
+            &bytes[..prefix],
+            bytes.len() as u64,
+            window,
+            false,
+        )
+        .map_err(|err| err.to_string())
     }
 
     /// Offsets just past each `\n`. A window of that size snaps on that line.
@@ -3094,7 +3142,7 @@ Coordinates of Component 1\n"
                 reads: 0,
                 pulled: 0,
             };
-            let got = stream_reader(&mut src, &[], bytes.len() as u64, window).unwrap_err();
+            let got = stream_reader(&mut src, &[], bytes.len() as u64, window, false).unwrap_err();
             assert_eq!(got.to_string(), want.to_string(), "{closer}");
             assert!(
                 src.reads <= 2,
@@ -3137,7 +3185,7 @@ Coordinates of Component 1\n3 0 0 0 9\n",
             reads: 0,
             pulled: 0,
         };
-        let got = stream_reader(&mut src, &[], bytes.len() as u64, window).expect("stream");
+        let got = stream_reader(&mut src, &[], bytes.len() as u64, window, false).expect("stream");
         let calls = super::TAKE_COMPLETE_CALLS.with(|calls| calls.get());
         assert_eq!(got, want);
         assert!(
@@ -3372,7 +3420,7 @@ Coordinates of Component 1
             reads: 0,
             pulled: 0,
         };
-        let got = stream_reader(&mut src, &[], bytes.len() as u64, window).unwrap_err();
+        let got = stream_reader(&mut src, &[], bytes.len() as u64, window, false).unwrap_err();
         assert_eq!(got.to_string(), want.to_string());
         assert!(
             src.reads <= 2 && src.pulled <= window * 2,
@@ -3393,7 +3441,7 @@ Coordinates of Component 1
             reads: 0,
             pulled: 0,
         };
-        let got = stream_reader(&mut src, &[], bytes.len() as u64, window).unwrap_err();
+        let got = stream_reader(&mut src, &[], bytes.len() as u64, window, false).unwrap_err();
         let msg = got.to_string();
         assert!(msg.contains("invalid float: Q") && msg.len() < 80, "{msg}");
         assert!(
@@ -3442,7 +3490,7 @@ Coordinates of Component 1
                     reads: 0,
                     pulled: 0,
                 };
-                let got = stream_reader(&mut src, &[], file_len, window).unwrap_err();
+                let got = stream_reader(&mut src, &[], file_len, window, false).unwrap_err();
                 assert_eq!(
                     got.to_string(),
                     want.to_string(),
@@ -3471,7 +3519,7 @@ Coordinates of Component 1
                     reads: 0,
                     pulled: 0,
                 };
-                let got = stream_reader(&mut src, &[], file_len, held).unwrap_err();
+                let got = stream_reader(&mut src, &[], file_len, held, false).unwrap_err();
                 assert_eq!(
                     got.to_string(),
                     want.to_string(),
@@ -3555,7 +3603,7 @@ Coordinates of Component 1
             reads: 0,
             pulled: 0,
         };
-        let got = match stream_reader(&mut src, &[], file_len, window) {
+        let got = match stream_reader(&mut src, &[], file_len, window, false) {
             Err(LoadError::Parse(err)) => err,
             Err(err) => return Err(format!("window {window}: {err}")),
             Ok(_) => return Err(format!("window {window}: stream parsed")),
@@ -3649,7 +3697,7 @@ Coordinates of Component 1
                     reads: 0,
                     pulled: 0,
                 };
-                let got = match stream_reader(&mut src, &[], file_len, window) {
+                let got = match stream_reader(&mut src, &[], file_len, window, false) {
                     Err(LoadError::Parse(err)) => err,
                     Err(err) => {
                         missed.push(format!("{label} file_len {file_len}: {err}"));
@@ -3704,7 +3752,7 @@ Coordinates of Component 1
                 reads: 0,
                 pulled: 0,
             };
-            let got = match stream_reader(&mut src, &[], file_len, 64) {
+            let got = match stream_reader(&mut src, &[], file_len, 64, false) {
                 Err(LoadError::Parse(err)) => err,
                 Err(err) => {
                     missed.push(format!("pad file_len {file_len}: {err}"));
@@ -3794,7 +3842,7 @@ Coordinates of Component 1
                     reads: 0,
                     pulled: 0,
                 };
-                let got = stream_reader(&mut src, &[], file_len, window)
+                let got = stream_reader(&mut src, &[], file_len, window, false)
                     .unwrap_or_else(|err| panic!("window {window} file_len {file_len}: {err}"));
                 assert_eq!(got, want, "window {window} file_len {file_len}");
             }
@@ -3812,7 +3860,7 @@ Coordinates of Component 1
                 reads: 0,
                 pulled: 0,
             };
-            let got = stream_reader(&mut src, &[], file_len, window).unwrap_err();
+            let got = stream_reader(&mut src, &[], file_len, window, false).unwrap_err();
             assert_eq!(got.to_string(), want_err.to_string(), "file_len {file_len}");
             assert_eq!(src.reads, 2, "file_len {file_len} reads {}", src.reads);
             assert_eq!(
@@ -3845,7 +3893,7 @@ Coordinates of Component 1
             reads: 0,
             pulled: 0,
         };
-        let err = stream_reader(&mut src, &[], file_len, window).unwrap_err();
+        let err = stream_reader(&mut src, &[], file_len, window, false).unwrap_err();
         (err, src.reads, src.pulled)
     }
 
@@ -3911,7 +3959,7 @@ Coordinates of Component 1
                 reads: 0,
                 pulled: 0,
             };
-            let got = stream_reader(&mut src, &[], bytes.len() as u64, window).unwrap_err();
+            let got = stream_reader(&mut src, &[], bytes.len() as u64, window, false).unwrap_err();
             assert_eq!(src.reads, 1, "{label} file");
             assert_eq!(src.pulled, window, "{label} file pulled {}", src.pulled);
             if match_located {
@@ -3980,7 +4028,7 @@ Coordinates of Component 1
                 data: &bytes,
                 zeros: 0,
             };
-            let got = stream_reader(&mut src, &[], file_len, bytes.len()).unwrap_err();
+            let got = stream_reader(&mut src, &[], file_len, bytes.len(), false).unwrap_err();
             assert_eq!(got.to_string(), want.to_string(), "file_len {file_len}");
             assert_eq!(src.zeros, 1, "file_len {file_len}");
             let LoadError::Parse(err) = got else {
@@ -4038,7 +4086,7 @@ Coordinates of Component 1
                 reads: 0,
                 pulled: 0,
             };
-            match stream_reader(&mut src, &[], bytes.len() as u64, window) {
+            match stream_reader(&mut src, &[], bytes.len() as u64, window, false) {
                 Err(super::LoadError::Parse(located)) => {
                     assert_eq!(located.line, line);
                     assert_eq!(
@@ -4070,7 +4118,7 @@ Coordinates of Component 1
             reads: 0,
             pulled: 0,
         };
-        let got = stream_reader(&mut src, &[], 200 * 1024 * 1024, window).unwrap_err();
+        let got = stream_reader(&mut src, &[], 200 * 1024 * 1024, window, false).unwrap_err();
         assert_eq!(got.to_string(), want.to_string());
         assert!(src.reads <= 2, "reads {} pulled {}", src.reads, src.pulled);
         assert!(src.pulled <= window * 2, "pulled {}", src.pulled);
@@ -4109,7 +4157,7 @@ Forces of Component 1
             reads: 0,
             pulled: 0,
         };
-        let got = stream_reader(&mut src, &[], bytes.len() as u64, window).unwrap_err();
+        let got = stream_reader(&mut src, &[], bytes.len() as u64, window, false).unwrap_err();
         assert!(got.to_string().contains("invalid float: Forces"), "{got}");
         assert!(src.reads <= 2, "reads {} pulled {}", src.reads, src.pulled);
         assert!(src.pulled <= window * 2, "pulled {}", src.pulled);
@@ -4154,7 +4202,7 @@ Velocities of Component 1
             reads: 0,
             pulled: 0,
         };
-        let got = stream_reader(&mut src, &[], bytes.len() as u64, window).unwrap_err();
+        let got = stream_reader(&mut src, &[], bytes.len() as u64, window, false).unwrap_err();
         assert_eq!(got.to_string(), want.to_string());
     }
 
@@ -4211,7 +4259,7 @@ Velocities of Component 1
             data: bytes,
             calls: Vec::new(),
         };
-        let got = stream_reader(&mut src, &[], bytes.len() as u64, window).unwrap_err();
+        let got = stream_reader(&mut src, &[], bytes.len() as u64, window, false).unwrap_err();
         assert_eq!(got.to_string(), want.to_string());
         assert!(
             src.calls.iter().all(|&(asked, got)| got > 0 || asked == 1),
@@ -4226,7 +4274,8 @@ Velocities of Component 1
             data: bytes,
             calls: Vec::new(),
         };
-        let got = stream_reader(&mut exact, &[], bytes.len() as u64, bytes.len()).unwrap_err();
+        let got =
+            stream_reader(&mut exact, &[], bytes.len() as u64, bytes.len(), false).unwrap_err();
         assert_eq!(got.to_string(), want.to_string());
         assert!(
             exact
@@ -4249,7 +4298,7 @@ Velocities of Component 1
             data: bytes,
             calls: Vec::new(),
         };
-        let got = stream_reader(&mut src, &[], bytes.len() as u64, window).unwrap_err();
+        let got = stream_reader(&mut src, &[], bytes.len() as u64, window, false).unwrap_err();
         assert_eq!(got.to_string(), want.to_string());
         assert!(
             src.calls.iter().all(|&(asked, got)| got > 0 || asked == 1),
@@ -4279,7 +4328,7 @@ Velocities of Component 1
         }
         for (window, cap) in [(64, 23), (200, 7), (bytes.len(), 100)] {
             let mut src = Chunked { data: &bytes, cap };
-            let got = stream_reader(&mut src, &[], bytes.len() as u64, window)
+            let got = stream_reader(&mut src, &[], bytes.len() as u64, window, false)
                 .unwrap_or_else(|err| panic!("window {window} cap {cap}: {err}"));
             assert_eq!(got, want, "window {window} cap {cap}");
         }
@@ -4320,7 +4369,7 @@ Coordinates of Component 1
             reads: 0,
             pulled: 0,
         };
-        let got = stream_reader(&mut src, &[], bytes.len() as u64, window).unwrap_err();
+        let got = stream_reader(&mut src, &[], bytes.len() as u64, window, false).unwrap_err();
         assert!(got.to_string().contains("ids_persistent"), "{got}");
         assert!(
             src.pulled > window,
@@ -7310,7 +7359,8 @@ fn read_phased_nonfile(
         let t_all = std::time::Instant::now();
         // A pipe has no file length. Zero keeps the window reader from
         // treating a reported length of 0 as a known end, and from
-        // slurping. `stream_frames` passes the same length.
+        // slurping. The pipe flag is separate: this path is only a
+        // non-file, so a zero length is not what selects the pipe parser.
         // Fewer than four bytes is the whole pipe: `take(4)` stopped at
         // end of file. That pipe uses the same one-buffer parser as a
         // regular file of that size.
@@ -7320,7 +7370,7 @@ fn read_phased_nonfile(
                 Err(err) => return Err(public_load_error(err)),
             }
         } else {
-            stream_reader(&mut file, &magic, 0, 8 << 20).map_err(public_load_error)?
+            stream_reader(&mut file, &magic, 0, 8 << 20, true).map_err(public_load_error)?
         };
         let elapsed = t_all.elapsed().as_secs_f64();
         let n_frames = frames.len() as u64;
@@ -9677,7 +9727,7 @@ mod nonfile_phased {
                     reads: 0,
                     pulled: 0,
                 };
-                let err = stream_reader(&mut src, &[], 0, 8 << 20).expect_err("parsed");
+                let err = stream_reader(&mut src, &[], 0, 8 << 20, true).expect_err("parsed");
                 (err.to_string(), src.reads, src.pulled)
             });
             assert!(
@@ -10228,6 +10278,7 @@ mod nonfile_phased {
         ///
         /// The production window is 8 MiB. These inputs fit in it. A smaller
         /// window is the same read when it still holds the whole buffer.
+        /// Length 0 means the end is not known. The pipe flag is separate.
         fn pipe_plain(
             bytes: &[u8],
             window: usize,
@@ -10236,7 +10287,7 @@ mod nonfile_phased {
                 return super::super::frames_from_short_pipe(bytes);
             }
             let mut cur = std::io::Cursor::new(&bytes[4..]);
-            super::super::stream_reader(&mut cur, &bytes[..4], 0, window.max(1))
+            super::super::stream_reader(&mut cur, &bytes[..4], 0, window.max(1), true)
         }
 
         fn file_plain(bytes: &[u8]) -> Result<Vec<crate::types::ConFrame>, LoadError> {
@@ -10371,6 +10422,86 @@ mod nonfile_phased {
                 failures.extend(check_readers(dir.path(), name, bytes, None, &readers));
             }
             assert!(failures.is_empty(), "{}", failures.join("\n"));
+        }
+
+        /// A regular file past the one-buffer cutoff keeps the raw UTF-8 error.
+        ///
+        /// The file is sparse: one byte past 128 MiB, with byte 20 replaced.
+        /// The same prefix as its own file stays on the one-buffer parser.
+        #[test]
+        fn large_regular_file_keeps_the_raw_utf8_error() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut prefix = plain_fixture();
+            prefix[20] = 0x80;
+            let wide = dir.path().join("wide.con");
+            let mut file = std::fs::File::create(&wide).unwrap();
+            let wide_len = 128 * 1024 * 1024 + 1;
+            file.set_len(wide_len).unwrap();
+            file.write_all(&prefix).unwrap();
+            drop(file);
+            assert!(std::fs::metadata(&wide).unwrap().len() > 128 * 1024 * 1024);
+            let small = dir.path().join("small.con");
+            std::fs::write(&small, &prefix).unwrap();
+            let utf8 = "other: invalid utf-8 sequence of 1 bytes from index 20";
+            for (name, which, _) in serial_readers() {
+                let wide_err = run_reader(&wide, which).expect_err(name);
+                assert!(wide_err.starts_with(utf8), "{name} wide {wide_err}");
+                let small_err = run_reader(&small, which).expect_err(name);
+                assert!(
+                    small_err.starts_with("ValidationError line 2 frame 0:"),
+                    "{name} small {small_err}"
+                );
+            }
+        }
+
+        /// A regular file whose reported length is 0 keeps the raw UTF-8 error.
+        ///
+        /// `/proc/self/auxv` is a regular file, `st_size` is 0, and the body
+        /// is not UTF-8. Each of the five readers returns [`LoadError::Utf8`].
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn zero_length_regular_file_keeps_the_raw_utf8_error() {
+            let path = std::path::Path::new("/proc/self/auxv");
+            let meta = std::fs::metadata(path).expect("auxv metadata");
+            assert!(meta.file_type().is_file(), "auxv is not a regular file");
+            assert_eq!(meta.len(), 0, "auxv st_size");
+            let body = std::fs::read(path).expect("auxv body");
+            assert!(
+                std::str::from_utf8(&body).is_err(),
+                "auxv was valid UTF-8 ({} bytes)",
+                body.len()
+            );
+
+            let mut missed = Vec::new();
+            for (name, which, _) in serial_readers() {
+                let class = match which {
+                    Which::All => match read_all_frames(path) {
+                        Ok(frames) => format!("ok n={}", frames.len()),
+                        Err(err) => match err.downcast_ref::<LoadError>() {
+                            Some(LoadError::Utf8(_)) => String::new(),
+                            Some(load) => explain_load(load),
+                            None => explain_box(err.as_ref()),
+                        },
+                    },
+                    Which::Located(threads) => match read_all_frames_located(path, threads) {
+                        Ok(frames) => format!("ok n={}", frames.len()),
+                        Err(LoadError::Utf8(_)) => String::new(),
+                        Err(load) => explain_load(&load),
+                    },
+                    Which::Phased(threads) => match read_all_frames_phased(path, threads) {
+                        Ok(got) => format!("ok n={}", got.frames.len()),
+                        Err(err) => match err.downcast_ref::<LoadError>() {
+                            Some(LoadError::Utf8(_)) => String::new(),
+                            Some(load) => explain_load(load),
+                            None => explain_box(err.as_ref()),
+                        },
+                    },
+                };
+                if !class.is_empty() {
+                    missed.push(format!("{name} {class}"));
+                }
+            }
+            assert!(missed.is_empty(), "{}", missed.join("\n"));
         }
 
         /// Every input of one, two, or three bytes. The pipe decision and the

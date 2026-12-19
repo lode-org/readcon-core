@@ -16,7 +16,11 @@ of those bytes, for every such input. Three zstd magic bytes are
 error at line 2, frame 0. It used to be `invalid JSON metadata on
 line 2: EOF while parsing an object at line 1 column 1` on the
 pipe. A plain pipe of four or more bytes reports the same error
-as a regular file when a byte is not UTF-8. `\n{\x80A` is
+as a regular file that fits in one buffer, when a byte is not
+UTF-8. A regular file past that cutoff keeps the raw UTF-8
+error. A regular file whose reported length is 0 keeps that
+same error. A length of 0 is not what selects the pipe.
+`\n{\x80A` is
 `CON validation failed: invalid UTF-8` at line 2, frame 0. The
 pipe used to report `invalid JSON metadata on line 2: EOF while
 parsing an object at line 1 column 1`. A finished frame plus a
@@ -33,11 +37,13 @@ still opened twice by `read_all_frames` and three times on the
 serial phased path.
 
 Release builds, one core (`taskset -c 0`), eight interleaved
-runs. Median milliseconds, this tree over the parent: plain
-`read_all_frames` 871.333 / 869.477, plain phased 863.861 /
-873.631, gzip `read_all_frames` 904.979 / 901.370, gzip phased
-913.718 / 906.130. `rchar` and `syscr` matched on every run.
-Plain `read_all_frames` was 134218121 and 23, plain phased
-134218125 and 24, and both gzip readers 1887396 and 7. Plain
-`VmHWM` stayed inside 360772 to 360984 KiB. Gzip readers stayed
-inside 470284 to 470488 KiB and 472104 to 472360 KiB.
+runs. Median milliseconds, this tree over the parent. The
+stock file is 134168000 bytes: `read_all_frames` 225.538 /
+225.663, phased 221.141 / 219.214. A plain file of 134218026
+bytes: `read_all_frames` 852.083 / 852.736, phased 855.679 /
+852.450. No median is more than 1% slower than the parent.
+`rchar` and `syscr` matched on every run. The stock file was
+103 and 6 for `read_all_frames`, and 107 and 7 for phased.
+The longer file was 134218121 and 23, and 134218125 and 24.
+Stock `VmHWM` stayed inside 264276 to 264528 KiB. The longer
+file stayed inside 360760 to 360988 KiB.
