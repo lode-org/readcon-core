@@ -27,7 +27,9 @@ function _read_con_from_fifo(source::String; timeout::Float64=90.0)
         end
         wait(reader)
         close(timer)
-        if timed_out[] && process_running(writer)
+        # A reader that exits before it opens the pipe leaves the writer
+        # blocked in its own open, so a writer still running is stopped.
+        if process_running(writer)
             kill(writer)
         end
         wait(writer)
