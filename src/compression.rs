@@ -129,13 +129,29 @@ impl ByteSource {
 }
 
 /// Load `path` for a parse. See [`ByteSource`].
+///
+/// A regular file is probed with one `read`, and gzip or zstd input is
+/// opened again for the decoder. Anything else, such as a named pipe, is
+/// opened once. The probe reads until four bytes or end of input, and
+/// those bytes stay in front of the rest of that handle. A second open of
+/// a pipe waits for a new writer, and the bytes already queued are lost.
 pub fn read_bytes_owned(path: &Path) -> Result<ByteSource, Box<dyn std::error::Error>> {
     let mut file = std::fs::File::open(path)?;
     let metadata = file.metadata()?;
+    let is_file = metadata.is_file();
     let mut magic = [0u8; 4];
-    let n = (&mut file).take(4).read(&mut magic)?;
+    let n = if is_file {
+        (&mut file).take(4).read(&mut magic)?
+    } else {
+        // A pipe returns only the bytes queued at the moment of a `read`,
+        // so one short read is not the end of the probe.
+        let mut probe = Vec::with_capacity(4);
+        (&mut file).take(4).read_to_end(&mut probe)?;
+        magic[..probe.len()].copy_from_slice(&probe);
+        probe.len()
+    };
     match detect_compression(&magic[..n]) {
-        Compression::None if metadata.is_file() && metadata.len() >= MMAP_THRESHOLD => {
+        Compression::None if is_file && metadata.len() >= MMAP_THRESHOLD => {
             let map = unsafe { memmap2::Mmap::map(&file)? };
             Ok(ByteSource::Map(map))
         }
@@ -144,6 +160,12 @@ pub fn read_bytes_owned(path: &Path) -> Result<ByteSource, Box<dyn std::error::E
             bytes.extend_from_slice(&magic[..n]);
             file.read_to_end(&mut bytes)?;
             Ok(ByteSource::Buf(bytes))
+        }
+        Compression::Gzip | Compression::Zstd if !is_file => {
+            let mut compressed = Vec::with_capacity(4);
+            compressed.extend_from_slice(&magic[..n]);
+            file.read_to_end(&mut compressed)?;
+            Ok(ByteSource::Buf(inflate_owned(compressed)?))
         }
         Compression::Gzip | Compression::Zstd => {
             drop(file);

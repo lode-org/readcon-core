@@ -934,4 +934,5 @@ end
 
     include("test_conformance_goldens.jl")
     include("test_write_con_roundtrip.jl")
+    include("test_fifo_input.jl")
 end
