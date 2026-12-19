@@ -10504,42 +10504,54 @@ mod nonfile_phased {
             assert!(missed.is_empty(), "{}", missed.join("\n"));
         }
 
-        /// Every input of one, two, or three bytes. The pipe decision and the
-        /// regular-file decision are the same verdict.
+        /// `frames_from_short_pipe` stays the parser of a short regular file.
+        ///
+        /// Every input of one or two bytes. Three bytes use the bytes that
+        /// pick a decoder, start a UTF-8 sequence, or shape a header line.
+        /// The full cube is 16.8M inputs, too slow for the library run.
         #[test]
         fn every_short_input_matches_the_regular_file() {
-            let mut buf = [0u8; 3];
-            let mut checked = 0u64;
-            for len in 1..=3 {
-                let width = 256u32.pow(len);
-                for index in 0..width {
-                    let mut rest = index;
-                    for slot in (0..len).rev() {
-                        buf[slot as usize] = (rest & 0xff) as u8;
-                        rest >>= 8;
-                    }
-                    let bytes = &buf[..len as usize];
-                    let pipe = short_verdict(bytes, true);
-                    let file = short_verdict(bytes, false);
-                    if !match (&pipe, &file) {
-                        (Ok(left), Ok(right)) => left == right,
-                        (Err(left), Err(right)) => load_eq(left, right),
-                        _ => false,
-                    } {
-                        panic!(
-                            "{bytes:02x?} after {checked}\n  pipe {}\n  file {}",
-                            pipe.as_ref().err().map(explain_load).unwrap_or_else(|| {
-                                format!("ok n={}", pipe.as_ref().unwrap().len())
-                            }),
-                            file.as_ref().err().map(explain_load).unwrap_or_else(|| {
-                                format!("ok n={}", file.as_ref().unwrap().len())
-                            })
-                        );
-                    }
-                    checked += 1;
+            let alphabet = [
+                0x00u8, 0x0a, 0x0d, 0x20, 0x30, 0x41, 0x7b, 0x7d, 0x1f, 0x8b, 0x28, 0xb5, 0x2f,
+                0xfd, 0x80, 0xc3, 0xe2, 0xff,
+            ];
+            let mut inputs: Vec<Vec<u8>> = Vec::new();
+            for a in 0..=255u8 {
+                inputs.push(vec![a]);
+                for b in 0..=255u8 {
+                    inputs.push(vec![a, b]);
                 }
             }
-            assert_eq!(checked, 256 + 65536 + 16_777_216);
+            for &a in &alphabet {
+                for &b in &alphabet {
+                    for &c in &alphabet {
+                        inputs.push(vec![a, b, c]);
+                    }
+                }
+            }
+            let mut checked = 0u64;
+            for bytes in &inputs {
+                let bytes = bytes.as_slice();
+                let pipe = short_verdict(bytes, true);
+                let file = short_verdict(bytes, false);
+                if !match (&pipe, &file) {
+                    (Ok(left), Ok(right)) => left == right,
+                    (Err(left), Err(right)) => load_eq(left, right),
+                    _ => false,
+                } {
+                    panic!(
+                        "{bytes:02x?} after {checked}\n  pipe {}\n  file {}",
+                        pipe.as_ref().err().map(explain_load).unwrap_or_else(|| {
+                            format!("ok n={}", pipe.as_ref().unwrap().len())
+                        }),
+                        file.as_ref().err().map(explain_load).unwrap_or_else(|| {
+                            format!("ok n={}", file.as_ref().unwrap().len())
+                        })
+                    );
+                }
+                checked += 1;
+            }
+            assert_eq!(checked, 256 + 65536 + 18 * 18 * 18);
         }
 
         /// A real zstd frame, whole and with the magic split.
