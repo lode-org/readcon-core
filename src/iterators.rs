@@ -1809,13 +1809,15 @@ fn public_load_error(err: LoadError) -> Box<dyn std::error::Error> {
 
 /// Read plain text in windows and parse each complete frame before the next
 /// window. The window is a few mebibytes, so the file is not resident with
-/// the finished frames. Gzip and zstd are inflated into the same window.
+/// the finished frames. Gzip and zstd are inflated into one buffer.
+///
+/// A regular file is opened again for that inflate, as before. A pipe is
+/// not: the magic bytes stay on the handle that read them.
 fn stream_frames(path: &Path) -> Result<Vec<types::ConFrame>, LoadError> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).map_err(LoadError::Io)?;
-    let mut magic = [0u8; 4];
-    let n = file.read(&mut magic).map_err(LoadError::Io)?;
-    let compression = crate::compression::detect_compression(&magic[..n]);
+    let sniff = sniff_magic(&mut file).map_err(LoadError::Io)?;
+    let compression = crate::compression::detect_compression(sniff.bytes());
     if matches!(compression, crate::compression::Compression::None) {
         let file_len = path.metadata().map(|m| m.len()).unwrap_or(0);
         // A modest plain file stays mapped, the same way the coordinate
@@ -1829,24 +1831,115 @@ fn stream_frames(path: &Path) -> Result<Vec<types::ConFrame>, LoadError> {
             let source = crate::compression::read_bytes_owned(path).map_err(load_error_from_box)?;
             return frames_from_bytes_located(source.as_slice(), Some(1)).map_err(LoadError::Parse);
         }
-        return stream_reader(&mut file, &magic[..n], file_len, 8 << 20);
+        // The sniff hit end of file before four bytes. That is the whole
+        // pipe. A regular file of that size is one buffer, and the pipe
+        // uses that parser for every one of those bytes.
+        if file_len == 0 && sniff.saw_eof && sniff.n > 0 && sniff.n < 4 {
+            return frames_from_short_pipe(sniff.bytes());
+        }
+        return stream_reader(&mut file, sniff.bytes(), file_len, 8 << 20);
     }
-    drop(file);
-    // Indexed members inflate straight into one buffer. The plain bytes
-    // are parsed in place, so a gzip file is not copied into a `String`.
-    let bytes = crate::compression::read_file_bytes(path).map_err(load_error_from_box)?;
-    let budget = crate::compression::decode_thread_budget();
-    let threads = if budget >= 2 { Some(budget) } else { Some(1) };
-    frames_from_bytes_located(&bytes, threads).map_err(LoadError::Parse)
+    let seekable = match sniff.seekable {
+        Some(value) => value,
+        None => handle_is_seekable(&mut file),
+    };
+    if seekable {
+        drop(file);
+        // Indexed members inflate straight into one buffer. The plain bytes
+        // are parsed in place, so a gzip file is not copied into a `String`.
+        let bytes = crate::compression::read_file_bytes(path).map_err(load_error_from_box)?;
+        return parse_inflated(&bytes);
+    }
+    let mut compressed = sniff.bytes().to_vec();
+    file.read_to_end(&mut compressed).map_err(LoadError::Io)?;
+    let plain = crate::compression::inflate_owned(compressed).map_err(load_error_from_box)?;
+    parse_inflated(&plain)
 }
 
-/// Decode `bytes`. At end of input, a hard parse error in the valid prefix
-/// wins over a trailing non-UTF-8 byte, so that byte does not hide it.
-fn utf8_text(bytes: &[u8], eof: bool) -> Result<&str, LoadError> {
+struct MagicSniff {
+    buf: [u8; 4],
+    n: usize,
+    /// A `read` returned 0. Fewer than four bytes means this is the whole input.
+    saw_eof: bool,
+    /// Set when a short read had to be told apart from a pipe.
+    seekable: Option<bool>,
+}
+
+impl MagicSniff {
+    fn bytes(&self) -> &[u8] {
+        &self.buf[..self.n]
+    }
+}
+
+/// Up to four magic bytes from `file`.
+///
+/// One `read` is enough for a regular file: a short count is the end.
+/// A pipe can return the bytes already queued, so a short count is filled
+/// until four bytes or end of file. A file of four bytes or more is one
+/// `read` and no `lseek`.
+fn sniff_magic(file: &mut std::fs::File) -> Result<MagicSniff, std::io::Error> {
+    use std::io::Read;
+    let mut sniff = MagicSniff {
+        buf: [0; 4],
+        n: 0,
+        saw_eof: false,
+        seekable: None,
+    };
+    sniff.n = file.read(&mut sniff.buf)?;
+    if sniff.n == 0 {
+        sniff.saw_eof = true;
+        return Ok(sniff);
+    }
+    if sniff.n == 4 {
+        return Ok(sniff);
+    }
+    if handle_is_seekable(file) {
+        sniff.seekable = Some(true);
+        return Ok(sniff);
+    }
+    sniff.seekable = Some(false);
+    while sniff.n < 4 {
+        let mut more = [0u8; 4];
+        let got = file.read(&mut more[..4 - sniff.n])?;
+        if got == 0 {
+            sniff.saw_eof = true;
+            break;
+        }
+        sniff.buf[sniff.n..sniff.n + got].copy_from_slice(&more[..got]);
+        sniff.n += got;
+    }
+    Ok(sniff)
+}
+
+fn handle_is_seekable(file: &mut std::fs::File) -> bool {
+    use std::io::Seek;
+    file.stream_position().is_ok()
+}
+
+fn parse_inflated(bytes: &[u8]) -> Result<Vec<types::ConFrame>, LoadError> {
+    let budget = crate::compression::decode_thread_budget();
+    let threads = if budget >= 2 { Some(budget) } else { Some(1) };
+    frames_from_bytes_located(bytes, threads).map_err(LoadError::Parse)
+}
+
+/// Whole pipe, shorter than the magic probe.
+///
+/// A regular file of this size is one buffer. The window reader is a
+/// different decision: a hard error in the valid prefix can hide a
+/// trailing byte that is not UTF-8.
+fn frames_from_short_pipe(bytes: &[u8]) -> Result<Vec<types::ConFrame>, LoadError> {
+    frames_from_bytes_located(bytes, Some(1)).map_err(LoadError::Parse)
+}
+
+/// Decode `bytes`.
+///
+/// A regular file uses the byte cursor. A window that is not UTF-8 uses
+/// that cursor too, so a pipe reports the file's class. A cut window whose
+/// cursor still needs input keeps the raw UTF-8 error.
+fn utf8_text(bytes: &[u8], eof: bool, line_base: u32, frame_base: u64) -> Result<&str, LoadError> {
     match std::str::from_utf8(bytes) {
         Ok(text) => Ok(text),
-        Err(err) if eof => earlier_parse_or_utf8(bytes, err),
-        Err(err) => Err(LoadError::Utf8(err)),
+        Err(err) => Err(plain_window_error(bytes, eof, err, line_base, frame_base)),
     }
 }
 
@@ -1862,20 +1955,40 @@ fn error_needs_more_input(error: &error::ParseError) -> bool {
     )
 }
 
-fn earlier_parse_or_utf8(bytes: &[u8], err: std::str::Utf8Error) -> Result<&str, LoadError> {
-    let valid = err.valid_up_to();
-    if valid > 0 {
-        if let Ok(prefix) = std::str::from_utf8(&bytes[..valid]) {
-            if let Err(located) = frames_from_text_located(prefix, Some(1)) {
-                // A frame cut off by the bad byte is still the UTF-8 error.
-                // A finished frame that already failed is the error to keep.
-                if !error_needs_more_input(&located.error) {
-                    return Err(LoadError::Parse(located));
-                }
-            }
+/// The byte cursor's error for a window that is not UTF-8.
+///
+/// Kept out of the parse loop. A large plain file never takes this path,
+/// and inlining it would sit the cursor's parser in that loop.
+#[cold]
+#[inline(never)]
+fn plain_window_error(
+    bytes: &[u8],
+    eof: bool,
+    err: std::str::Utf8Error,
+    line_base: u32,
+    frame_base: u64,
+) -> LoadError {
+    match collect_bytes_located(bytes) {
+        Err(located) if eof || !error_needs_more_input(&located.error) => {
+            LoadError::Parse(shift_located(located, line_base, frame_base))
         }
+        _ => LoadError::Utf8(err),
     }
-    Err(LoadError::Utf8(err))
+}
+
+fn shift_located(
+    located: error::LocatedParseError,
+    line_base: u32,
+    frame_base: u64,
+) -> error::LocatedParseError {
+    if line_base == 0 && frame_base == 0 {
+        return located;
+    }
+    error::LocatedParseError::new(
+        located.error,
+        located.line.saturating_add(line_base),
+        located.frame_index.saturating_add(frame_base),
+    )
 }
 
 /// Missing newline-terminated lines of a legacy velocity block whose first
@@ -2307,7 +2420,7 @@ fn stream_reader(
             }
         };
         let taken = {
-            let text = utf8_text(&buf[..end], eof)?;
+            let text = utf8_text(&buf[..end], eof, line_base, frames.len() as u64)?;
             take_complete_frames(text, eof, line_base, frames.len() as u64)
         };
         // A short read may already be the whole file. One more read tells
@@ -2327,7 +2440,7 @@ fn stream_reader(
             other => other?,
         };
         let (parsed, consumed, held, shortfall) = {
-            let text = utf8_text(&buf[..end], eof)?;
+            let text = utf8_text(&buf[..end], eof, line_base, frames.len() as u64)?;
             let (parsed, consumed, held) = taken;
             let shortfall = if consumed == 0 && !eof && held {
                 legacy_confirmed_shortfall(text)
@@ -7198,7 +7311,17 @@ fn read_phased_nonfile(
         // A pipe has no file length. Zero keeps the window reader from
         // treating a reported length of 0 as a known end, and from
         // slurping. `stream_frames` passes the same length.
-        let frames = stream_reader(&mut file, &magic, 0, 8 << 20).map_err(public_load_error)?;
+        // Fewer than four bytes is the whole pipe: `take(4)` stopped at
+        // end of file. That pipe uses the same one-buffer parser as a
+        // regular file of that size.
+        let frames = if magic.len() < 4 {
+            match frames_from_short_pipe(&magic) {
+                Ok(frames) => frames,
+                Err(err) => return Err(public_load_error(err)),
+            }
+        } else {
+            stream_reader(&mut file, &magic, 0, 8 << 20).map_err(public_load_error)?
+        };
         let elapsed = t_all.elapsed().as_secs_f64();
         let n_frames = frames.len() as u64;
         return Ok(PhasedFrames {
@@ -9695,5 +9818,612 @@ mod nonfile_phased {
             !fifo_err.contains("utf-8") && !fifo_err.contains("UTF-8"),
             "{fifo_err}"
         );
+    }
+
+    /// A fifo and the same bytes in a regular file.
+    ///
+    /// The reader runs on its own thread. A second open of a fifo waits for
+    /// a new writer, so a hang is a timeout here instead of a stuck test.
+    #[cfg(target_os = "linux")]
+    mod fifo_file_match {
+        use super::super::{
+            LoadError, read_all_frames, read_all_frames_located, read_all_frames_phased,
+        };
+        use super::{make_fifo, plain_fixture};
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::path::Path;
+        use std::time::Duration;
+
+        #[derive(Clone, Copy)]
+        enum Which {
+            All,
+            Located(Option<usize>),
+            Phased(Option<usize>),
+        }
+
+        fn explain_box(err: &(dyn std::error::Error + 'static)) -> String {
+            if let Some(located) = err.downcast_ref::<crate::error::LocatedParseError>() {
+                format!(
+                    "{} line {} frame {}: {}",
+                    located.error.class_name(),
+                    located.line,
+                    located.frame_index,
+                    located
+                )
+            } else {
+                format!("other: {err}")
+            }
+        }
+
+        fn explain_load(err: &LoadError) -> String {
+            match err {
+                LoadError::Parse(located) => format!(
+                    "{} line {} frame {}: {}",
+                    located.error.class_name(),
+                    located.line,
+                    located.frame_index,
+                    located
+                ),
+                other => format!("other: {other}"),
+            }
+        }
+
+        fn run_reader(
+            path: &Path,
+            which: Which,
+        ) -> Result<(Vec<crate::types::ConFrame>, usize), String> {
+            match which {
+                Which::All => match read_all_frames(path) {
+                    Ok(frames) => Ok((frames, 0)),
+                    Err(err) => Err(explain_box(err.as_ref())),
+                },
+                Which::Located(threads) => match read_all_frames_located(path, threads) {
+                    Ok(frames) => Ok((frames, 0)),
+                    Err(err) => Err(explain_load(&err)),
+                },
+                Which::Phased(threads) => match read_all_frames_phased(path, threads) {
+                    Ok(got) => Ok((got.frames, got.n_bytes)),
+                    Err(err) => Err(explain_box(err.as_ref())),
+                },
+            }
+        }
+
+        fn read_timed(
+            path: &Path,
+            which: Which,
+        ) -> Result<(Vec<crate::types::ConFrame>, usize), String> {
+            let path = path.to_path_buf();
+            let kick = path.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let _ = tx.send(run_reader(&path, which));
+            });
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(value) => {
+                    handle.join().expect("reader thread");
+                    value
+                }
+                Err(_) => {
+                    // A second open is waiting for a writer. `O_NONBLOCK`
+                    // returns at once when no reader is in `open`.
+                    let _ = std::fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(&kick);
+                    let _ = handle.join();
+                    Err("timeout".to_string())
+                }
+            }
+        }
+
+        fn wait_drained(out: &std::fs::File) -> std::io::Result<()> {
+            let start = std::time::Instant::now();
+            loop {
+                let mut avail: libc::c_int = 0;
+                // SAFETY: `out` is the write end. `FIONREAD` stores the queued count.
+                let rc = unsafe { libc::ioctl(out.as_raw_fd(), libc::FIONREAD, &mut avail) };
+                if rc != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if avail == 0 {
+                    return Ok(());
+                }
+                if start.elapsed() > Duration::from_secs(5) {
+                    return Err(std::io::Error::other("queued bytes were not read"));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        fn spawn_writer(
+            path: &Path,
+            bytes: Vec<u8>,
+            cut: Option<usize>,
+        ) -> std::thread::JoinHandle<std::io::Result<()>> {
+            let path = path.to_path_buf();
+            std::thread::spawn(move || {
+                let mut out = std::fs::File::create(&path)?;
+                let cut = cut.unwrap_or(bytes.len()).min(bytes.len());
+                out.write_all(&bytes[..cut])?;
+                if cut < bytes.len() {
+                    wait_drained(&out)?;
+                    out.write_all(&bytes[cut..])?;
+                }
+                Ok(())
+            })
+        }
+
+        fn mismatch(
+            label: &str,
+            fifo: Result<(Vec<crate::types::ConFrame>, usize), String>,
+            file: Result<(Vec<crate::types::ConFrame>, usize), String>,
+            compare_bytes: bool,
+        ) -> Option<String> {
+            match (fifo, file) {
+                (Ok((left, left_n)), Ok((right, right_n))) => {
+                    if left != right {
+                        return Some(format!(
+                            "{label} frames differ: fifo {} file {}",
+                            left.len(),
+                            right.len()
+                        ));
+                    }
+                    if compare_bytes && left_n != right_n {
+                        return Some(format!("{label} nbytes fifo {left_n} file {right_n}"));
+                    }
+                    None
+                }
+                (Err(left), Err(right)) if left == right => None,
+                (Err(left), Err(right)) => Some(format!("{label}\n  fifo {left}\n  file {right}")),
+                (Ok((frames, n)), Err(err)) => Some(format!(
+                    "{label} fifo ok n={} nbytes={n} file {err}",
+                    frames.len()
+                )),
+                (Err(err), Ok((frames, n))) => Some(format!(
+                    "{label} fifo {err} file ok n={} nbytes={n}",
+                    frames.len()
+                )),
+            }
+        }
+
+        /// Readers that stay on one thread. `Some(2)` is a different open path.
+        fn serial_readers() -> [(&'static str, Which, bool); 5] {
+            [
+                ("all", Which::All, false),
+                ("located", Which::Located(None), false),
+                ("located1", Which::Located(Some(1)), false),
+                ("phased", Which::Phased(None), true),
+                ("one", Which::Phased(Some(1)), true),
+            ]
+        }
+
+        fn check_readers(
+            dir: &Path,
+            name: &str,
+            bytes: &[u8],
+            cut: Option<usize>,
+            readers: &[(&str, Which, bool)],
+        ) -> Vec<String> {
+            let mut failures = Vec::new();
+            for &(reader, which, compare_bytes) in readers {
+                let label = format!("{name}/{reader}");
+                let path = make_fifo(dir, &label.replace('/', "-"));
+                let writer = spawn_writer(&path, bytes.to_vec(), cut);
+                let fifo = read_timed(&path, which);
+                let wrote = writer.join().expect("writer thread");
+                let regular = dir.join(format!("{}.bin", label.replace('/', "-")));
+                std::fs::write(&regular, bytes).unwrap();
+                let file = run_reader(&regular, which);
+                let mut diff = mismatch(&label, fifo, file, compare_bytes);
+                if diff.is_none() {
+                    if let Err(err) = wrote {
+                        diff = Some(format!("{label} writer {err}"));
+                    }
+                }
+                if let Some(diff) = diff {
+                    failures.push(diff);
+                }
+            }
+            failures
+        }
+
+        fn check_bytes(dir: &Path, name: &str, bytes: &[u8], cut: Option<usize>) -> Vec<String> {
+            let readers = [
+                ("all", Which::All, false),
+                ("located", Which::Located(None), false),
+                ("phased", Which::Phased(None), true),
+                ("one", Which::Phased(Some(1)), true),
+                ("two", Which::Phased(Some(2)), true),
+            ];
+            check_readers(dir, name, bytes, cut, &readers)
+        }
+
+        fn assert_cases(cases: &[(&str, Vec<u8>, Option<usize>)]) {
+            let dir = tempfile::tempdir().unwrap();
+            let mut failures = Vec::new();
+            for (name, bytes, cut) in cases {
+                failures.extend(check_bytes(dir.path(), name, bytes, *cut));
+            }
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+        }
+
+        /// Empty, one byte, a short prefix, and a plain stream split after
+        /// the first byte. Each reader matches that regular file.
+        #[test]
+        fn fifo_plain_reads_match_the_regular_file() {
+            let plain = plain_fixture();
+            assert!(plain.len() > 8, "fixture {}", plain.len());
+            let cases = [
+                ("empty", Vec::new(), None),
+                ("one", plain[..1].to_vec(), None),
+                ("two", plain[..2].to_vec(), None),
+                ("three", plain[..3].to_vec(), None),
+                ("early8", plain[..8].to_vec(), None),
+                ("early40", plain[..40].to_vec(), None),
+                ("split1", plain.clone(), Some(1)),
+                ("split3", plain, Some(3)),
+            ];
+            assert_cases(&cases);
+        }
+
+        /// Gzip on a fifo, including a magic byte that arrives alone.
+        #[test]
+        fn fifo_gzip_reads_match_the_regular_file() {
+            let plain = plain_fixture();
+            let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gzip.write_all(&plain).unwrap();
+            let gzip = gzip.finish().unwrap();
+            assert_eq!(&gzip[..2], b"\x1f\x8b");
+            assert!(gzip.len() > 8, "gzip {}", gzip.len());
+            let cases = [
+                ("whole", gzip.clone(), None),
+                ("split1", gzip.clone(), Some(1)),
+                ("early1", gzip[..1].to_vec(), None),
+                ("early2", gzip[..2].to_vec(), None),
+                ("early3", gzip[..3].to_vec(), None),
+                ("early8", gzip[..8].to_vec(), None),
+            ];
+            assert_cases(&cases);
+        }
+
+        /// Three zstd magic bytes are not a frame. The pipe and the file
+        /// report the same error. A fourth byte makes it compressed input.
+        #[test]
+        fn fifo_zstd_magic_reads_match_the_regular_file() {
+            let three = vec![0x28, 0xb5, 0x2f];
+            let mut four = vec![0x28, 0xb5, 0x2f, 0xfd];
+            four.extend(std::iter::repeat_n(0x11, 64));
+            let cases = [
+                ("three", three.clone(), None),
+                ("three-split1", three, Some(1)),
+                ("four-junk", four.clone(), None),
+                ("four-split1", four.clone(), Some(1)),
+                ("four-split3", four, Some(3)),
+            ];
+            assert_cases(&cases);
+        }
+
+        /// `\n{` plus every third byte. A regular file reports invalid UTF-8
+        /// when that byte is not UTF-8. The pipe must report that too.
+        #[test]
+        fn fifo_nl_brace_byte_matches_the_regular_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let readers = serial_readers();
+            let mut failures = Vec::new();
+            for byte in 0u16..=255 {
+                let bytes = [b'\n', b'{', byte as u8];
+                let name = format!("nl-brace-{byte:02x}");
+                failures.extend(check_readers(dir.path(), &name, &bytes, None, &readers));
+            }
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+        }
+
+        fn parse_eq(left: &crate::error::ParseError, right: &crate::error::ParseError) -> bool {
+            use crate::error::ParseError::{
+                IncompleteEnergySection, IncompleteForceSection, IncompleteFrame, IncompleteHeader,
+                IncompleteSection, IncompleteVelocitySection, IndexOutOfBounds, InvalidCount,
+                InvalidFixedFlag, InvalidMetadataJson, InvalidNumberFormat, InvalidUnits,
+                InvalidVectorLength, Io, MassMismatch, MissingSpecVersion, NonFiniteValue,
+                UnknownSection, UnsupportedSpecVersion, UnsupportedVersion, ValidationError,
+            };
+            match (left, right) {
+                (IncompleteHeader, IncompleteHeader)
+                | (IncompleteFrame, IncompleteFrame)
+                | (IncompleteVelocitySection, IncompleteVelocitySection)
+                | (MissingSpecVersion, MissingSpecVersion)
+                | (IncompleteForceSection, IncompleteForceSection)
+                | (IncompleteEnergySection, IncompleteEnergySection) => true,
+                (
+                    InvalidVectorLength {
+                        expected: a,
+                        found: b,
+                    },
+                    InvalidVectorLength {
+                        expected: c,
+                        found: d,
+                    },
+                ) => a == c && b == d,
+                (InvalidNumberFormat(a), InvalidNumberFormat(b))
+                | (InvalidMetadataJson(a), InvalidMetadataJson(b))
+                | (IncompleteSection(a), IncompleteSection(b))
+                | (UnknownSection(a), UnknownSection(b))
+                | (ValidationError(a), ValidationError(b))
+                | (NonFiniteValue(a), NonFiniteValue(b))
+                | (InvalidFixedFlag(a), InvalidFixedFlag(b))
+                | (InvalidCount(a), InvalidCount(b))
+                | (InvalidUnits(a), InvalidUnits(b))
+                | (Io(a), Io(b)) => a == b,
+                (UnsupportedSpecVersion(a), UnsupportedSpecVersion(b))
+                | (UnsupportedVersion(a), UnsupportedVersion(b)) => a == b,
+                (IndexOutOfBounds { index: a, len: b }, IndexOutOfBounds { index: c, len: d }) => {
+                    a == c && b == d
+                }
+                (
+                    MassMismatch {
+                        symbol: a,
+                        first_mass: b,
+                        found_mass: c,
+                        atom_index: d,
+                    },
+                    MassMismatch {
+                        symbol: e,
+                        first_mass: f,
+                        found_mass: g,
+                        atom_index: h,
+                    },
+                ) => a == e && b.to_bits() == f.to_bits() && c.to_bits() == g.to_bits() && d == h,
+                _ => false,
+            }
+        }
+
+        fn load_eq(left: &LoadError, right: &LoadError) -> bool {
+            match (left, right) {
+                (LoadError::Parse(left), LoadError::Parse(right)) => {
+                    left.line == right.line
+                        && left.frame_index == right.frame_index
+                        && parse_eq(&left.error, &right.error)
+                }
+                (LoadError::Io(left), LoadError::Io(right)) => {
+                    left.kind() == right.kind() && left.to_string() == right.to_string()
+                }
+                (LoadError::Utf8(left), LoadError::Utf8(right)) => {
+                    left.valid_up_to() == right.valid_up_to()
+                        && left.error_len() == right.error_len()
+                }
+                (LoadError::Empty, LoadError::Empty) => true,
+                _ => false,
+            }
+        }
+
+        /// Verdict shared by the serial readers.
+        ///
+        /// A short regular file and a short pipe both end here. Plain bytes
+        /// use the one-buffer parser. Gzip and zstd use the same inflate
+        /// as a finished file of those bytes.
+        fn short_verdict(
+            bytes: &[u8],
+            pipe: bool,
+        ) -> Result<Vec<crate::types::ConFrame>, LoadError> {
+            use crate::compression::Compression;
+            match crate::compression::detect_compression(bytes) {
+                Compression::None => {
+                    if pipe {
+                        super::super::frames_from_short_pipe(bytes)
+                    } else {
+                        super::super::frames_from_bytes_located(bytes, Some(1))
+                            .map_err(LoadError::Parse)
+                    }
+                }
+                Compression::Gzip | Compression::Zstd => {
+                    let plain = crate::compression::inflate_owned(bytes.to_vec())
+                        .map_err(super::super::load_error_from_box)?;
+                    super::super::parse_inflated(&plain)
+                }
+            }
+        }
+
+        /// A plain pipe of four bytes or more, against the one-buffer parser.
+        ///
+        /// The production window is 8 MiB. These inputs fit in it. A smaller
+        /// window is the same read when it still holds the whole buffer.
+        fn pipe_plain(
+            bytes: &[u8],
+            window: usize,
+        ) -> Result<Vec<crate::types::ConFrame>, LoadError> {
+            if bytes.len() < 4 {
+                return super::super::frames_from_short_pipe(bytes);
+            }
+            let mut cur = std::io::Cursor::new(&bytes[4..]);
+            super::super::stream_reader(&mut cur, &bytes[..4], 0, window.max(1))
+        }
+
+        fn file_plain(bytes: &[u8]) -> Result<Vec<crate::types::ConFrame>, LoadError> {
+            super::super::frames_from_bytes_located(bytes, Some(1)).map_err(LoadError::Parse)
+        }
+
+        fn assert_pipe_file(bytes: &[u8], window: usize) {
+            let pipe = pipe_plain(bytes, window);
+            let file = file_plain(bytes);
+            let same = match (&pipe, &file) {
+                (Ok(left), Ok(right)) => left == right,
+                (Err(left), Err(right)) => load_eq(left, right),
+                _ => false,
+            };
+            assert!(
+                same,
+                "window {window} {bytes:02x?}\n  pipe {}\n  file {}",
+                pipe.as_ref()
+                    .err()
+                    .map(explain_load)
+                    .unwrap_or_else(|| { format!("ok n={}", pipe.as_ref().unwrap().len()) }),
+                file.as_ref()
+                    .err()
+                    .map(explain_load)
+                    .unwrap_or_else(|| { format!("ok n={}", file.as_ref().unwrap().len()) })
+            );
+        }
+
+        /// Invalid UTF-8 at several offsets, including a byte past `\n{`,
+        /// a finished frame, and a pad longer than a few words.
+        #[test]
+        fn plain_pipe_utf8_matches_the_file_parser() {
+            let mut samples: Vec<Vec<u8>> = Vec::new();
+            for byte in 0u16..=255 {
+                samples.push(vec![b'\n', b'{', 0x80, byte as u8]);
+            }
+            samples.push(b"\n{\x80AA".to_vec());
+            samples.push(vec![0x80, 0x80, 0x80, 0x80]);
+            samples.push(vec![0x80, 0x81, 0x82, 0x83, 0x84]);
+            samples.push(vec![0x0a, 0x0a, 0x00, 0x80]);
+            samples.push(vec![0x0a, 0x0a, 0x0a, 0x80]);
+            samples.push(vec![0x0a, 0x7b, 0x7d, 0x80]);
+            samples.push(vec![0x0a, 0x7b, 0x00, 0xff]);
+            let fixture = plain_fixture();
+            let mut tail = fixture.clone();
+            tail.push(0x80);
+            samples.push(tail);
+            let mut at20 = fixture.clone();
+            at20[20] = 0x80;
+            samples.push(at20);
+            for offset in [0usize, 4, 20, 40, fixture.len() - 1] {
+                let mut marked = fixture.clone();
+                marked[offset] = 0x80;
+                samples.push(marked);
+            }
+            let mut pad = vec![b'\n', b'{', 0x80];
+            pad.extend(std::iter::repeat_n(b'A', 16384));
+            assert_eq!(pad.len(), 16387);
+            samples.push(pad);
+            let mut second = fixture.clone();
+            second.extend_from_slice(&fixture);
+            let at = fixture.len() + 20;
+            second[at] = 0x80;
+            samples.push(second);
+
+            for bytes in &samples {
+                let fit = (bytes.len() - 4).max(1);
+                assert_pipe_file(bytes, fit);
+                if bytes.len() <= 64 {
+                    assert_pipe_file(bytes, 8 << 20);
+                }
+            }
+            // The bad byte sits in a later window. The line is still the file's.
+            let long = samples.last().unwrap();
+            assert_pipe_file(long, 64);
+
+            // Four-byte cube over the bytes that showed up in the mismatch,
+            // plus a fixed-seed set with one non-UTF-8 byte in the middle.
+            let alphabet = [0x00u8, 0x0a, 0x20, 0x7b, 0x7d, 0x41, 0x80, 0xff];
+            for &a in &alphabet {
+                for &b in &alphabet {
+                    for &c in &alphabet {
+                        for &d in &alphabet {
+                            assert_pipe_file(&[a, b, c, d], 8);
+                        }
+                    }
+                }
+            }
+            let mut state = 0x00c0_ffee_u64;
+            for len in [4usize, 5, 8, 16, 32, 64, 128] {
+                for _ in 0..64 {
+                    let mut bytes = vec![0u8; len];
+                    for slot in &mut bytes {
+                        state = state
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1);
+                        *slot = (state >> 33) as u8;
+                    }
+                    bytes[len / 2] = 0x80;
+                    assert_pipe_file(&bytes, len);
+                }
+            }
+        }
+
+        /// The five readers, on a real fifo, for the same bytes.
+        #[test]
+        fn fifo_plain_utf8_matches_the_regular_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let readers = serial_readers();
+            let mut failures = Vec::new();
+            let mut cases: Vec<(&str, Vec<u8>)> = vec![
+                ("nl80A", b"\n{\x80A".to_vec()),
+                ("nl80-nl", b"\n{\x80\n".to_vec()),
+                ("nl80-ff", vec![b'\n', b'{', 0x80, 0xff]),
+                ("five", b"\n{\x80AA".to_vec()),
+                ("raw80", vec![0x80, 0x80, 0x80, 0x80]),
+                ("vec", vec![0x0a, 0x0a, 0x0a, 0x80]),
+                ("float", vec![0x0a, 0x0a, 0x00, 0x80]),
+                ("spec", vec![0x0a, 0x7b, 0x7d, 0x80]),
+            ];
+            let fixture = plain_fixture();
+            let mut tail = fixture.clone();
+            tail.push(0x80);
+            cases.push(("frame-tail", tail));
+            let mut at20 = fixture;
+            at20[20] = 0x80;
+            cases.push(("idx20", at20));
+            let mut pad = vec![b'\n', b'{', 0x80];
+            pad.extend(std::iter::repeat_n(b'A', 16384));
+            cases.push(("pad-16387", pad));
+            for (name, bytes) in &cases {
+                failures.extend(check_readers(dir.path(), name, bytes, None, &readers));
+            }
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+        }
+
+        /// Every input of one, two, or three bytes. The pipe decision and the
+        /// regular-file decision are the same verdict.
+        #[test]
+        fn every_short_input_matches_the_regular_file() {
+            let mut buf = [0u8; 3];
+            let mut checked = 0u64;
+            for len in 1..=3 {
+                let width = 256u32.pow(len);
+                for index in 0..width {
+                    let mut rest = index;
+                    for slot in (0..len).rev() {
+                        buf[slot as usize] = (rest & 0xff) as u8;
+                        rest >>= 8;
+                    }
+                    let bytes = &buf[..len as usize];
+                    let pipe = short_verdict(bytes, true);
+                    let file = short_verdict(bytes, false);
+                    if !match (&pipe, &file) {
+                        (Ok(left), Ok(right)) => left == right,
+                        (Err(left), Err(right)) => load_eq(left, right),
+                        _ => false,
+                    } {
+                        panic!(
+                            "{bytes:02x?} after {checked}\n  pipe {}\n  file {}",
+                            pipe.as_ref().err().map(explain_load).unwrap_or_else(|| {
+                                format!("ok n={}", pipe.as_ref().unwrap().len())
+                            }),
+                            file.as_ref().err().map(explain_load).unwrap_or_else(|| {
+                                format!("ok n={}", file.as_ref().unwrap().len())
+                            })
+                        );
+                    }
+                    checked += 1;
+                }
+            }
+            assert_eq!(checked, 256 + 65536 + 16_777_216);
+        }
+
+        /// A real zstd frame, whole and with the magic split.
+        #[cfg(feature = "zstd")]
+        #[test]
+        fn fifo_zstd_frame_reads_match_the_regular_file() {
+            let plain = plain_fixture();
+            let compressed = zstd::stream::encode_all(plain.as_slice(), 3).expect("zstd");
+            assert_eq!(&compressed[..4], &[0x28, 0xb5, 0x2f, 0xfd]);
+            let cases = [
+                ("whole", compressed.clone(), None),
+                ("split1", compressed.clone(), Some(1)),
+                ("split3", compressed, Some(3)),
+            ];
+            assert_cases(&cases);
+        }
     }
 }

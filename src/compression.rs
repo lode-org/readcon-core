@@ -158,8 +158,19 @@ pub fn read_bytes_owned(path: &Path) -> Result<ByteSource, Box<dyn std::error::E
 /// four-byte probe and the UTF-8 `String` allocation.
 pub fn read_file_bytes(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let bytes = std::fs::read(path)?;
-    let magic = &bytes[..bytes.len().min(4)];
-    match detect_compression(magic) {
+    inflate_owned(bytes)
+}
+
+/// Inflate a buffer already in memory.
+///
+/// Plain bytes are returned as they are. Gzip and zstd use the same
+/// decoders as [`read_file_bytes`], so a pipe and a regular file report
+/// the same error for the same bytes.
+pub(crate) fn inflate_owned(bytes: Vec<u8>) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let n = bytes.len().min(4);
+    let mut magic = [0u8; 4];
+    magic[..n].copy_from_slice(&bytes[..n]);
+    match detect_compression(&magic[..n]) {
         Compression::None => Ok(bytes),
         Compression::Gzip => gunzip_all(&bytes).map_err(Into::into),
         Compression::Zstd => {
