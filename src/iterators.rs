@@ -9646,10 +9646,147 @@ mod nonfile_phased {
         }
     }
 
+    /// Read ends of `out`'s fifo that this process still holds.
+    ///
+    /// The write end is not counted. A child created by `fork` is another
+    /// process, so an inherited descriptor is not counted either.
+    /// Opening `/proc/self/fd` would create a new read end, so the status
+    /// comes from `fstat` and `fcntl` on the number already listed.
+    #[cfg(target_os = "linux")]
+    fn other_read_ends(out: &std::fs::File) -> std::io::Result<usize> {
+        use std::os::linux::fs::MetadataExt;
+        let meta = out.metadata()?;
+        let dev = meta.st_dev();
+        let ino = meta.st_ino();
+        let own = out.as_raw_fd();
+        let mut extra = 0usize;
+        for entry in std::fs::read_dir("/proc/self/fd")? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(text) = name.to_str() else {
+                continue;
+            };
+            let Ok(num) = text.parse::<libc::c_int>() else {
+                continue;
+            };
+            if num == own {
+                continue;
+            }
+            let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: `num` is a descriptor listed for this process. `fstat`
+            // only writes `st`. A close racing this loop makes `fstat` fail.
+            let rc = unsafe { libc::fstat(num, st.as_mut_ptr()) };
+            if rc != 0 {
+                continue;
+            }
+            // SAFETY: `fstat` returned 0, so `st` is initialized.
+            let st = unsafe { st.assume_init() };
+            if st.st_dev != dev || st.st_ino != ino {
+                continue;
+            }
+            // SAFETY: `num` is still the descriptor just statted, or `fcntl` fails.
+            let flags = unsafe { libc::fcntl(num, libc::F_GETFL) };
+            if flags >= 0 && (flags & libc::O_ACCMODE) != libc::O_WRONLY {
+                extra += 1;
+            }
+        }
+        Ok(extra)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn queued_bytes(out: &std::fs::File) -> std::io::Result<i64> {
+        let mut avail: libc::c_int = 0;
+        // SAFETY: `out` is open. `FIONREAD` stores how many bytes are queued.
+        let rc = unsafe { libc::ioctl(out.as_raw_fd(), libc::FIONREAD, &mut avail) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(i64::from(avail))
+    }
+
+    /// `Err(BrokenPipe)` when every accepted byte of `tail` is still queued.
+    ///
+    /// An open read end in this process is not an unread tail. A `fork`
+    /// while the fifo is open keeps a read end in the child, so the write
+    /// can succeed and the bytes sit in the pipe. They stay unread while
+    /// that count does not fall. A byte that leaves the queue was read.
+    /// Closing the last read end does not discard the queued bytes, so
+    /// `POLLERR` with the same count is still unread.
+    #[cfg(target_os = "linux")]
+    fn finish_tail(out: &mut std::fs::File, tail: &[u8]) -> std::io::Result<()> {
+        if other_read_ends(out)? != 0 {
+            return Ok(());
+        }
+        let before = queued_bytes(out)?;
+        // SAFETY: `out` is the write end. The call reads its status flags.
+        let flags = unsafe { libc::fcntl(out.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `out` is the write end. Non-blocking stops a full pipe
+        // from waiting on a forked child that never reads.
+        if unsafe { libc::fcntl(out.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut off = 0usize;
+        while off < tail.len() {
+            match out.write(&tail[off..]) {
+                Ok(0) => return Ok(()),
+                Ok(n) => off += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe && off == 0 => {
+                    return Err(err);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => break,
+                Err(err) => return Err(err),
+            }
+        }
+        let accepted = i64::try_from(off).expect("tail len");
+        if queued_bytes(out)? - before != accepted {
+            return Ok(());
+        }
+        let unread = || std::io::Error::new(std::io::ErrorKind::BrokenPipe, "tail still queued");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if queued_bytes(out)? - before != accepted {
+                return Ok(());
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(unread());
+            }
+            let slice = left.min(std::time::Duration::from_millis(50));
+            let millis = libc::c_int::try_from(slice.as_millis()).unwrap_or(libc::c_int::MAX);
+            let mut pfd = libc::pollfd {
+                fd: out.as_raw_fd(),
+                events: 0,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is one valid `pollfd` for the open descriptor
+            // of `out`. The call only fills in `revents`.
+            let rc = unsafe { libc::poll(&mut pfd, 1, millis) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if queued_bytes(out)? - before != accepted {
+                return Ok(());
+            }
+            if rc > 0 && pfd.revents & libc::POLLERR != 0 {
+                return Err(unread());
+            }
+        }
+    }
+
     /// `reader` runs against a fifo whose writer has queued `prefix` and
     /// is still holding the pipe. The tail is written only after the
     /// reader returns, or after the wait, so a blocked reader fails
-    /// here and then unblocks.
+    /// here and then unblocks. A tail that stays queued is unread.
+    /// A byte that leaves the queue is a read.
     #[cfg(target_os = "linux")]
     fn held_prefix<T: Send + 'static>(
         name: &str,
@@ -9674,7 +9811,7 @@ mod nonfile_phased {
             out.write_all(&prefix).expect("prefix");
             let _ = release_rx.recv_timeout(std::time::Duration::from_millis(800));
             let tail = vec![b'Z'; 64 * 1024];
-            out.write_all(&tail)
+            finish_tail(&mut out, &tail)
         });
         let path_r = path.clone();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -9692,6 +9829,219 @@ mod nonfile_phased {
         drop(dir);
         let (elapsed, value) = outcome.expect("reader blocked while the writer held the pipe");
         (elapsed, value, wrote)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_ne_u64(fd: i32) -> Option<u64> {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is one valid `pollfd`. The call only fills `revents`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 2000) };
+        if rc <= 0 {
+            return None;
+        }
+        let mut buf = [0u8; 8];
+        // SAFETY: `buf` is 8 bytes and `fd` is the report pipe's read end.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n != 8 {
+            return None;
+        }
+        Some(u64::from_ne_bytes(buf))
+    }
+
+    /// An open read end in this process is not an unread tail.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn finish_tail_sees_an_open_read_end() {
+        use std::os::fd::FromRawFd;
+        let tail = vec![b'Z'; 4096];
+        let mut held = [0; 2];
+        // SAFETY: `held` is a two-int buffer. `pipe` only writes those slots.
+        assert_eq!(unsafe { libc::pipe(held.as_mut_ptr()) }, 0);
+        // SAFETY: `held[1]` is the write end `pipe` just created.
+        let mut write = unsafe { std::fs::File::from_raw_fd(held[1]) };
+        // SAFETY: `held[0]` is the read end `pipe` just created.
+        let read = unsafe { std::fs::File::from_raw_fd(held[0]) };
+        let open = finish_tail(&mut write, &tail);
+        assert!(open.is_ok(), "open read end: {open:?}");
+        drop(read);
+        drop(write);
+    }
+
+    /// A child that inherits the read end and exits without reading leaves
+    /// the tail queued. That tail is unread.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_forked_copy_that_exits_leaves_the_tail_queued() {
+        use std::os::fd::FromRawFd;
+        let tail = vec![b'Z'; 4096];
+        let mut held = [0; 2];
+        // SAFETY: `held` is a two-int buffer. `pipe` only writes those slots.
+        assert_eq!(unsafe { libc::pipe(held.as_mut_ptr()) }, 0);
+        let read_fd = held[0];
+        let write_fd = held[1];
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork");
+        if pid == 0 {
+            unsafe {
+                libc::close(write_fd);
+                let req = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 200_000_000,
+                };
+                libc::nanosleep(&req, std::ptr::null_mut());
+                libc::_exit(0);
+            }
+        }
+        // SAFETY: the parent drops its read end. The child still holds one.
+        unsafe { libc::close(read_fd) };
+        // SAFETY: `write_fd` is the write end `pipe` just created.
+        let mut write = unsafe { std::fs::File::from_raw_fd(write_fd) };
+        let unread = finish_tail(&mut write, &tail).expect_err("tail should be unread");
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+        assert_eq!(unread.kind(), std::io::ErrorKind::BrokenPipe, "{unread}");
+    }
+
+    /// A child that reads the tail takes those bytes out of the queue.
+    /// The tail is not unread.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_forked_reader_of_the_tail_is_not_unread() {
+        use std::os::fd::FromRawFd;
+        let tail = vec![b'Z'; 4096];
+        let mut held = [0; 2];
+        // SAFETY: `held` is a two-int buffer. `pipe` only writes those slots.
+        assert_eq!(unsafe { libc::pipe(held.as_mut_ptr()) }, 0);
+        let read_fd = held[0];
+        let write_fd = held[1];
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork");
+        if pid == 0 {
+            unsafe {
+                libc::close(write_fd);
+                let mut buf = [0u8; 4096];
+                let mut z = 0usize;
+                loop {
+                    let n = libc::read(read_fd, buf.as_mut_ptr().cast(), buf.len());
+                    if n <= 0 {
+                        break;
+                    }
+                    let mut i = 0isize;
+                    while i < n {
+                        if buf[i as usize] == b'Z' {
+                            z += 1;
+                        }
+                        i += 1;
+                    }
+                    if z >= tail.len() {
+                        break;
+                    }
+                }
+                libc::_exit(0);
+            }
+        }
+        // SAFETY: the parent drops its read end. The child still holds one.
+        unsafe { libc::close(read_fd) };
+        // SAFETY: `write_fd` is the write end `pipe` just created.
+        let mut write = unsafe { std::fs::File::from_raw_fd(write_fd) };
+        let wrote = finish_tail(&mut write, &tail);
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+        assert!(wrote.is_ok(), "a read tail must not look unread: {wrote:?}");
+    }
+
+    /// A forked child keeps a copy of the read end after the reader has
+    /// closed its own. The tail must still meet a broken pipe once that
+    /// child exits.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_forked_copy_of_the_read_end_does_not_hide_the_broken_pipe() {
+        let prefix = b"user\n{\"con_spec_version\":2}\n10 10 nope\r ".to_vec();
+        let (_, pid, wrote) = held_prefix("forked-copy", &prefix, |path| {
+            let file = std::fs::File::open(path).expect("open fifo");
+            // SAFETY: the child calls only `nanosleep` and `_exit`.
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0, "fork");
+            if pid == 0 {
+                unsafe {
+                    let req = libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: 200_000_000,
+                    };
+                    libc::nanosleep(&req, std::ptr::null_mut());
+                    libc::_exit(0);
+                }
+            }
+            drop(file);
+            pid
+        });
+        let mut status = 0;
+        // SAFETY: `pid` is this test's own child.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        let wrote = wrote.expect_err("tail should be unread");
+        assert_eq!(wrote.kind(), std::io::ErrorKind::BrokenPipe, "{wrote}");
+    }
+
+    /// A forked child that reads the tail is not an unread tail.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_forked_reader_through_held_prefix_is_not_unread() {
+        let prefix = b"user\n{\"con_spec_version\":2}\n10 10 nope\r ".to_vec();
+        let (_, (pid, report_rd), wrote) = held_prefix("fork-reads", &prefix, |path| {
+            let file = std::fs::File::open(path).expect("open fifo");
+            let read_fd = file.as_raw_fd();
+            let mut report = [0i32; 2];
+            // SAFETY: `report` is a two-int buffer. `pipe` only writes those slots.
+            assert_eq!(unsafe { libc::pipe(report.as_mut_ptr()) }, 0);
+            // SAFETY: the child calls `read`, `write`, and `_exit` only.
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0, "fork");
+            if pid == 0 {
+                unsafe {
+                    libc::close(report[0]);
+                    let mut buf = [0u8; 4096];
+                    let mut z: u64 = 0;
+                    loop {
+                        let n = libc::read(read_fd, buf.as_mut_ptr().cast(), buf.len());
+                        if n <= 0 {
+                            break;
+                        }
+                        let mut i = 0isize;
+                        while i < n {
+                            if buf[i as usize] == b'Z' {
+                                z += 1;
+                            }
+                            i += 1;
+                        }
+                        if z >= 65536 {
+                            break;
+                        }
+                    }
+                    let bytes = z.to_ne_bytes();
+                    libc::write(report[1], bytes.as_ptr().cast(), bytes.len());
+                    libc::_exit(0);
+                }
+            }
+            unsafe { libc::close(report[1]) };
+            drop(file);
+            (pid, report[0])
+        });
+        let z = read_ne_u64(report_rd);
+        unsafe {
+            libc::close(report_rd);
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+        assert_eq!(z, Some(65536), "child z count");
+        assert!(wrote.is_ok(), "a read tail must not look unread: {wrote:?}");
     }
 
     #[cfg(target_os = "linux")]
