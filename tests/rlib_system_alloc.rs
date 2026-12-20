@@ -2,9 +2,12 @@
 
 mod common;
 
+#[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
 fn work_dir(name: &str) -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let base = std::env::var_os("CARGO_TARGET_DIR")
@@ -20,6 +23,7 @@ fn work_dir(name: &str) -> PathBuf {
     base.join(name)
 }
 
+#[cfg(target_os = "linux")]
 fn llvm_nm() -> PathBuf {
     let sysroot = Command::new("rustc")
         .args(["--print", "sysroot"])
@@ -42,6 +46,7 @@ fn llvm_nm() -> PathBuf {
         .join("bin/llvm-nm")
 }
 
+#[cfg(target_os = "linux")]
 fn env_truthy(var: &str) -> bool {
     matches!(
         std::env::var(var)
@@ -56,6 +61,7 @@ fn env_truthy(var: &str) -> bool {
 
 /// `llvm-nm` is the `llvm-tools-preview` rustup component. CI installs it
 /// and sets `CI`. `READCON_REQUIRE_TOOLS=1` is that same requirement.
+#[cfg(target_os = "linux")]
 fn llvm_tools_required() -> bool {
     env_truthy("CI") || env_truthy("READCON_REQUIRE_TOOLS")
 }

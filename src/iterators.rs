@@ -5079,7 +5079,7 @@ fn sample_llc_misses() -> i64 {
     // Miri cannot make that syscall.
     #[cfg(not(all(target_os = "linux", not(miri))))]
     {
-        return -1;
+        -1
     }
     #[cfg(all(target_os = "linux", not(miri)))]
     {
@@ -9315,8 +9315,11 @@ Coordinates of Component 1
 
 #[cfg(all(test, unix))]
 mod nonfile_phased {
-    use super::{frames_from_bytes, read_all_frames, read_all_frames_phased, stream_reader};
+    use super::{frames_from_bytes, read_all_frames_phased};
+    #[cfg(target_os = "linux")]
+    use super::{read_all_frames, stream_reader};
     use std::io::Write;
+    #[cfg(target_os = "linux")]
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
@@ -9635,12 +9638,14 @@ mod nonfile_phased {
         assert_eq!(wrote.kind(), std::io::ErrorKind::BrokenPipe, "{wrote}");
     }
 
+    #[cfg(target_os = "linux")]
     struct CountRead<R> {
         inner: R,
         reads: usize,
         pulled: usize,
     }
 
+    #[cfg(target_os = "linux")]
     impl<R: std::io::Read> std::io::Read for CountRead<R> {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             self.reads += 1;

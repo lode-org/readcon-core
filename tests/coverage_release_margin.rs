@@ -1,6 +1,8 @@
 //! Behaviour that the line-coverage gate was missing on v0.23.2.
 
-use readcon_core::conbin::{QueueLimits, sum_mapped, sum_split_streams, write_from_con};
+use readcon_core::conbin::QueueLimits;
+#[cfg(target_os = "linux")]
+use readcon_core::conbin::{sum_mapped, sum_split_streams, write_from_con};
 use readcon_core::distrib::block_owner;
 #[cfg(feature = "capi")]
 use readcon_core::distrib::block_range;

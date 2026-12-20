@@ -1,9 +1,12 @@
 //! A cdylib built with `mimalloc-allocator` must dlopen after the process
 //! static-TLS surplus is gone, and must not carry initial-exec relocations.
 
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
 fn cdylib() -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let target = manifest.join("target").join("tls-cdylib");

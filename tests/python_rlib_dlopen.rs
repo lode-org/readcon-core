@@ -1,12 +1,15 @@
 //! The Python module and a second PyO3 extension that consumes the default
 //! readcon rlib must coexist even after the process static-TLS reserve is full.
 
+#[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::process::Command;
 
 /// `--offline` keeps a warm cache off the network. A default-feature
 /// job has not fetched the python crates, so a download error retries
 /// once without `--offline`.
+#[cfg(target_os = "linux")]
 fn python_cdylib(root: &Path, target_dir: &Path) -> std::process::ExitStatus {
     let invoke = |offline: bool| {
         let mut cmd = Command::new("cargo");
@@ -51,6 +54,7 @@ fn python_cdylib(root: &Path, target_dir: &Path) -> std::process::ExitStatus {
     online.status
 }
 
+#[cfg(target_os = "linux")]
 fn work_dir() -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let base = std::env::var_os("CARGO_TARGET_DIR")

@@ -1248,6 +1248,7 @@ fn private_copy(file: &File) -> Result<memmap2::MmapMut, ParseError> {
     Ok(anon)
 }
 
+#[cfg(target_os = "linux")]
 fn touch_mapped_pages(map: &memmap2::MmapMut, page: usize) {
     let page = page.max(1);
     for chunk in map.chunks(page) {

@@ -2,7 +2,9 @@
 //! The static archive is linked into C++ hosts beside other Rust
 //! staticlibs. It must not install mimalloc; the cdylib opts into it.
 
+#[cfg(target_os = "linux")]
 use std::path::Path;
+#[cfg(target_os = "linux")]
 use std::process::Command;
 
 #[cfg(target_os = "linux")]
@@ -15,6 +17,7 @@ fn lock_build() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+#[cfg(target_os = "linux")]
 fn defined_mimalloc(archive: &Path) -> String {
     let output = Command::new("nm")
         .args(["--defined-only"])
@@ -79,6 +82,7 @@ fn assert_shared_mimalloc_is_dlopen_safe(shared: &Path) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn alloc_work(name: &str) -> std::path::PathBuf {
     let base = std::env::var_os("CARGO_TARGET_DIR")
         .map(std::path::PathBuf::from)
