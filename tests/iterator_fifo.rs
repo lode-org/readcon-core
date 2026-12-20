@@ -676,6 +676,19 @@ fn regular_gzip_file_is_unchanged() {
     assert_eq!(source.as_slice(), &text[..]);
 }
 
+/// Short regular files come back whole, with the same bytes as the file.
+#[test]
+fn short_regular_files_read_back_whole() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for len in [0usize, 1, 2, 3, 4, 5] {
+        let path = dir.path().join(format!("short{len}.bin"));
+        let bytes = vec![b'a'; len];
+        std::fs::write(&path, &bytes).expect("write");
+        let source = read_bytes_owned(&path).expect("read");
+        assert_eq!(source.as_slice(), &bytes[..], "{len} bytes");
+    }
+}
+
 #[cfg(feature = "capi")]
 mod c_iterator {
     use super::*;

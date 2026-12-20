@@ -1049,9 +1049,9 @@ pub struct CConFrameIterator {
 
 /// Build an iterator over bytes this handle owns.
 ///
-/// `utf8_checked` skips the scan when the caller already knows the buffer
-/// is UTF-8. A failed scan frees the buffer and returns NULL, which is the
-/// open-time contract of [`read_con_file_iterator`].
+/// A non-UTF-8 byte is reported when the parser reaches it. That is the
+/// open-time contract of [`read_con_file_iterator`]. `utf8_checked` is
+/// unused.
 fn c_iterator_from_source(
     source: crate::compression::ByteSource,
     utf8_checked: bool,
@@ -1084,13 +1084,23 @@ fn c_iterator_from_owned_string(contents: String) -> *mut CConFrameIterator {
 // Iterator and Memory Management
 //=============================================================================
 /// Creates a new iterator for a .con / .convel path, including transparent
-/// gzip (`.con.gz`) and zstd (`.con.zst`, requires `zstd` feature) inputs via
-/// [`crate::compression::read_file_contents`].
+/// gzip (`.con.gz`) and zstd (`.con.zst`, requires the `zstd` feature).
 ///
-/// Returns NULL if the file cannot be read, decompressed, or is not valid
-/// UTF-8. A successfully-opened file with zero frames returns a non-NULL
-/// iterator that yields NULL on the first call to [`con_frame_iterator_next`].
-/// The caller OWNS the returned pointer and MUST call [`free_con_frame_iterator`].
+/// The bytes come from [`crate::compression::read_bytes_owned`]. A named
+/// pipe is opened once. The probe reads until four bytes or the end of
+/// the pipe, and those bytes stay in front of the rest of that handle.
+/// Gzip or zstd on a pipe is inflated from that handle. A second open
+/// waits for a new writer, so the pipe is left on the first handle. A
+/// regular file is probed with one `read`, and gzip or zstd is opened
+/// again for the decoder.
+///
+/// Returns NULL when the path cannot be read or decompressed. A byte that
+/// is not UTF-8 is reported when the parser reaches it, and the iterator
+/// is still returned. An opened input with zero frames returns a non-NULL
+/// iterator that yields NULL on the first call to
+/// [`con_frame_iterator_next`].
+/// The caller OWNS the returned pointer and MUST call
+/// [`free_con_frame_iterator`].
 ///
 /// # Safety
 /// filename_c must be a valid null-terminated string. The caller takes

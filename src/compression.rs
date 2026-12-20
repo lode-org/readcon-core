@@ -128,6 +128,81 @@ impl ByteSource {
     }
 }
 
+/// Magic bytes read from the front of an open handle by [`probe_magic`].
+pub(crate) struct MagicProbe {
+    buf: [u8; 4],
+    n: usize,
+    /// A `read` returned 0, so fewer than four bytes is the whole input.
+    pub(crate) saw_eof: bool,
+    /// Set when a short read had to be told apart from a pipe.
+    pub(crate) seekable: Option<bool>,
+}
+
+impl MagicProbe {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.buf[..self.n]
+    }
+}
+
+/// Up to four magic bytes from `file`: the one probe of an opened path.
+///
+/// `regular` is what the caller already knows. `Some(true)` is a regular
+/// file, where one `read` is enough and a short count is the end.
+/// `Some(false)` is a pipe or other non-file, where a `read` returns only
+/// the bytes queued, so the probe is filled until four bytes or end of
+/// input. `None` is unknown: one `read` settles a full probe, and a short
+/// one is told apart by seeking, which a file of four bytes or more never
+/// needs. The bytes stay in front of the rest of the handle.
+pub(crate) fn probe_magic(
+    file: &mut std::fs::File,
+    regular: Option<bool>,
+) -> io::Result<MagicProbe> {
+    let mut probe = MagicProbe {
+        buf: [0; 4],
+        n: 0,
+        saw_eof: false,
+        seekable: None,
+    };
+    probe.n = read_retrying(file, &mut probe.buf)?;
+    if probe.n == 0 {
+        probe.saw_eof = true;
+        return Ok(probe);
+    }
+    if probe.n == 4 || regular == Some(true) {
+        return Ok(probe);
+    }
+    if regular.is_none() && handle_is_seekable(file) {
+        probe.seekable = Some(true);
+        return Ok(probe);
+    }
+    probe.seekable = Some(false);
+    while probe.n < 4 {
+        let mut more = [0u8; 4];
+        let got = read_retrying(file, &mut more[..4 - probe.n])?;
+        if got == 0 {
+            probe.saw_eof = true;
+            break;
+        }
+        probe.buf[probe.n..probe.n + got].copy_from_slice(&more[..got]);
+        probe.n += got;
+    }
+    Ok(probe)
+}
+
+fn read_retrying(file: &mut std::fs::File, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match file.read(buf) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
+pub(crate) fn handle_is_seekable(file: &mut std::fs::File) -> bool {
+    use std::io::Seek;
+    file.stream_position().is_ok()
+}
+
 /// Load `path` for a parse. See [`ByteSource`].
 ///
 /// A regular file is probed with one `read`, and gzip or zstd input is
@@ -139,31 +214,22 @@ pub fn read_bytes_owned(path: &Path) -> Result<ByteSource, Box<dyn std::error::E
     let mut file = std::fs::File::open(path)?;
     let metadata = file.metadata()?;
     let is_file = metadata.is_file();
-    let mut magic = [0u8; 4];
-    let n = if is_file {
-        (&mut file).take(4).read(&mut magic)?
-    } else {
-        // A pipe returns only the bytes queued at the moment of a `read`,
-        // so one short read is not the end of the probe.
-        let mut probe = Vec::with_capacity(4);
-        (&mut file).take(4).read_to_end(&mut probe)?;
-        magic[..probe.len()].copy_from_slice(&probe);
-        probe.len()
-    };
-    match detect_compression(&magic[..n]) {
+    let probe = probe_magic(&mut file, Some(is_file))?;
+    let magic = probe.bytes();
+    match detect_compression(magic) {
         Compression::None if is_file && metadata.len() >= MMAP_THRESHOLD => {
             let map = unsafe { memmap2::Mmap::map(&file)? };
             Ok(ByteSource::Map(map))
         }
         Compression::None => {
             let mut bytes = Vec::with_capacity(metadata.len().saturating_add(4) as usize);
-            bytes.extend_from_slice(&magic[..n]);
+            bytes.extend_from_slice(magic);
             file.read_to_end(&mut bytes)?;
             Ok(ByteSource::Buf(bytes))
         }
         Compression::Gzip | Compression::Zstd if !is_file => {
             let mut compressed = Vec::with_capacity(4);
-            compressed.extend_from_slice(&magic[..n]);
+            compressed.extend_from_slice(magic);
             file.read_to_end(&mut compressed)?;
             Ok(ByteSource::Buf(inflate_owned(compressed)?))
         }

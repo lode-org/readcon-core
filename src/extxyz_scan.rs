@@ -349,10 +349,10 @@ pub fn scan_extxyz_path(path: &Path, workers: usize) -> Result<XyzTables, Conver
             .map_err(|err| ConvertError::from(err.to_string()))?;
         return scan_extxyz_bytes(&bytes, workers);
     }
-    let mut magic = [0u8; 4];
-    let nmagic = file.read(&mut magic).map_err(read_failed)?;
+    let probe = crate::compression::probe_magic(&mut file, Some(true)).map_err(read_failed)?;
+    let magic = probe.bytes();
     if !matches!(
-        crate::compression::detect_compression(&magic[..nmagic]),
+        crate::compression::detect_compression(magic),
         crate::compression::Compression::None
     ) {
         drop(file);
@@ -373,7 +373,7 @@ pub fn scan_extxyz_path(path: &Path, workers: usize) -> Result<XyzTables, Conver
         }
     }
     let mut bytes = Vec::new();
-    bytes.extend_from_slice(&magic[..nmagic]);
+    bytes.extend_from_slice(magic);
     file.read_to_end(&mut bytes).map_err(read_failed)?;
     scan_extxyz_bytes(&bytes, workers)
 }

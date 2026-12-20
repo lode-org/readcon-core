@@ -397,6 +397,20 @@ fn dev_fd_pipe_keeps_every_frame() {
 }
 
 #[test]
+fn regular_extxyz_file_scans_and_open_failures_say_read() {
+    let bytes = xyz_payload();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("water.xyz");
+    std::fs::write(&path, &bytes).expect("write");
+    let got = scan_extxyz_path(&path, 1).expect("regular scan");
+    assert!(got.n_frames > 0);
+    let missing = scan_extxyz_path(Path::new("/no/such/readcon-extxyz.xyz"), 1);
+    assert_eq!(missing.expect_err("missing").to_string(), "read");
+    let as_dir = scan_extxyz_path(dir.path(), 1);
+    assert_eq!(as_dir.expect_err("directory").to_string(), "read");
+}
+
+#[test]
 fn extxyz_plain_pipe_reads_like_a_file() {
     check_extxyz("xyz plain", &xyz_payload(), &[]);
 }

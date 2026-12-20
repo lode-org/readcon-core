@@ -1817,7 +1817,7 @@ fn public_load_error(err: LoadError) -> Box<dyn std::error::Error> {
 fn stream_frames(path: &Path) -> Result<Vec<types::ConFrame>, LoadError> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).map_err(LoadError::Io)?;
-    let sniff = sniff_magic(&mut file).map_err(LoadError::Io)?;
+    let sniff = crate::compression::probe_magic(&mut file, None).map_err(LoadError::Io)?;
     let compression = crate::compression::detect_compression(sniff.bytes());
     if matches!(compression, crate::compression::Compression::None) {
         // A length of 0 is not a pipe. `/proc/self/auxv` is a regular
@@ -1845,14 +1845,14 @@ fn stream_frames(path: &Path) -> Result<Vec<types::ConFrame>, LoadError> {
         // pipe, and only a pipe. A regular file is not selected by a
         // length of 0. The pipe uses the one-buffer parser for every
         // one of those bytes.
-        if pipe && sniff.saw_eof && sniff.n > 0 && sniff.n < 4 {
+        if pipe && sniff.saw_eof && !sniff.bytes().is_empty() && sniff.bytes().len() < 4 {
             return frames_from_short_pipe(sniff.bytes());
         }
         return stream_reader(&mut file, sniff.bytes(), file_len, 8 << 20, pipe);
     }
     let seekable = match sniff.seekable {
         Some(value) => value,
-        None => handle_is_seekable(&mut file),
+        None => crate::compression::handle_is_seekable(&mut file),
     };
     if seekable {
         drop(file);
@@ -1865,66 +1865,6 @@ fn stream_frames(path: &Path) -> Result<Vec<types::ConFrame>, LoadError> {
     file.read_to_end(&mut compressed).map_err(LoadError::Io)?;
     let plain = crate::compression::inflate_owned(compressed).map_err(load_error_from_box)?;
     parse_inflated(&plain)
-}
-
-struct MagicSniff {
-    buf: [u8; 4],
-    n: usize,
-    /// A `read` returned 0. Fewer than four bytes means this is the whole input.
-    saw_eof: bool,
-    /// Set when a short read had to be told apart from a pipe.
-    seekable: Option<bool>,
-}
-
-impl MagicSniff {
-    fn bytes(&self) -> &[u8] {
-        &self.buf[..self.n]
-    }
-}
-
-/// Up to four magic bytes from `file`.
-///
-/// One `read` is enough for a regular file: a short count is the end.
-/// A pipe can return the bytes already queued, so a short count is filled
-/// until four bytes or end of file. A file of four bytes or more is one
-/// `read` and no `lseek`.
-fn sniff_magic(file: &mut std::fs::File) -> Result<MagicSniff, std::io::Error> {
-    use std::io::Read;
-    let mut sniff = MagicSniff {
-        buf: [0; 4],
-        n: 0,
-        saw_eof: false,
-        seekable: None,
-    };
-    sniff.n = file.read(&mut sniff.buf)?;
-    if sniff.n == 0 {
-        sniff.saw_eof = true;
-        return Ok(sniff);
-    }
-    if sniff.n == 4 {
-        return Ok(sniff);
-    }
-    if handle_is_seekable(file) {
-        sniff.seekable = Some(true);
-        return Ok(sniff);
-    }
-    sniff.seekable = Some(false);
-    while sniff.n < 4 {
-        let mut more = [0u8; 4];
-        let got = file.read(&mut more[..4 - sniff.n])?;
-        if got == 0 {
-            sniff.saw_eof = true;
-            break;
-        }
-        sniff.buf[sniff.n..sniff.n + got].copy_from_slice(&more[..got]);
-        sniff.n += got;
-    }
-    Ok(sniff)
-}
-
-fn handle_is_seekable(file: &mut std::fs::File) -> bool {
-    use std::io::Seek;
-    file.stream_position().is_ok()
 }
 
 fn parse_inflated(bytes: &[u8]) -> Result<Vec<types::ConFrame>, LoadError> {
@@ -7379,12 +7319,12 @@ fn read_phased_nonfile(
     let mut file = std::fs::File::open(path)?;
     // gzip needs 2 magic bytes and zstd needs 4. A pipe read returns only
     // what is queued, so fill the probe until four bytes or end of file.
-    let mut magic = Vec::with_capacity(4);
-    (&file).take(4).read_to_end(&mut magic)?;
-    let compression = crate::compression::detect_compression(&magic);
+    let probe = crate::compression::probe_magic(&mut file, Some(false))?;
+    let magic = probe.bytes();
+    let compression = crate::compression::detect_compression(magic);
     if !matches!(compression, crate::compression::Compression::None) {
         let t_open = std::time::Instant::now();
-        let mut bytes = magic;
+        let mut bytes = magic.to_vec();
         file.read_to_end(&mut bytes)?;
         let open_s = t_open.elapsed().as_secs_f64();
         return compressed_bytes_phased(&bytes, open_s, num_threads);
@@ -7395,16 +7335,16 @@ fn read_phased_nonfile(
         // treating a reported length of 0 as a known end, and from
         // slurping. The pipe flag is separate: this path is only a
         // non-file, so a zero length is not what selects the pipe parser.
-        // Fewer than four bytes is the whole pipe: `take(4)` stopped at
+        // Fewer than four bytes is the whole pipe: the probe stopped at
         // end of file. That pipe uses the same one-buffer parser as a
         // regular file of that size.
         let frames = if magic.len() < 4 {
-            match frames_from_short_pipe(&magic) {
+            match frames_from_short_pipe(magic) {
                 Ok(frames) => frames,
                 Err(err) => return Err(public_load_error(err)),
             }
         } else {
-            stream_reader(&mut file, &magic, 0, 8 << 20, true).map_err(public_load_error)?
+            stream_reader(&mut file, magic, 0, 8 << 20, true).map_err(public_load_error)?
         };
         let elapsed = t_all.elapsed().as_secs_f64();
         let n_frames = frames.len() as u64;
@@ -7427,7 +7367,7 @@ fn read_phased_nonfile(
         });
     }
     let t_open = std::time::Instant::now();
-    let mut bytes = magic;
+    let mut bytes = magic.to_vec();
     file.read_to_end(&mut bytes)?;
     let open_mmap_s = t_open.elapsed().as_secs_f64();
     let n_bytes = bytes.len();
@@ -10954,3 +10894,4 @@ mod nonfile_phased {
         }
     }
 }
+
