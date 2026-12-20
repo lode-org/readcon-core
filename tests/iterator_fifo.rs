@@ -796,6 +796,16 @@ mod c_iterator {
     }
 
     #[test]
+    fn non_utf8_input_still_gives_an_iterator() {
+        let mut text = payload();
+        let at = text.len() / 2;
+        text[at] = 0xff;
+        let got = through_fifo("c bad utf8", &text, None, frames_through_c);
+        assert!(got.is_ok(), "{got:?}");
+        check_with("c bad utf8", &text, None, frames_through_c);
+    }
+
+    #[test]
     fn zstd_magic_alone_gives_a_null_iterator_and_not_a_hang() {
         let magic = [0x28u8, 0xb5, 0x2f, 0xfd];
         check_with("c zstd magic", &magic, None, frames_through_c);
