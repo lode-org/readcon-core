@@ -171,7 +171,7 @@ pub fn frame_has_forces(frame: &ConFrame) -> bool {
         .iter()
         .any(|s| s.eq_ignore_ascii_case(SECTION_FORCES))
         || frame.atom_data.iter().any(|a| a.force().is_some())
-        || frame.has_forces()
+        || (frame.forces.nrows() == frame.positions.nrows() && frame.positions.nrows() > 0)
 }
 
 /// True if velocities are declared or any atom carries velocity data.
@@ -182,7 +182,7 @@ pub fn frame_has_velocities(frame: &ConFrame) -> bool {
         .iter()
         .any(|s| s.eq_ignore_ascii_case(SECTION_VELOCITIES))
         || frame.atom_data.iter().any(|a| a.velocity().is_some())
-        || frame.has_velocities()
+        || (frame.velocities.nrows() == frame.positions.nrows() && frame.positions.nrows() > 0)
 }
 
 /// True if energies section is declared or a finite frame energy exists.

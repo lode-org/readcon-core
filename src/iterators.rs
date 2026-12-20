@@ -4681,14 +4681,7 @@ fn columns_from_frames(frames: &[types::ConFrame]) -> CoordColumns {
                 .unwrap_or(0.0);
             masses.extend(std::iter::repeat_n(mass, count));
         }
-        has_section |= frame.has_velocities()
-            || frame.has_forces()
-            || frame.has_energies()
-            || frame.has_charges()
-            || frame.has_spins()
-            || frame.has_magmoms()
-            || frame.has_displacements()
-            || frame.has_spreads();
+        has_section |= frame.section_flags().iter().any(|present| *present);
         let mut frame_runs: Vec<(String, usize)> = Vec::new();
         for atom in &frame.atom_data {
             atom_ids.push(atom.atom_id);

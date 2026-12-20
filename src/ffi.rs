@@ -1538,7 +1538,10 @@ pub unsafe extern "C" fn free_con_frame_iterator(iterator: *mut CConFrameIterato
 ///
 /// A `ValidationError` when the positions column holds no `(x, y, z)` row
 /// per atom.
-fn export_catoms(frame: &ConFrame) -> Result<Vec<CAtom>, crate::writer::WriteError> {
+fn export_catoms(
+    frame: &ConFrame,
+    flags: [bool; 8],
+) -> Result<Vec<CAtom>, crate::writer::WriteError> {
     let coords = crate::writer::frame_coords(frame)?;
     let atoms = &frame.atom_data;
     let typed: usize = frame.header.natms_per_type.iter().sum();
@@ -1551,8 +1554,7 @@ fn export_catoms(frame: &ConFrame) -> Result<Vec<CAtom>, crate::writer::WriteErr
         ));
     }
     let mut out = Vec::with_capacity(atoms.len());
-    let has_vel = frame.has_velocities();
-    let has_force = frame.has_forces();
+    let [has_vel, has_force, ..] = flags;
     let mut mass_slot = 0usize;
     let mut mass_left = 0usize;
     let mut mass = 0.0f64;
@@ -1724,11 +1726,11 @@ pub unsafe extern "C" fn rkr_frame_plain_geometry(
         Some(frame) => frame,
         None => return 0,
     };
-    if !frame.sequential_plain
-        || frame.has_velocities()
-        || frame.has_forces()
-        || frame.has_energies()
-    {
+    if !frame.sequential_plain {
+        return 0;
+    }
+    let [has_velocities, has_forces, has_energies, ..] = frame.section_flags();
+    if has_velocities || has_forces || has_energies {
         return 0;
     }
     let xyz = match frame.positions.f64_slice() {
@@ -1789,22 +1791,21 @@ pub unsafe extern "C" fn rkr_frame_to_c_frame(frame_handle: *const RKRConFrame) 
         Some(f) => f,
         None => return null_err::<_>(RKRStatus::RKR_STATUS_INTERNAL_ERROR),
     };
-    let c_atoms = match export_catoms(frame) {
+    let section_flags = frame.section_flags();
+    let c_atoms = match export_catoms(frame, section_flags) {
         Ok(atoms) => atoms,
         Err(err) => {
             note_validation(&err.to_string());
             return ptr::null_mut();
         }
     };
-    let has_velocities = frame.has_velocities();
+    let [has_velocities, has_forces, has_energies, ..] = section_flags;
     // `into_boxed_slice` owns an allocation whose size is the length.
     // Freeing that pointer with `Vec`'s capacity guessed as `num_atoms`
     // is wrong whenever the `Vec` grew past its length.
     let boxed = c_atoms.into_boxed_slice();
     let num_atoms = boxed.len();
     let atoms_ptr = Box::into_raw(boxed).cast::<CAtom>();
-    let has_forces = frame.has_forces();
-    let has_energies = frame.has_energies();
     let c_frame = Box::new(CFrame {
         atoms: atoms_ptr,
         num_atoms,
@@ -8798,7 +8799,7 @@ Coordinates of Component 1
             .unwrap()
             .unwrap();
         frame.header.natms_per_type = vec![1];
-        assert!(export_catoms(&frame).is_err());
+        assert!(export_catoms(&frame, frame.section_flags()).is_err());
     }
 
     fn vel_forces_frame() -> ConFrame {

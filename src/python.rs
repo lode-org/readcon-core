@@ -6019,14 +6019,7 @@ fn con_frame_list_stored(
 fn frame_is_one_coord_block(frame: &crate::types::ConFrame) -> bool {
     frame.header.natm_types == 1
         && frame.header.sections.is_empty()
-        && !frame.has_velocities()
-        && !frame.has_forces()
-        && !frame.has_energies()
-        && !frame.has_charges()
-        && !frame.has_spins()
-        && !frame.has_magmoms()
-        && !frame.has_displacements()
-        && !frame.has_spreads()
+        && frame.section_flags().iter().all(|present| !*present)
 }
 
 /// Run `f` on every stored frame under the list's read lock.
@@ -7395,8 +7388,7 @@ fn ase_columns_from_frame(
     let mut masses = Vec::with_capacity(n);
     let mut fixed_indices = Vec::new();
     let mut partial_fixed = Vec::new();
-    let want_vel = frame.has_velocities();
-    let want_force = frame.has_forces();
+    let [want_vel, want_force, ..] = frame.section_flags();
     let mut velocities = want_vel.then(|| Vec::with_capacity(n));
     let mut forces = want_force.then(|| Vec::with_capacity(n));
     for (index, atom) in frame.atom_data.iter().enumerate() {
