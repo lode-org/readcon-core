@@ -335,8 +335,9 @@ pub fn scan_extxyz_bytes(bytes: &[u8], workers: usize) -> Result<XyzTables, Conv
 /// A regular file is probed with one `read`, and gzip or zstd input is
 /// opened again for the decoder. Anything else, such as a named pipe, is
 /// opened once. The second open of a pipe waits for a new writer, and the
-/// bytes already queued are lost. The probe of a pipe reads until four
-/// bytes or end of input, since one `read` can return a single magic byte.
+/// bytes already queued are lost. A pipe is not probed: it is read to the
+/// end and the magic bytes are checked on that buffer, since one `read`
+/// can return a single magic byte.
 pub fn scan_extxyz_path(path: &Path, workers: usize) -> Result<XyzTables, ConvertError> {
     use std::io::Read;
     let read_failed = |_: std::io::Error| ConvertError::from("read");

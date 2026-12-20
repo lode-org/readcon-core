@@ -235,7 +235,7 @@ fn run(reader: Reader, path: &Path) -> Result<Summary, String> {
     }
 }
 
-/// §bytes§ through a fifo and through a regular file must read the same.
+/// `bytes` through a fifo and through a regular file must read the same.
 fn check_one<T>(
     name: &str,
     bytes: &[u8],
@@ -255,7 +255,7 @@ fn check_one<T>(
     assert_eq!(got, read(&regular), "{name}: fifo and regular file differ");
 }
 
-/// Every frame reader, on §bytes§ as CON text.
+/// Every frame reader, on `bytes` as CON text.
 fn check(label: &str, bytes: &[u8], cuts: &[usize]) {
     for reader in READERS {
         check_one(&format!("{label} {reader:?}"), bytes, cuts, move |path| {
@@ -267,7 +267,7 @@ fn check(label: &str, bytes: &[u8], cuts: &[usize]) {
 /// Frames, atoms, a checksum of the positions, the species count and the uniform symbol.
 type Tables = Result<(usize, usize, u64, usize, Option<String>), String>;
 
-/// The extended-XYZ scan behind the Python §read_extxyz§, on §bytes§.
+/// The extended-XYZ scan behind the Python `read_extxyz`, on `bytes`.
 fn check_extxyz(label: &str, bytes: &[u8], cuts: &[usize]) {
     let table = |path: &Path| -> Tables {
         scan_extxyz_path(path, 1)
