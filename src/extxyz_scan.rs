@@ -342,7 +342,8 @@ pub fn scan_extxyz_path(path: &Path, workers: usize) -> Result<XyzTables, Conver
     use std::io::Read;
     let read_failed = |_: std::io::Error| ConvertError::from("read");
     let mut file = std::fs::File::open(path).map_err(read_failed)?;
-    if !file.metadata().map_err(read_failed)?.is_file() {
+    let meta = file.metadata().map_err(read_failed)?;
+    if !meta.is_file() {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).map_err(read_failed)?;
         let bytes = crate::compression::inflate_owned(bytes)
@@ -360,7 +361,6 @@ pub fn scan_extxyz_path(path: &Path, workers: usize) -> Result<XyzTables, Conver
             .map_err(|err| ConvertError::from(err.to_string()))?;
         return scan_extxyz_bytes(&bytes, workers);
     }
-    let meta = file.metadata().map_err(read_failed)?;
     // A proc file can report size 0 and still return bytes from read;
     // mapping it fails or yields an empty slice. A regular file with a
     // size is mapped. Truncating that file while the map is alive is
