@@ -1811,8 +1811,9 @@ fn public_load_error(err: LoadError) -> Box<dyn std::error::Error> {
 /// window. The window is a few mebibytes, so the file is not resident with
 /// the finished frames. Gzip and zstd are inflated into one buffer.
 ///
-/// A regular file is opened again for that inflate, as before. A pipe is
-/// not: the magic bytes stay on the handle that read them.
+/// A regular file is opened again for that inflate, and for a plain file
+/// up to 128 MiB, as before. A pipe is not: the magic bytes stay on the
+/// handle that read them.
 fn stream_frames(path: &Path) -> Result<Vec<types::ConFrame>, LoadError> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).map_err(LoadError::Io)?;
@@ -1833,7 +1834,9 @@ fn stream_frames(path: &Path) -> Result<Vec<types::ConFrame>, LoadError> {
         // trajectory so the text is not resident beside every frame.
         // 128 MiB covers a million-atom frame with velocities and forces.
         // The 100k-frame, 32-atom trajectory is larger and stays on the window.
-        if file_len > 0 && file_len <= 128 * 1024 * 1024 {
+        // macOS reports the bytes queued in a pipe reached through
+        // `/dev/fd` as its length, so a pipe never takes this reopen.
+        if !pipe && file_len > 0 && file_len <= 128 * 1024 * 1024 {
             drop(file);
             let source = crate::compression::read_bytes_owned(path).map_err(load_error_from_box)?;
             return frames_from_bytes_located(source.as_slice(), Some(1)).map_err(LoadError::Parse);

@@ -364,6 +364,38 @@ fn bytes_arriving_one_at_a_time_read_like_a_file() {
     check("dribble zstd", &zstd_bytes(&plain), &cuts);
 }
 
+type FrameRead = fn(&Path) -> Result<Vec<ConFrame>, String>;
+
+/// A pipe opened through `/dev/fd` keeps its first bytes.
+///
+/// macOS reports the bytes queued in such a pipe as its length. Every
+/// frame is compared, since a lost probe shows only in the first header.
+#[test]
+fn dev_fd_pipe_keeps_every_frame() {
+    let bytes = fixture();
+    let regular_dir = tempfile::tempdir().expect("tempdir");
+    let regular = regular_dir.path().join("same.con");
+    std::fs::write(&regular, &bytes).expect("regular copy");
+    let readers: [(&str, FrameRead); 2] = [
+        ("read_all_frames", |path| {
+            read_all_frames(path).map_err(|err| err.to_string())
+        }),
+        ("read_all_frames_located", |path| {
+            read_all_frames_located(path, Some(1)).map_err(|err| err.to_string())
+        }),
+    ];
+    for (name, read) in readers {
+        let (rx, mut tx) = std::io::pipe().expect("pipe");
+        tx.write_all(&bytes).expect("fill pipe");
+        drop(tx);
+        let path = PathBuf::from(format!("/dev/fd/{}", rx.as_raw_fd()));
+        let got =
+            timed(&path, read).unwrap_or_else(|| panic!("{name}: the pipe read did not finish"));
+        drop(rx);
+        assert_eq!(got, read(&regular), "{name}: pipe and regular file differ");
+    }
+}
+
 #[test]
 fn extxyz_plain_pipe_reads_like_a_file() {
     check_extxyz("xyz plain", &xyz_payload(), &[]);
