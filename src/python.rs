@@ -9979,7 +9979,7 @@ impl FrameSymbols {
 
     fn of_parsed(py: Python<'_>, frame: &ConFrame) -> Self {
         let counts = &frame.header.natms_per_type;
-        if counts.iter().sum::<usize>() == frame.atom_data.len() {
+        if frame.header.typed_atom_count() == Some(frame.atom_data.len()) {
             let mut start = 0usize;
             return Self::from_runs(
                 py,
@@ -11172,8 +11172,7 @@ struct SymbolRun<'a> {
 /// Species runs from the type table. One symbol per species, not per atom.
 fn symbol_runs(frame: &ConFrame) -> Vec<SymbolRun<'_>> {
     let n = frame.atom_data.len();
-    let declared: usize = frame.header.natms_per_type.iter().sum();
-    if declared == n {
+    if frame.header.typed_atom_count() == Some(n) {
         let mut runs = Vec::with_capacity(frame.header.natms_per_type.len());
         let mut offset = 0usize;
         for &count in &frame.header.natms_per_type {

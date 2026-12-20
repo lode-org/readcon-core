@@ -1544,8 +1544,9 @@ fn export_catoms(
 ) -> Result<Vec<CAtom>, crate::writer::WriteError> {
     let coords = crate::writer::frame_coords(frame)?;
     let atoms = &frame.atom_data;
-    let typed: usize = frame.header.natms_per_type.iter().sum();
-    if typed != atoms.len() {
+    let typed = frame.header.typed_atom_count();
+    if typed != Some(atoms.len()) {
+        let typed = typed.map_or_else(|| "more than usize::MAX".to_string(), |n| n.to_string());
         return Err(crate::writer::WriteError::Format(
             crate::error::ParseError::ValidationError(format!(
                 "the header types {typed} atoms but the frame holds {}",
@@ -5939,7 +5940,7 @@ fn copy_array1_f64(
         // Only the mass column is optional here; the header gives one
         // mass per type run.
         let header = &frame.header;
-        if header.natms_per_type.iter().sum::<usize>() != n {
+        if header.typed_atom_count() != Some(n) {
             return note_validation("no mass column, and the type counts do not cover the atoms");
         }
         let mut at = 0;

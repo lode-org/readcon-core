@@ -778,6 +778,14 @@ impl PartialEq for FrameHeader {
 /// The underlying `BTreeMap` is the source of truth -- these helpers
 /// provide ergonomic typed access without changing storage.
 impl FrameHeader {
+    /// Sum of the per-type atom counts, or `None` when it overflows
+    /// `usize`. A header read from a file can hold any count.
+    pub fn typed_atom_count(&self) -> Option<usize> {
+        self.natms_per_type
+            .iter()
+            .try_fold(0usize, |total, count| total.checked_add(*count))
+    }
+
     /// Saturating `con_spec_minor` (`0` when absent; [`SATURATED_SPEC_MINOR`]
     /// when the frame's minor exceeds `u64::MAX`).
     pub fn con_spec_minor_saturating(&self) -> u64 {
