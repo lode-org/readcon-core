@@ -676,6 +676,28 @@ fn regular_gzip_file_is_unchanged() {
     assert_eq!(source.as_slice(), &text[..]);
 }
 
+/// A fifo reports no length, even with bytes queued. `stream_frames` opens a
+/// plain path again only when the path reports a length, so no pipe reaches
+/// that reopen. A path that is not a regular file is also kept out of it
+/// by an explicit check.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fifo_with_queued_bytes_reports_no_length() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fifo = make_fifo(dir.path(), "queued.con");
+    // Read and write on one handle never blocks on a fifo in Linux, so
+    // the bytes stay queued with no reader waiting.
+    let mut held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo)
+        .expect("open fifo");
+    held.write_all(&payload()[..8192]).expect("queue bytes");
+    let meta = std::fs::metadata(&fifo).expect("stat");
+    assert!(!meta.is_file());
+    assert_eq!(meta.len(), 0, "a fifo reported a length");
+}
+
 /// Short regular files come back whole, with the same bytes as the file.
 #[test]
 fn short_regular_files_read_back_whole() {

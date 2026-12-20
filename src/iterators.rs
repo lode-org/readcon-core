@@ -1836,7 +1836,7 @@ fn stream_frames(path: &Path) -> Result<Vec<types::ConFrame>, LoadError> {
         // The 100k-frame, 32-atom trajectory is larger and stays on the window.
         // macOS reports the bytes queued in a pipe reached through
         // `/dev/fd` as its length, so a pipe never takes this reopen.
-        if !pipe && file_len > 0 && file_len <= 128 * 1024 * 1024 {
+        if reopen_plain_file(file_len, pipe) {
             drop(file);
             let source = crate::compression::read_bytes_owned(path).map_err(load_error_from_box)?;
             return frames_from_bytes_located(source.as_slice(), Some(1)).map_err(LoadError::Parse);
@@ -1865,6 +1865,17 @@ fn stream_frames(path: &Path) -> Result<Vec<types::ConFrame>, LoadError> {
     file.read_to_end(&mut compressed).map_err(LoadError::Io)?;
     let plain = crate::compression::inflate_owned(compressed).map_err(load_error_from_box)?;
     parse_inflated(&plain)
+}
+
+/// A plain path is opened again only for a regular file in this window.
+///
+/// The window is 128 MiB. A pipe stays on the handle that took the probe,
+/// including a pipe that reports a length.
+const PLAIN_FILE_REOPEN_MAX: u64 = 128 * 1024 * 1024;
+
+#[inline(always)]
+fn reopen_plain_file(file_len: u64, pipe: bool) -> bool {
+    !pipe && file_len > 0 && file_len <= PLAIN_FILE_REOPEN_MAX
 }
 
 fn parse_inflated(bytes: &[u8]) -> Result<Vec<types::ConFrame>, LoadError> {
@@ -10895,3 +10906,18 @@ mod nonfile_phased {
     }
 }
 
+#[cfg(test)]
+mod plain_file_reopen {
+    use super::{PLAIN_FILE_REOPEN_MAX, reopen_plain_file};
+
+    #[test]
+    fn a_pipe_stays_off_the_size_reopen() {
+        assert!(reopen_plain_file(1, false));
+        assert!(!reopen_plain_file(0, false));
+        assert!(!reopen_plain_file(PLAIN_FILE_REOPEN_MAX + 1, false));
+        assert!(reopen_plain_file(PLAIN_FILE_REOPEN_MAX, false));
+        assert!(!reopen_plain_file(1, true));
+        assert!(!reopen_plain_file(PLAIN_FILE_REOPEN_MAX, true));
+        assert!(!reopen_plain_file(0, true));
+    }
+}
