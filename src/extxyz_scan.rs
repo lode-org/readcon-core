@@ -88,25 +88,68 @@ fn usize_count(value: f64) -> Option<usize> {
     Some(value as usize)
 }
 
+/// Index of the quote that closes the span opened just before `from`.
+///
+/// A backslash keeps the next byte out of the way, so `\"` stays inside the
+/// span. `None` when the line ends first.
+fn closing_quote(line: &[u8], from: usize) -> Option<usize> {
+    let mut index = from;
+    while index < line.len() {
+        match line[index] {
+            b'\\' => index += 2,
+            b'"' => return Some(index),
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+/// The value that follows `key` at `mark`: the bytes inside a quoted
+/// span, or the rest of a bare token.
+fn value_after(line: &[u8], mark: usize) -> &[u8] {
+    if line.get(mark) == Some(&b'"') {
+        let start = mark + 1;
+        let end = closing_quote(line, start).unwrap_or(line.len());
+        return &line[start..end];
+    }
+    let end = line[mark..]
+        .iter()
+        .position(|byte| byte.is_ascii_whitespace())
+        .map_or(line.len(), |offset| mark + offset);
+    &line[mark..end]
+}
+
+/// The value of `key` on a comment line.
+///
+/// A key counts only at the start of a token, or right after a closing
+/// quote, and outside a quoted span, so a quoted value such as
+/// `comment="Properties=..."` cannot hide the real key. A backslash escapes
+/// a quote inside a span. A quote that never closes is searched as plain
+/// text after its opening, wherever the key sits, as it always was.
 fn quoted_after<'a>(line: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
     let mut index = 0;
-    while index + key.len() <= line.len() {
-        if &line[index..index + key.len()] == key {
-            let mut mark = index + key.len();
-            if mark < line.len() && line[mark] == b'"' {
-                mark += 1;
-                let start = mark;
-                while mark < line.len() && line[mark] != b'"' {
-                    mark += 1;
-                }
-                return Some(&line[start..mark]);
-            }
-            let start = mark;
-            while mark < line.len() && !line[mark].is_ascii_whitespace() {
-                mark += 1;
-            }
-            return Some(&line[start..mark]);
+    let mut token_start = true;
+    while index < line.len() {
+        if token_start && line[index..].starts_with(key) {
+            return Some(value_after(line, index + key.len()));
         }
+        if line[index] == b'"' {
+            match closing_quote(line, index + 1) {
+                Some(end) => {
+                    index = end + 1;
+                    token_start = true;
+                    continue;
+                }
+                None => {
+                    let rest = &line[index + 1..];
+                    return rest
+                        .windows(key.len())
+                        .position(|window| window == key)
+                        .map(|at| value_after(line, index + 1 + at + key.len()));
+                }
+            }
+        }
+        token_start = line[index].is_ascii_whitespace();
         index += 1;
     }
     None
@@ -3180,6 +3223,22 @@ H 1.0 0.0 0.0
         }
     }
 
+    const HIDDEN_KEY_PLAIN: &[u8] = b"1\nLattice=\"1 0 0 0 1 0 0 0 1\" comment=\"Properties=species:S:1:pos:R:3\" Properties=species:S:1:pos:R:3:forces:R:3\nH 0 0 0 0.1 0.2 0.3\n";
+    const HIDDEN_KEY_ESCAPED: &[u8] = b"1\nLattice=\"1 0 0 0 1 0 0 0 1\" comment=\"say \\\"Properties=species:S:1:pos:R:3\\\" more\" Properties=species:S:1:pos:R:3:forces:R:3\nH 0 0 0 0.1 0.2 0.3\n";
+
+    fn assert_forces_survive(bytes: &[u8]) {
+        for workers in [1, 2] {
+            let tables = scan_extxyz_bytes(bytes, workers).unwrap();
+            assert_eq!(tables.positions, vec![0.0, 0.0, 0.0], "workers={workers}");
+            let forces = tables
+                .columns
+                .iter()
+                .find(|column| column.name == "forces")
+                .expect("forces column");
+            assert_eq!(forces.real, vec![0.1, 0.2, 0.3], "workers={workers}");
+        }
+    }
+
     #[test]
     fn an_exponent_followed_by_a_second_dot_is_rejected() {
         // Reproducer A: `1e2` then `.3`.
@@ -3241,6 +3300,140 @@ H 1.0 0.0 0.0
         let text = format!("1\n{BOUNDARY_FRAME}\nH 1e2 -4.5E1 +3\n");
         let tables = scan_extxyz_bytes(text.as_bytes(), 1).unwrap();
         assert_eq!(tables.positions, vec![100.0, -45.0, 3.0]);
+    }
+
+    #[test]
+    fn a_quoted_properties_value_does_not_hide_the_real_key() {
+        assert_forces_survive(HIDDEN_KEY_PLAIN);
+    }
+
+    #[test]
+    fn an_escaped_quote_does_not_end_a_quoted_value_early() {
+        assert_forces_survive(HIDDEN_KEY_ESCAPED);
+    }
+
+    #[test]
+    fn a_key_glued_to_a_closing_quote_is_read_end_to_end() {
+        let glued_lattice = b"1\nLattice=\"1 0 0 0 1 0 0 0 1\"Properties=species:S:1:pos:R:3:forces:R:3\nH 0 0 0 0.1 0.2 0.3\n";
+        let hidden_then_glued = b"1\nLattice=\"1 0 0 0 1 0 0 0 1\" comment=\"Properties=species:S:1:pos:R:3\"Properties=species:S:1:pos:R:3:forces:R:3\nH 0 0 0 0.1 0.2 0.3\n";
+        assert_forces_survive(glued_lattice);
+        assert_forces_survive(hidden_then_glued);
+    }
+
+    /// A frame whose comment line is `comment_line` and whose one atom row
+    /// carries the three forces.
+    fn frame_with_comment(comment_line: &str) -> Vec<u8> {
+        format!("1\n{comment_line}\nH 0 0 0 0.1 0.2 0.3\n").into_bytes()
+    }
+
+    const UNCLOSED_LATTICE: &str = "Lattice=\"1 0 0 0 1 0 0 0 1\"";
+    const UNCLOSED_FULL: &str = "Properties=species:S:1:pos:R:3:forces:R:3";
+    const UNCLOSED_SHORT: &str = "Properties=species:S:1:pos:R:3";
+
+    #[test]
+    fn a_key_glued_to_an_unclosed_quote_is_read() {
+        assert_forces_survive(&frame_with_comment(&format!(
+            "{UNCLOSED_LATTICE} comment=\"{UNCLOSED_FULL}"
+        )));
+    }
+
+    #[test]
+    fn a_key_in_the_middle_of_a_word_after_an_unclosed_quote_is_read() {
+        assert_forces_survive(&frame_with_comment(&format!(
+            "{UNCLOSED_LATTICE} comment=\"xxProperties=species:S:1:pos:R:3:forces:R:3"
+        )));
+    }
+
+    #[test]
+    fn an_escaped_closer_at_the_end_of_the_lattice_leaves_the_key_readable() {
+        // The lattice entry `1\` is unfinished, so the frame is refused, but
+        // the key after the escaped closer must still be found.
+        let comment = format!("Lattice=\"1 0 0 0 1 0 0 0 1\\\"{UNCLOSED_FULL}");
+        assert_eq!(
+            quoted_after(comment.as_bytes(), b"Properties="),
+            Some(&b"species:S:1:pos:R:3:forces:R:3"[..])
+        );
+        let text = frame_with_comment(&comment);
+        for workers in [1, 2] {
+            assert!(
+                scan_extxyz_bytes(&text, workers).is_err(),
+                "workers={workers}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_first_key_wins_after_an_unclosed_quote_as_it_did_before() {
+        // Full key first: the forces survive on both worker counts.
+        assert_forces_survive(&frame_with_comment(&format!(
+            "{UNCLOSED_LATTICE} comment=\"{UNCLOSED_FULL} {UNCLOSED_SHORT}"
+        )));
+        // Short key first, atom row without forces: both counts read it
+        // and agree.
+        let text = format!(
+            "1\n{UNCLOSED_LATTICE} comment=\"x\\\"{UNCLOSED_SHORT} {UNCLOSED_FULL}\nH 0 0 0\n"
+        );
+        let one = scan_extxyz_bytes(text.as_bytes(), 1).unwrap();
+        let two = scan_extxyz_bytes(text.as_bytes(), 2).unwrap();
+        assert_eq!(one.positions, vec![0.0, 0.0, 0.0]);
+        assert_eq!(one.positions, two.positions);
+        assert_eq!(one.columns.len(), two.columns.len());
+    }
+
+    #[test]
+    fn an_unclosed_quote_keeps_the_key_search_of_the_plain_substring() {
+        assert_eq!(
+            quoted_after(b"c=\"Properties=1", b"Properties="),
+            Some(&b"1"[..])
+        );
+        assert_eq!(
+            quoted_after(b"c=\"xxProperties=1 Properties=2", b"Properties="),
+            Some(&b"1"[..])
+        );
+        assert_eq!(
+            quoted_after(b"Lattice=\"1 0 0\\\"Properties=1", b"Properties="),
+            Some(&b"1"[..])
+        );
+        assert_eq!(quoted_after(b"c=\"Prop", b"Properties="), None);
+    }
+
+    #[test]
+    fn a_key_counts_only_at_the_start_of_a_token_outside_quotes() {
+        assert_eq!(
+            quoted_after(b"c=\"Lattice=1\" Lattice=\"2 0\"", b"Lattice="),
+            Some(&b"2 0"[..])
+        );
+        assert_eq!(
+            quoted_after(b"c=\"a \\\"b\\\" Lattice=1\" Lattice=3", b"Lattice="),
+            Some(&b"3"[..])
+        );
+        assert_eq!(
+            quoted_after(b"XLattice=1 Lattice=2", b"Lattice="),
+            Some(&b"2"[..])
+        );
+        assert_eq!(
+            quoted_after(b"Lattice=\"a \\\" b\" t", b"Lattice="),
+            Some(&b"a \\\" b"[..])
+        );
+        assert_eq!(quoted_after(b"c=\"Lattice=1\"", b"Lattice="), None);
+        // A key glued to a closing quote still counts, as it did before.
+        assert_eq!(
+            quoted_after(b"a=\"x\"Properties=1 b=2", b"Properties="),
+            Some(&b"1"[..])
+        );
+        assert_eq!(
+            quoted_after(b"c=\"Properties=0\"Properties=1", b"Properties="),
+            Some(&b"1"[..])
+        );
+        // An unclosed quote is still searched, as it was before.
+        assert_eq!(
+            quoted_after(b"c=\"x Lattice=1", b"Lattice="),
+            Some(&b"1"[..])
+        );
+        assert_eq!(
+            quoted_after(b"c=\"x \\\" Lattice=1", b"Lattice="),
+            Some(&b"1"[..])
+        );
     }
 
     #[test]
