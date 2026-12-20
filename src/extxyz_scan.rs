@@ -327,6 +327,56 @@ pub fn scan_extxyz_bytes(bytes: &[u8], workers: usize) -> Result<XyzTables, Conv
     tables_from_extxyz_bytes_reporting(bytes, workers, None)
 }
 
+/// Scan the extended-XYZ file at `path` on `workers` workers.
+///
+/// This is the body of the Python `read_extxyz` reader. Gzip and zstd input
+/// is decoded first, and a regular file of nonzero length is mapped.
+///
+/// A regular file is probed with one `read`, and gzip or zstd input is
+/// opened again for the decoder. Anything else, such as a named pipe, is
+/// opened once. The second open of a pipe waits for a new writer, and the
+/// bytes already queued are lost. The probe of a pipe reads until four
+/// bytes or end of input, since one `read` can return a single magic byte.
+pub fn scan_extxyz_path(path: &Path, workers: usize) -> Result<XyzTables, ConvertError> {
+    use std::io::Read;
+    let read_failed = |_: std::io::Error| ConvertError::from("read");
+    let mut file = std::fs::File::open(path).map_err(read_failed)?;
+    if !file.metadata().map_err(read_failed)?.is_file() {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(read_failed)?;
+        let bytes = crate::compression::inflate_owned(bytes)
+            .map_err(|err| ConvertError::from(err.to_string()))?;
+        return scan_extxyz_bytes(&bytes, workers);
+    }
+    let mut magic = [0u8; 4];
+    let nmagic = file.read(&mut magic).map_err(read_failed)?;
+    if !matches!(
+        crate::compression::detect_compression(&magic[..nmagic]),
+        crate::compression::Compression::None
+    ) {
+        drop(file);
+        let bytes = crate::compression::read_file_bytes(path)
+            .map_err(|err| ConvertError::from(err.to_string()))?;
+        return scan_extxyz_bytes(&bytes, workers);
+    }
+    let meta = file.metadata().map_err(read_failed)?;
+    // A proc file can report size 0 and still return bytes from read;
+    // mapping it fails or yields an empty slice. A regular file with a
+    // size is mapped. Truncating that file while the map is alive is
+    // still a SIGBUS.
+    if meta.len() > 0 {
+        // SAFETY: `file` is a regular file of nonzero length. The
+        // slice is the parse input and is dropped before return.
+        if let Ok(bytes) = unsafe { memmap2::Mmap::map(&file) } {
+            return scan_extxyz_bytes(&bytes, workers);
+        }
+    }
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&magic[..nmagic]);
+    file.read_to_end(&mut bytes).map_err(read_failed)?;
+    scan_extxyz_bytes(&bytes, workers)
+}
+
 /// [`scan_extxyz_bytes`] with the error as its text.
 /// [`ParseError::from_cell_text`](crate::error::ParseError::from_cell_text)
 /// recovers a non-finite cell error from that text.

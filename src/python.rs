@@ -10059,42 +10059,8 @@ fn read_extxyz<'py>(
     let path_owned = path.to_string();
     let workers = n_threads.unwrap_or(1);
     let mut tables = py
-        .detach(move || -> Result<_, crate::error::ConvertError> {
-            use std::io::Read;
-            let mut file = std::fs::File::open(&path_owned)
-                .map_err(|_| crate::error::ConvertError::from("read"))?;
-            let mut magic = [0u8; 4];
-            let nmagic = file
-                .read(&mut magic)
-                .map_err(|_| crate::error::ConvertError::from("read"))?;
-            if !matches!(
-                crate::compression::detect_compression(&magic[..nmagic]),
-                crate::compression::Compression::None
-            ) {
-                drop(file);
-                let bytes = crate::compression::read_file_bytes(std::path::Path::new(&path_owned))
-                    .map_err(|err| crate::error::ConvertError::from(err.to_string()))?;
-                return crate::extxyz_scan::scan_extxyz_bytes(&bytes, workers);
-            }
-            let meta = file
-                .metadata()
-                .map_err(|_| crate::error::ConvertError::from("read"))?;
-            // A pipe has no map. A proc file can report size 0 and still
-            // return bytes from read; mapping it fails or yields an empty
-            // slice. A regular file with a size is mapped. Truncating that
-            // file while the map is alive is still a SIGBUS.
-            if meta.is_file() && meta.len() > 0 {
-                // SAFETY: `file` is a regular file of nonzero length. The
-                // slice is the parse input and is dropped before return.
-                if let Ok(bytes) = unsafe { memmap2::Mmap::map(&file) } {
-                    return crate::extxyz_scan::scan_extxyz_bytes(&bytes, workers);
-                }
-            }
-            let mut bytes = Vec::new();
-            bytes.extend_from_slice(&magic[..nmagic]);
-            file.read_to_end(&mut bytes)
-                .map_err(|_| crate::error::ConvertError::from("read"))?;
-            crate::extxyz_scan::scan_extxyz_bytes(&bytes, workers)
+        .detach(move || {
+            crate::extxyz_scan::scan_extxyz_path(std::path::Path::new(&path_owned), workers)
         })
         .map_err(convert_err_to_py)?;
     let n_frames = tables.n_frames;
