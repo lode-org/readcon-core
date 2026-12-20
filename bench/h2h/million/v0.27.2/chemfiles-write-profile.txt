@@ -1,0 +1,41 @@
+== build ==
+         63005268 function calls (63005148 primitive calls) in 29.588 seconds
+
+   Ordered by: cumulative time
+   List reduced from 271 to 12 due to restriction <12>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+        1    1.947    1.947   29.588   29.588 bench/h2h/cross_format.py:950(build_chemfiles_frames)
+9000013/9000009    3.146    0.000   11.814    0.000 site-packages/chemfiles/utils.py:32(__setattr__)
+  1000000    1.689    0.000    8.171    0.000 site-packages/chemfiles/frame.py:26(__getitem__)
+  1000119    0.467    0.000    6.081    0.000 {built-in method builtins.hasattr}
+  1000000    0.523    0.000    5.614    0.000 site-packages/chemfiles/atom.py:71(name)
+  1000000    1.282    0.000    5.127    0.000 site-packages/chemfiles/frame.py:224(topology)
+  1000000    1.240    0.000    5.090    0.000 site-packages/chemfiles/utils.py:98(_call_with_growing_buffer)
+  2000003    2.055    0.000    4.837    0.000 site-packages/chemfiles/utils.py:21(__init__)
+  1000000    0.689    0.000    3.300    0.000 site-packages/chemfiles/utils.py:46(from_const_ptr)
+  1000001    0.673    0.000    3.270    0.000 site-packages/chemfiles/utils.py:39(from_mutable_ptr)
+  7000008    2.296    0.000    3.062    0.000 site-packages/chemfiles/utils.py:68(ffi)
+  2000002    1.906    0.000    3.023    0.000 site-packages/chemfiles/utils.py:28(__del__)
+
+
+
+== write ==
+         50 function calls in 0.038 seconds
+
+   Ordered by: cumulative time
+   List reduced from 31 to 12 due to restriction <12>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+        1    0.000    0.000    0.038    0.038 bench/h2h/cross_format.py:976(write_built_chemfiles)
+        1    0.023    0.023    0.023    0.023 site-packages/chemfiles/trajectory.py:53(write)
+        1    0.000    0.000    0.014    0.014 site-packages/chemfiles/trajectory.py:25(__exit__)
+        1    0.014    0.014    0.014    0.014 site-packages/chemfiles/trajectory.py:109(close)
+        1    0.000    0.000    0.000    0.000 site-packages/chemfiles/trajectory.py:125(__init__)
+        1    0.000    0.000    0.000    0.000 /usr/lib/python3.12/pathlib.py:1338(unlink)
+        1    0.000    0.000    0.000    0.000 {built-in method posix.unlink}
+        1    0.000    0.000    0.000    0.000 {method 'disable' of '_lsprof.Profiler' objects}
+        2    0.000    0.000    0.000    0.000 /usr/lib/python3.12/pathlib.py:447(__fspath__)
+        2    0.000    0.000    0.000    0.000 /usr/lib/python3.12/pathlib.py:437(__str__)
+        1    0.000    0.000    0.000    0.000 /usr/lib/python3.12/pathlib.py:429(_format_parsed_parts)
+        8    0.000    0.000    0.000    0.000 site-packages/chemfiles/utils.py:32(__setattr__)

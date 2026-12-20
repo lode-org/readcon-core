@@ -1,0 +1,11 @@
+{
+  "commit": "6c9adc21c546baef7029133c1e885099557ede15",
+  "tree": "ccd3d18fc2a0f01b3a52860d49e8ebe652af3d7e",
+  "cpu_model": "Intel(R) Xeon(R) Processor",
+  "bench_disk": "build/bench",
+  "bench_disk_filesystem": "ext2/ext3",
+  "work": "bench/h2h/work/cross-format",
+  "work_filesystem": "ext2/ext3",
+  "record": "bench/h2h/million/v0.27.2",
+  "record_filesystem": "ext2/ext3"
+}
