@@ -36,7 +36,8 @@ fn parse_f64(bytes: &[u8]) -> Result<f64, String> {
     let token = trim(bytes);
     let (value, consumed) =
         fast_float2::parse_partial::<f64, _>(token).map_err(|_| "float".to_string())?;
-    if consumed == 0 {
+    // The token is trimmed, so a number that ends early stops inside it.
+    if consumed != token.len() {
         return Err("float".into());
     }
     Ok(value)
@@ -73,7 +74,11 @@ fn parse_cryst(line: &[u8], cell: &mut [f64; 6], frame: usize) -> Result<(), Con
         rest = trim(rest);
         let (value, consumed) =
             fast_float2::parse_partial::<f64, _>(rest).map_err(|_| "cryst".to_string())?;
-        if consumed == 0 {
+        if consumed == 0
+            || rest
+                .get(consumed)
+                .is_some_and(|byte| !byte.is_ascii_whitespace())
+        {
             return Err("cryst".into());
         }
         if !value.is_finite() {
@@ -217,5 +222,34 @@ ENDMDL
         assert_eq!(tables.positions, vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
         assert_eq!(tables.masses, vec![63.546, 63.546]);
         assert_eq!(tables.cell, vec![10.0, 12.0, 14.0, 90.0, 90.0, 90.0]);
+    }
+
+    const CRYST: &str = "CRYST1   10.000   12.000   14.000  90.00  90.00  90.00 P 1\n";
+    const ATOM: &str =
+        "ATOM      1   Cu MOL     1       0.000   1.000   2.000  1.00  0.00          CU\n";
+
+    #[test]
+    fn a_pdb_number_that_stops_inside_the_token_is_refused() {
+        // A coordinate is the trimmed 8 bytes of its column.
+        for bad in ["1e2.3", "1d0", "1.5x", "1e2e3", "1-2"] {
+            let field = format!("{bad:>8}");
+            let text = format!("{CRYST}{}", ATOM.replacen("   0.000", &field, 1));
+            assert!(
+                tables_from_pdb_bytes(text.as_bytes()).is_err(),
+                "ATOM {bad}"
+            );
+            let cryst = CRYST.replacen("10.000", bad, 1);
+            let text = format!("{cryst}{ATOM}");
+            assert!(
+                tables_from_pdb_bytes(text.as_bytes()).is_err(),
+                "CRYST1 {bad}"
+            );
+        }
+        for (good, want) in [("1e2", 100.0), ("-1.5", -1.5), ("0.250", 0.25)] {
+            let field = format!("{good:>8}");
+            let text = format!("{CRYST}{}", ATOM.replacen("   0.000", &field, 1));
+            let tables = tables_from_pdb_bytes(text.as_bytes()).unwrap();
+            assert_eq!(tables.positions[0], want, "ATOM {good}");
+        }
     }
 }

@@ -2192,8 +2192,10 @@ fn line_span(bytes: &[u8], start: usize) -> Option<(usize, &[u8])> {
     Some((next, &bytes[start..line_end]))
 }
 
-/// Symbol, xyz, and the optional mass. `None` means the general scanner
-/// must see this line: the float spelling is not a clean token.
+/// Symbol, xyz, and the optional mass. A NaN or infinite number is kept and
+/// a field after the last column is ignored, as in the one-worker reader.
+/// `None` means the line is malformed: a number is missing or is not a
+/// whole token.
 fn species_pos_fields(line: &[u8], nfloat: usize) -> Option<(&[u8], [f64; 3], Option<f64>)> {
     let mut i = 0usize;
     while i < line.len() && line[i].is_ascii_whitespace() {
@@ -2216,12 +2218,6 @@ fn species_pos_fields(line: &[u8], nfloat: usize) -> Option<(&[u8], [f64; 3], Op
     } else {
         None
     };
-    while i < line.len() && line[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if i != line.len() {
-        return None;
-    }
     Some((sym, xyz, mass))
 }
 
@@ -2233,7 +2229,7 @@ fn next_float(line: &[u8], i: &mut usize) -> Option<f64> {
         return None;
     }
     let (value, consumed) = fast_float2::parse_partial::<f64, _>(&line[*i..]).ok()?;
-    if consumed == 0 || !value.is_finite() {
+    if consumed == 0 {
         return None;
     }
     let boundary = *i + consumed == line.len() || line[*i + consumed].is_ascii_whitespace();
@@ -3270,15 +3266,10 @@ H 1.0 0.0 0.0
 
     #[test]
     fn one_and_two_workers_agree_on_clean_and_unclean_numbers() {
-        let lines = [
-            "H 1e2 0 0",
-            "H 1.5E-3 -2 +3",
+        let unclean = [
             "H 1e2.3 0 0",
-            "H 1.5-2 3",
-            "H 1-2 3",
-            "H 1.5+2 3",
-            "H 1e2-3 0",
-            "H 1e2.3 0 0",
+            "H 1e2e3 0 0",
+            "H 1d0 0 0",
             "H 1.5-2 3",
             "H 1-2 3",
             "H 1.5+2 3",
@@ -3288,18 +3279,61 @@ H 1.0 0.0 0.0
             "H 1x 0 0",
             "H 0 0",
         ];
-        for line in lines {
+        for line in unclean {
             let text = format!("1\n{BOUNDARY_FRAME}\n{line}\n");
-            let one = scan_extxyz_bytes(text.as_bytes(), 1);
-            let two = scan_extxyz_bytes(text.as_bytes(), 2);
-            assert_eq!(one.is_ok(), two.is_ok(), "{line}");
-            if let (Ok(one), Ok(two)) = (one, two) {
-                assert_eq!(one.positions, two.positions, "{line}");
+            for workers in [1, 2] {
+                let got = scan_extxyz_bytes(text.as_bytes(), workers);
+                assert!(got.is_err(), "{workers} workers took {line}");
             }
         }
-        let text = format!("1\n{BOUNDARY_FRAME}\nH 1e2 -4.5E1 +3\n");
-        let tables = scan_extxyz_bytes(text.as_bytes(), 1).unwrap();
-        assert_eq!(tables.positions, vec![100.0, -45.0, 3.0]);
+        for token in ["1e2", "1.5E-3", "-2", "+3", "-4.5E1", "0.1", "1e-320"] {
+            let text = format!("1\n{BOUNDARY_FRAME}\nH {token} 0 0\n");
+            let want = token.parse::<f64>().unwrap().to_bits();
+            for workers in [1, 2] {
+                let tables = scan_extxyz_bytes(text.as_bytes(), workers).unwrap();
+                assert_eq!(tables.positions[0].to_bits(), want, "{workers} {token}");
+            }
+        }
+    }
+
+    /// The one-worker reader keeps a finished NaN or infinite coordinate and
+    /// ignores a field after the last column. Two workers must do the same,
+    /// on one frame, on several frames, and on one frame split by atoms.
+    #[test]
+    fn two_workers_keep_non_finite_coordinates_and_skip_extra_fields() {
+        let lines = [
+            "H nan 0 0",
+            "H -inf 0 0",
+            "H 1e999 0 0",
+            "H 0 0 0 5",
+            "H 0 0 0 xyz",
+            "H 0 0 0 nan",
+        ];
+        // A uniform file keeps one symbol instead of an id per atom.
+        let symbols = |tables: &XyzTables| -> Vec<String> {
+            match &tables.uniform_species {
+                Some(symbol) => vec![symbol.clone(); tables.positions.len() / 3],
+                None => tables
+                    .species_ids
+                    .iter()
+                    .map(|id| tables.species_pool[*id as usize].clone())
+                    .collect(),
+            }
+        };
+        for line in lines {
+            let small = format!("2\n{BOUNDARY_FRAME}\n{line}\nH 1 2 3\n");
+            let wide = format!(
+                "4096\n{BOUNDARY_FRAME}\n{line}\n{}",
+                "H 1 2 3\n".repeat(4095)
+            );
+            for text in [small.clone(), small.repeat(2), wide] {
+                let one = scan_extxyz_bytes(text.as_bytes(), 1).unwrap();
+                let two = scan_extxyz_bytes(text.as_bytes(), 2).unwrap();
+                let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&one.positions), bits(&two.positions), "{line}");
+                assert_eq!(symbols(&one), symbols(&two), "{line}");
+            }
+        }
     }
 
     #[test]
