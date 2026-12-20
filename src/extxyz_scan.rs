@@ -1831,7 +1831,7 @@ fn write_stream_line(
     ids.push(intern_packed(pool, keys, &line[start..index]));
     for slot in slots {
         for k in 0..slot.width {
-            let Some(value) = next_number(line, &mut index) else {
+            let Some(value) = next_number_fast(line, &mut index) else {
                 return false;
             };
             if slot.base == 0 {
@@ -2086,7 +2086,7 @@ fn push_stream_atom(
     ids.push(intern_symbol(pool, &line[start..index]));
     for (slot, spec) in specs.iter().enumerate().skip(1) {
         for _ in 0..spec.width {
-            let Some(value) = next_number(line, &mut index) else {
+            let Some(value) = next_number_fast(line, &mut index) else {
                 return false;
             };
             if spec.name == "pos" {
@@ -2104,8 +2104,11 @@ fn push_stream_atom(
     index == line.len()
 }
 
+/// The stream parser. Eighteen digits still fit in the significand; the
+/// nineteenth returns [`None`] so the general scanner reads that line.
+/// A long fraction is rounded from the decimal digits after the loop.
 #[inline(always)]
-fn next_number(line: &[u8], index: &mut usize) -> Option<f64> {
+fn next_number_fast(line: &[u8], index: &mut usize) -> Option<f64> {
     let bytes = line;
     let mut i = *index;
     while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
@@ -2156,6 +2159,17 @@ fn next_number(line: &[u8], index: &mut usize) -> Option<f64> {
             if !ends_at_boundary(bytes, i) {
                 return None;
             }
+            // A significand that fits in 53 bits casts exactly, and the
+            // power of ten is exact, so one division matches `str::parse`.
+            // A long fraction (15 or more digits after the point) is the
+            // shape of the slow files, so that test is uniform there and
+            // never fires on a short fraction. A huge integer part with a
+            // short fraction is caught by the significand instead.
+            if scale >= 15 || magnitude > (1u64 << 53) {
+                return finish_long_fraction(
+                    bytes, number_at, index, negative, magnitude, scale, i,
+                );
+            }
             let value = magnitude as f64 / POW10[scale as usize];
             *index = i;
             return Some(if negative { -value } else { value });
@@ -2177,6 +2191,79 @@ fn next_number(line: &[u8], index: &mut usize) -> Option<f64> {
     *index = i;
     let value = magnitude as f64;
     Some(if negative { -value } else { value })
+}
+
+/// Same bits as [`next_number_fast`] for a short token. A token of 19 or
+/// more digits, which the fast scanner refuses, is read here instead.
+#[cfg(test)]
+fn next_number(line: &[u8], index: &mut usize) -> Option<f64> {
+    let saved = *index;
+    if let Some(value) = next_number_fast(line, index) {
+        return Some(value);
+    }
+    *index = saved;
+    let mut start = saved;
+    while start < line.len() && (line[start] == b' ' || line[start] == b'\t') {
+        start += 1;
+    }
+    if !has_at_least_n_digits(&line[start..], 19) {
+        return None;
+    }
+    next_number_slow(line, start, index)
+}
+
+#[cfg(test)]
+fn has_at_least_n_digits(bytes: &[u8], n: u32) -> bool {
+    let mut digits = 0u32;
+    for &byte in bytes {
+        if byte == b' ' || byte == b'\t' || byte == b'\n' || byte == b'\r' {
+            break;
+        }
+        if byte.is_ascii_digit() {
+            digits += 1;
+            if digits >= n {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Fraction whose cast would round before the division.
+///
+/// Out of line and cold, so the digit loop of a short fraction does not
+/// carry this body. A long file pays one call per value.
+#[cold]
+#[inline(never)]
+fn finish_long_fraction(
+    bytes: &[u8],
+    number_at: usize,
+    index: &mut usize,
+    negative: bool,
+    magnitude: u64,
+    scale: u32,
+    end: usize,
+) -> Option<f64> {
+    let exp = -(scale as i32);
+    if let Some(value) = crate::fast_dec::f64_from_parts(negative, magnitude, exp) {
+        *index = end;
+        return Some(value);
+    }
+    next_number_slow(bytes, number_at, index)
+}
+
+/// A token the product step cannot round, or one with 19 or more digits.
+/// `fast_float2` matches `str::parse`, and a token that does not end at the
+/// end of the field or at whitespace is refused.
+#[inline(never)]
+#[cold]
+fn next_number_slow(bytes: &[u8], number_at: usize, index: &mut usize) -> Option<f64> {
+    let (value, consumed) = fast_float2::parse_partial::<f64, _>(&bytes[number_at..]).ok()?;
+    if !value.is_finite() || !ends_at_boundary(&bytes[number_at..], consumed) {
+        return None;
+    }
+    *index = number_at + consumed;
+    Some(value)
 }
 
 fn line_span(bytes: &[u8], start: usize) -> Option<(usize, &[u8])> {
@@ -3332,6 +3419,295 @@ H 1.0 0.0 0.0
                 let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
                 assert_eq!(bits(&one.positions), bits(&two.positions), "{line}");
                 assert_eq!(symbols(&one), symbols(&two), "{line}");
+            }
+        }
+    }
+
+    const ULP_FRAME: &str = "Lattice=\"1 0 0 0 1 0 0 0 1\" Properties=species:S:1:pos:R:3";
+
+    /// A fixed-seed generator, so a failure repeats.
+    fn next_random(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *state >> 33
+    }
+
+    /// A decimal with 15 to 14 + spread digits, an optional minus sign, and
+    /// one to three digits before the point. A file with a token of 18 or
+    /// more digits leaves the fast scanner, so scans use a spread of 3.
+    fn random_decimal(state: &mut u64, spread: u64) -> String {
+        let digits = 15 + (next_random(state) % spread) as usize;
+        let int_digits = 1 + (next_random(state) % 3) as usize;
+        let mut text = String::new();
+        if next_random(state) % 2 == 0 {
+            text.push('-');
+        }
+        for index in 0..digits {
+            if index == int_digits {
+                text.push('.');
+            }
+            let digit = if index == 0 {
+                1 + next_random(state) % 9
+            } else {
+                next_random(state) % 10
+            };
+            text.push(char::from(b'0' + digit as u8));
+        }
+        text
+    }
+
+    fn assert_positions_are_the_bits_of_str_parse(text: &str, tokens: &[String]) {
+        for workers in [2, 1] {
+            let tables = scan_extxyz_bytes(text.as_bytes(), workers).unwrap();
+            assert_eq!(tables.positions.len(), tokens.len(), "workers={workers}");
+            for (value, token) in tables.positions.iter().zip(tokens) {
+                let expected: f64 = token.parse().unwrap();
+                assert_eq!(
+                    value.to_bits(),
+                    expected.to_bits(),
+                    "workers={workers} token={token}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_decimals_from_the_audit_store_the_bits_of_str_parse() {
+        let tokens: Vec<String> = [
+            "9.354977936954821",
+            "0.5",
+            "-2",
+            "-9.969400671117887",
+            "1",
+            "0",
+        ]
+        .iter()
+        .map(|token| token.to_string())
+        .collect();
+        let text = format!(
+            "2\n{ULP_FRAME}\nH {} {} {}\nHe {} {} {}\n",
+            tokens[0], tokens[1], tokens[2], tokens[3], tokens[4], tokens[5]
+        );
+        assert_positions_are_the_bits_of_str_parse(&text, &tokens);
+    }
+
+    #[test]
+    fn next_number_matches_str_parse_on_random_long_decimals() {
+        let mut state = 0x5eed_u64;
+        for _ in 0..4000 {
+            let token = random_decimal(&mut state, 5);
+            let expected: f64 = token.parse().unwrap();
+            let mut index = 0;
+            let value = next_number(token.as_bytes(), &mut index).expect(&token);
+            assert_eq!(value.to_bits(), expected.to_bits(), "token={token}");
+            assert_eq!(index, token.len(), "token={token}");
+        }
+    }
+
+    #[test]
+    fn random_long_decimals_read_the_same_on_one_and_two_workers() {
+        let mut state = 0xdec1_u64;
+        for spread in [3, 5] {
+            let tokens: Vec<String> = (0..4500)
+                .map(|_| random_decimal(&mut state, spread))
+                .collect();
+            let mut text = format!("1500\n{ULP_FRAME}\n");
+            for atom in tokens.chunks(3) {
+                text.push_str(&format!("C {} {} {}\n", atom[0], atom[1], atom[2]));
+            }
+            assert_positions_are_the_bits_of_str_parse(&text, &tokens);
+        }
+    }
+
+    #[test]
+    fn a_file_over_one_mebibyte_of_long_decimals_matches_str_parse() {
+        let mut state = 0xb16_u64;
+        let mut tokens = Vec::new();
+        let mut text = String::new();
+        while text.len() < (1 << 20) + (1 << 16) {
+            let frame: Vec<String> = (0..3).map(|_| random_decimal(&mut state, 3)).collect();
+            text.push_str(&format!(
+                "1\n{ULP_FRAME}\nN {} {} {}\n",
+                frame[0], frame[1], frame[2]
+            ));
+            tokens.extend(frame);
+        }
+        assert_positions_are_the_bits_of_str_parse(&text, &tokens);
+        #[cfg(feature = "parallel")]
+        {
+            let tables = scan_extxyz_bytes(text.as_bytes(), 4).unwrap();
+            for (value, token) in tables.positions.iter().zip(&tokens) {
+                let expected: f64 = token.parse().unwrap();
+                assert_eq!(
+                    value.to_bits(),
+                    expected.to_bits(),
+                    "workers=4 token={token}"
+                );
+            }
+        }
+    }
+
+    /// `shortest` to `shortest + spread - 1` digits with the point anywhere after
+    /// the first digit. A token with no point gets an exponent about half
+    /// the time.
+    fn random_token(state: &mut u64, shortest: usize, spread: u64) -> String {
+        let digits = shortest + (next_random(state) % spread) as usize;
+        let point = 1 + (next_random(state) % digits as u64) as usize;
+        let mut text = String::new();
+        if next_random(state) % 2 == 0 {
+            text.push('-');
+        }
+        for index in 0..digits {
+            if index == point {
+                text.push('.');
+            }
+            text.push(char::from(b'0' + (next_random(state) % 10) as u8));
+        }
+        // The fast scanner reads an exponent only straight after the integer
+        // digits. After a fraction it leaves the token to the general scanner.
+        if point == digits && next_random(state) % 2 == 0 {
+            let exponent = next_random(state) as i64 % 61 - 30;
+            text.push_str(&format!("e{exponent}"));
+        }
+        text
+    }
+
+    fn assert_next_number_is_the_bits_of_str_parse(token: &str) {
+        let expected: f64 = token.parse().unwrap();
+        // Another number follows on the line, as in an atom row.
+        let line = format!("{token} 1.5");
+        let mut index = 0;
+        let value = next_number(line.as_bytes(), &mut index).expect(token);
+        assert_eq!(value.to_bits(), expected.to_bits(), "token={token}");
+        assert_eq!(index, token.len(), "token={token}");
+    }
+
+    #[test]
+    fn a_hundred_thousand_seeded_tokens_match_str_parse() {
+        let mut state = 0x1ee7_u64;
+        for _ in 0..100_000 {
+            assert_next_number_is_the_bits_of_str_parse(&random_token(&mut state, 15, 5));
+        }
+    }
+
+    #[test]
+    fn a_hundred_thousand_seeded_tokens_of_any_length_match_str_parse() {
+        let mut state = 0xa11_u64;
+        for _ in 0..100_000 {
+            assert_next_number_is_the_bits_of_str_parse(&random_token(&mut state, 1, 19));
+        }
+    }
+
+    #[test]
+    fn exact_halfway_decimals_round_to_even_like_str_parse() {
+        // Above 2^52 the spacing is 1, so k.5 is a tie. Between 2^51 and
+        // 2^52 the spacing is 0.5, so k.25 and k.75 are ties.
+        let mut state = 0xca75_u64;
+        for _ in 0..5_000 {
+            let high = (1u64 << 52) + next_random(&mut state) % ((1u64 << 53) - (1u64 << 52));
+            assert_next_number_is_the_bits_of_str_parse(&format!("{high}.5"));
+            assert_next_number_is_the_bits_of_str_parse(&format!("-{high}.5"));
+            let low = (1u64 << 51) + next_random(&mut state) % (1u64 << 51);
+            assert_next_number_is_the_bits_of_str_parse(&format!("{low}.25"));
+            assert_next_number_is_the_bits_of_str_parse(&format!("{low}.75"));
+        }
+    }
+
+    #[test]
+    fn eisel_lemire_edge_decimals_match_str_parse() {
+        for token in [
+            "9007199254740992.0",
+            "9007199254740993.0",
+            "9007199254740994.0",
+            "9007199254740995.0",
+            "900719925474099.3",
+            "900719925474099.25",
+            "9007199254740992.5",
+            "9007199254740993.5",
+            "4503599627370496.5",
+            "4503599627370497.5",
+            "2251799813685248.25",
+            "2251799813685248.75",
+            "1125899906842624.125",
+            "0.9007199254740993",
+            "0.09007199254740993",
+            "0.90071992547409925",
+            "90071992547409.93",
+            "9007199254740993",
+            "18014398509481985",
+            "36028797018963969",
+            "123456789012345678",
+            "0.123456789012345678",
+            "999999999999999999",
+            "99999999999999999.9",
+            "0.99999999999999999",
+            "1.00000000000000011102230246251565",
+            "1.0000000000000002220446049250313",
+            "1.00000000000000011",
+            "1.00000000000000022",
+            "4.35",
+            "0.1000000000000000055511151231257827",
+        ] {
+            assert_next_number_is_the_bits_of_str_parse(token);
+            assert_next_number_is_the_bits_of_str_parse(&format!("-{token}"));
+        }
+    }
+
+    #[test]
+    fn short_decimals_still_match_str_parse() {
+        for token in [
+            "0.1",
+            "123.456",
+            "-0.0",
+            "9007199254740992.0",
+            "0.000000000000001",
+        ] {
+            let expected: f64 = token.parse().unwrap();
+            let mut index = 0;
+            let value = next_number(token.as_bytes(), &mut index).unwrap();
+            assert_eq!(value.to_bits(), expected.to_bits(), "token={token}");
+        }
+    }
+
+    #[test]
+    fn long_decimals_that_stop_inside_a_token_are_refused() {
+        let prefixes = [
+            "0.1234567890123456",
+            "-0.12345678901234567",
+            "123.45678901234567",
+            "9007199254740993.5",
+            "1234567890123456789",
+            "0.12345678901234567890123",
+            "1.2345678901234567e5",
+        ];
+        for prefix in prefixes {
+            for tail in ["x", "-2", "+2", "..3", "e", "e+", "abc"] {
+                let token = format!("{prefix}{tail}");
+                let mut index = 0;
+                assert!(
+                    next_number(token.as_bytes(), &mut index).is_none(),
+                    "token={token}"
+                );
+                let text = format!("1\n{ULP_FRAME}\nH {token} 0 0\n");
+                assert!(
+                    scan_extxyz_bytes(text.as_bytes(), 1).is_err(),
+                    "1 worker accepted {token}"
+                );
+                assert!(
+                    scan_extxyz_bytes(text.as_bytes(), 2).is_err(),
+                    "2 workers accepted {token}"
+                );
+            }
+            let expected: f64 = prefix.parse().unwrap();
+            let text = format!("1\n{ULP_FRAME}\nH {prefix} 0 0\n");
+            for workers in [1, 2] {
+                let tables = scan_extxyz_bytes(text.as_bytes(), workers).unwrap();
+                assert_eq!(
+                    tables.positions[0].to_bits(),
+                    expected.to_bits(),
+                    "prefix={prefix} workers={workers}"
+                );
             }
         }
     }

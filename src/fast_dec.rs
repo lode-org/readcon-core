@@ -89,11 +89,99 @@ fn parse_8digits(mut v: u64) -> u64 {
     ((v1.wrapping_add(v2) >> 32) as u32) as u64
 }
 
+/// Low six bytes are ASCII digits. The upper two bytes are ignored.
+#[inline(always)]
+fn is_6digits(v: u64) -> bool {
+    let v = v & 0x0000_FFFF_FFFF_FFFF;
+    let a = v.wrapping_add(0x0000_4646_4646_4646);
+    let b = v.wrapping_sub(0x0000_3030_3030_3030);
+    (a | b) & 0x0000_8080_8080_8080 == 0
+}
+
+/// Six ASCII digits in the low bytes. The first byte is the highest digit.
+#[inline(always)]
+fn parse_6digits(v: u64) -> u64 {
+    let padded = (v & 0x0000_FFFF_FFFF_FFFF) | 0x3030_0000_0000_0000;
+    parse_8digits(padded) / 100
+}
+
 #[inline(always)]
 fn read_u64(bytes: &[u8], i: usize) -> u64 {
     let mut buf = [0u8; 8];
     buf.copy_from_slice(&bytes[i..i + 8]);
     u64::from_le_bytes(buf)
+}
+
+/// Take at most `room` fraction digits, starting at `i`.
+///
+/// The scan stops on a non-digit or at `room`, whichever comes first. The
+/// caller rejects a digit past `room`. On x86-64 Linux the body sits in its
+/// own ELF section, pinned to a 64-byte line, so it does not move the extxyz
+/// scan and a shift of the CON parser cannot split it. Mach-O rejects a
+/// section name without a segment, so other targets keep the default.
+#[inline(never)]
+#[cfg_attr(
+    all(target_arch = "x86_64", target_os = "linux"),
+    unsafe(link_section = ".con_digits")
+)]
+fn accum_fraction_digits(bytes: &[u8], i: usize, mut mag: u64, room: u32) -> (u64, usize) {
+    let start = i;
+    if i >= bytes.len() || room == 0 {
+        return (mag, i);
+    }
+    let end = i + (room as usize).min(bytes.len() - i);
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    // SAFETY: `i` and `end` are in `0..=bytes.len()`, so both pointers are
+    // inside this slice or one byte past it. The loop loads a byte only
+    // while that pointer is below `end`.
+    unsafe {
+        let mut p = bytes.as_ptr().wrapping_add(i) as usize;
+        let stop = bytes.as_ptr().wrapping_add(end) as usize;
+        let mut digit: u64;
+        // Two digits per back-edge, inside one 64-byte line.
+        std::arch::asm!(
+            "cmp rsi, rdi",
+            "jae 3f",
+            ".p2align 6",
+            "2:",
+            "movzx ecx, byte ptr [rsi]",
+            "sub ecx, 0x30",
+            "cmp ecx, 9",
+            "ja 3f",
+            "inc rsi",
+            "lea rax, [rax + rax*4]",
+            "lea rax, [rcx + rax*2]",
+            "cmp rsi, rdi",
+            "jae 3f",
+            "movzx ecx, byte ptr [rsi]",
+            "sub ecx, 0x30",
+            "cmp ecx, 9",
+            "ja 3f",
+            "inc rsi",
+            "lea rax, [rax + rax*4]",
+            "lea rax, [rcx + rax*2]",
+            "cmp rsi, rdi",
+            "jb 2b",
+            "3:",
+            inout("rsi") p,
+            in("rdi") stop,
+            out("rcx") digit,
+            inout("rax") mag,
+            options(nostack, readonly),
+        );
+        let _ = digit;
+        let n = p - (bytes.as_ptr() as usize + start);
+        (mag, start + n)
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    {
+        let mut j = start;
+        while j < end && bytes[j].is_ascii_digit() {
+            mag = mag * 10 + u64::from(bytes[j] - b'0');
+            j += 1;
+        }
+        (mag, j)
+    }
 }
 
 /// Parse one decimal at `i`. The returned index is the first byte after the
@@ -147,14 +235,34 @@ pub(crate) fn parse_f64_hot(bytes: &[u8], i: usize) -> Option<(f64, usize)> {
             exp -= 8;
             p += 8;
         }
-        while p < bytes.len() && bytes[p].is_ascii_digit() {
-            if ndigits == 19 {
+        let room = 19u32.saturating_sub(ndigits);
+        // Six fraction digits and then a separator is the CON coordinate.
+        // One product, no call, so the scan does not depend on loop alignment.
+        let six = if room >= 6 && p + 8 <= bytes.len() {
+            let word = read_u64(bytes, p);
+            if is_6digits(word) && !((word >> 48) as u8).is_ascii_digit() {
+                Some(word)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(word) = six {
+            mant = mant * 1_000_000 + parse_6digits(word);
+            ndigits += 6;
+            exp -= 6;
+            p += 6;
+        } else {
+            let (nm, np) = accum_fraction_digits(bytes, p, mant, room);
+            let nfrac = (np - p) as u32;
+            if nfrac == room && np < bytes.len() && bytes[np].is_ascii_digit() {
                 return None;
             }
-            mant = mant * 10 + u64::from(bytes[p] - b'0');
-            ndigits += 1;
-            exp -= 1;
-            p += 1;
+            p = np;
+            mant = nm;
+            ndigits += nfrac;
+            exp -= nfrac as i32;
         }
     }
     if ndigits == 0 {
@@ -183,6 +291,35 @@ fn finish(neg: bool, mant: u64, exp: i32) -> Option<f64> {
             value = -value;
         }
         return Some(value);
+    }
+    if !(-22..=22).contains(&exp) {
+        return None;
+    }
+    let adjusted = compute_float(i64::from(exp), mant);
+    if adjusted.power2 < 0 {
+        return None;
+    }
+    let mut word = adjusted.mantissa;
+    word |= (adjusted.power2 as u64) << 52;
+    if neg {
+        word |= 1_u64 << 63;
+    }
+    let value = f64::from_bits(word);
+    value.is_finite().then_some(value)
+}
+
+/// Correctly rounded `mant * 10^exp` for a decimal exponent in `-22..=22`.
+///
+/// `None` means the product step cannot decide the rounding, or the exponent
+/// is outside that window. The caller then parses the original token.
+/// A zero significand is signed zero and does not go through the product.
+///
+/// Inlined into the long-fraction finisher only. The short scanner does not
+/// call this, so the hint does not land in the digit loop.
+#[inline(always)]
+pub(crate) fn f64_from_parts(neg: bool, mant: u64, exp: i32) -> Option<f64> {
+    if mant == 0 {
+        return Some(if neg { -0.0 } else { 0.0 });
     }
     if !(-22..=22).contains(&exp) {
         return None;
