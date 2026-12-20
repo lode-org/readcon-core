@@ -676,10 +676,11 @@ fn regular_gzip_file_is_unchanged() {
     assert_eq!(source.as_slice(), &text[..]);
 }
 
-/// A fifo reports no length, even with bytes queued. `stream_frames` opens a
-/// plain path again only when the path reports a length, so no pipe reaches
-/// that reopen. A path that is not a regular file is also kept out of it
-/// by an explicit check.
+/// A fifo reports no length, even with bytes queued. On Linux that alone
+/// keeps a fifo off the plain-file reopen in `stream_frames`, which needs a
+/// length. A pipe that reports a length, such as one reached through
+/// `/dev/fd` on macOS, is kept off by the regular-file check that
+/// `a_pipe_stays_off_the_size_reopen` locks.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_fifo_with_queued_bytes_reports_no_length() {
