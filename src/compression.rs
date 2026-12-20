@@ -209,6 +209,61 @@ pub(crate) fn inflate_owned(bytes: Vec<u8>) -> Result<Vec<u8>, Box<dyn std::erro
     }
 }
 
+/// Plain bytes that were not valid UTF-8.
+///
+/// A pipe cannot be opened again, so the bytes stay on this error.
+/// A regular file does not use this type: its error is the same
+/// `InvalidData` string as before, and the caller opens the path again.
+#[derive(Debug)]
+pub(crate) struct RejectedBytes {
+    message: String,
+    // Read by `read_all_frames_indexed`, which is built with `parallel`.
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    pub(crate) bytes: Vec<u8>,
+}
+
+impl std::fmt::Display for RejectedBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RejectedBytes {}
+
+/// `bytes` as UTF-8 text.
+///
+/// `fixed` is the message a short plain stream already returns. Gzip and
+/// zstd pass `None` and keep the UTF-8 decoder's own message. A regular
+/// file still returns that message as `InvalidData`. Anything else keeps
+/// the bytes on the error.
+fn owned_utf8(
+    bytes: Vec<u8>,
+    is_file: bool,
+    fixed: Option<&str>,
+) -> Result<FileContents, Box<dyn std::error::Error>> {
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(FileContents::Owned(text)),
+        Err(err) => {
+            let message = fixed
+                .map(str::to_string)
+                .unwrap_or_else(|| err.utf8_error().to_string());
+            let raw = err.into_bytes();
+            if is_file {
+                Err(io::Error::new(io::ErrorKind::InvalidData, message).into())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    RejectedBytes {
+                        message,
+                        bytes: raw,
+                    },
+                )
+                .into())
+            }
+        }
+    }
+}
+
 fn read_contents(
     path: &Path,
     map_large: bool,
@@ -233,10 +288,7 @@ fn read_contents(
             let mut bytes = Vec::new();
             stream.read_to_end(&mut bytes)?;
             let plain = gunzip_all(&bytes)?;
-            let contents = String::from_utf8(plain).map_err(|err| {
-                io::Error::new(io::ErrorKind::InvalidData, err.utf8_error().to_string())
-            })?;
-            FileContents::Owned(contents)
+            owned_utf8(plain, metadata.is_file(), None)?
         }
         Compression::Zstd => {
             #[cfg(feature = "zstd")]
@@ -244,10 +296,7 @@ fn read_contents(
                 let mut bytes = Vec::new();
                 stream.read_to_end(&mut bytes)?;
                 let plain = zstd_decode_all(&bytes)?;
-                let contents = String::from_utf8(plain).map_err(|err| {
-                    io::Error::new(io::ErrorKind::InvalidData, err.utf8_error().to_string())
-                })?;
-                FileContents::Owned(contents)
+                owned_utf8(plain, metadata.is_file(), None)?
             }
             #[cfg(not(feature = "zstd"))]
             {
@@ -257,13 +306,11 @@ fn read_contents(
         Compression::None if metadata.len() < MMAP_THRESHOLD => {
             let mut bytes = Vec::with_capacity(metadata.len() as usize);
             stream.read_to_end(&mut bytes)?;
-            let contents = String::from_utf8(bytes).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "stream did not contain valid UTF-8",
-                )
-            })?;
-            FileContents::Owned(contents)
+            owned_utf8(
+                bytes,
+                metadata.is_file(),
+                Some("stream did not contain valid UTF-8"),
+            )?
         }
         Compression::None if map_large => {
             let mmap = unsafe { memmap2::Mmap::map(&file)? };

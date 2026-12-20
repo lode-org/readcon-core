@@ -5,13 +5,15 @@
 //! `count_frames` and the pooled `read_all_frames_with_threads`. A gzip or
 //! zstd pipe used to be probed, closed and opened again. The second open
 //! of a fifo waits for a new writer, and the queued bytes are gone, so the
-//! reader hung. Every reader runs on its own thread with a timeout, and
-//! each result is compared with the same bytes in a regular file.
+//! reader hung. `read_all_frames` and `read_all_frames_with_threads` with
+//! one worker call `stream_frames` instead. Every reader runs on its own
+//! thread with a timeout, and each result is compared with the same bytes
+//! in a regular file.
 #![cfg(unix)]
 
 use readcon_core::compression::read_bytes_owned;
 use readcon_core::iterators::{
-    count_frames, read_all_frames_with_threads, read_first_frame, read_nth_frame,
+    count_frames, read_all_frames, read_all_frames_with_threads, read_first_frame, read_nth_frame,
 };
 use readcon_core::types::ConFrame;
 use std::io::Write;
@@ -276,6 +278,37 @@ fn check_readers_drained(label: &str, bytes: &[u8], at: usize) {
     }
 }
 
+/// `Serial` is `read_all_frames`. `Stream` is one worker, which calls
+/// `stream_frames` the same way. A second open of a fifo waits here until
+/// `timed` gives up.
+#[derive(Clone, Copy, Debug)]
+enum Entry {
+    Serial,
+    Stream,
+}
+
+fn run_entry(entry: Entry, path: &Path) -> Result<Summary, String> {
+    let loaded = match entry {
+        Entry::Serial => read_all_frames(path),
+        Entry::Stream => read_all_frames_with_threads(path, Some(1)),
+    };
+    loaded
+        .map(|mut frames| (frames.len(), frames.pop()))
+        .map_err(|err| err.to_string())
+}
+
+fn check_entry(label: &str, bytes: &[u8], entry: Entry) {
+    check_with(&format!("{label} {entry:?}"), bytes, None, move |path| {
+        run_entry(entry, path)
+    });
+}
+
+fn check_entry_drained(label: &str, bytes: &[u8], at: usize, entry: Entry) {
+    check_with_drained(&format!("{label} {entry:?}"), bytes, at, move |path| {
+        run_entry(entry, path)
+    });
+}
+
 fn small_gzip() -> Vec<u8> {
     let one = std::fs::read(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/test/tiny_multi_cuh2.con"),
@@ -360,6 +393,263 @@ fn zstd_magic_alone_is_an_error_and_not_a_hang() {
         let got = through_fifo("zstd magic", &magic, None, |path| run(Reader::Count, path));
         assert!(got.is_err(), "{got:?}");
     }
+}
+
+/// `read_all_frames` and one worker both call `stream_frames`.
+///
+/// A gzip or zstd pipe that is probed and opened again does not finish:
+/// `timed` stops that read. The same bytes in a regular file are the
+/// expected result, including the error text.
+fn assert_truncated(entry: Entry, cut: &[u8]) {
+    let got = through_fifo("truncated gzip", cut, None, move |path| {
+        run_entry(entry, path)
+    });
+    assert!(got.is_err(), "{entry:?} {got:?}");
+}
+
+#[test]
+fn serial_plain_pipe_reads_like_a_file() {
+    check_entry("plain", &payload(), Entry::Serial);
+}
+
+#[test]
+fn stream_plain_pipe_reads_like_a_file() {
+    check_entry("plain", &payload(), Entry::Stream);
+}
+
+#[test]
+fn serial_gzip_pipe_reads_like_a_file() {
+    let gz = gzip_stored(&payload());
+    assert!(gz.len() > 16 * 1024, "gzip {}", gz.len());
+    check_entry("gzip", &gz, Entry::Serial);
+}
+
+#[test]
+fn stream_gzip_pipe_reads_like_a_file() {
+    let gz = gzip_stored(&payload());
+    assert!(gz.len() > 16 * 1024, "gzip {}", gz.len());
+    check_entry("gzip", &gz, Entry::Stream);
+}
+
+/// The first gzip byte is consumed before the rest is written.
+#[test]
+fn serial_split_gzip_magic_reads_like_a_file() {
+    let gz = gzip_stored(&payload());
+    assert_eq!(&gz[..2], b"\x1f\x8b");
+    check_entry_drained("split gzip", &gz, 1, Entry::Serial);
+}
+
+#[test]
+fn stream_split_gzip_magic_reads_like_a_file() {
+    let gz = gzip_stored(&payload());
+    assert_eq!(&gz[..2], b"\x1f\x8b");
+    check_entry_drained("split gzip", &gz, 1, Entry::Stream);
+}
+
+#[test]
+fn serial_truncated_gzip_pipe_reports_the_file_error() {
+    let gz = gzip_stored(&payload());
+    let cut = &gz[..gz.len() / 2];
+    check_entry("truncated gzip", cut, Entry::Serial);
+    assert_truncated(Entry::Serial, cut);
+}
+
+#[test]
+fn stream_truncated_gzip_pipe_reports_the_file_error() {
+    let gz = gzip_stored(&payload());
+    let cut = &gz[..gz.len() / 2];
+    check_entry("truncated gzip", cut, Entry::Stream);
+    assert_truncated(Entry::Stream, cut);
+}
+
+/// Four zstd magic bytes, then end of input. With the `zstd` feature a
+/// whole frame is the plain text. Either way the read finishes.
+#[test]
+fn serial_zstd_pipe_matches_the_file() {
+    let magic = [0x28u8, 0xb5, 0x2f, 0xfd];
+    check_entry("zstd magic", &magic, Entry::Serial);
+    let got = through_fifo("zstd magic", &magic, None, |path| {
+        run_entry(Entry::Serial, path)
+    });
+    assert!(got.is_err(), "{got:?}");
+    #[cfg(feature = "zstd")]
+    {
+        let text = payload();
+        let frame = zstd::stream::encode_all(text.as_slice(), 3).expect("zstd");
+        assert_eq!(&frame[..4], &magic);
+        check_entry("zstd", &frame, Entry::Serial);
+    }
+}
+
+/// `ConFrameReader::open` decompresses while it reads. A second open hangs.
+#[test]
+fn decoded_reader_gzip_pipe_reads_like_a_file() {
+    use readcon_core::stream::ConFrameReader;
+    let gz = gzip_stored(&payload());
+    let read = |path: &Path| -> Result<usize, String> {
+        let reader = ConFrameReader::open(path).map_err(|err| err.to_string())?;
+        let mut n = 0usize;
+        for item in reader {
+            item.map_err(|err| err.to_string())?;
+            n += 1;
+        }
+        Ok(n)
+    };
+    check_with("decoded gzip", &gz, None, read);
+}
+
+/// Serial phased read of a gzip pipe. The probe must stay on one handle.
+#[test]
+fn phased_serial_gzip_pipe_reads_like_a_file() {
+    use readcon_core::iterators::read_all_frames_phased;
+    let gz = gzip_stored(&payload());
+    let read = |path: &Path| -> Result<usize, String> {
+        read_all_frames_phased(path, Some(1))
+            .map(|got| got.frames.len())
+            .map_err(|err| err.to_string())
+    };
+    check_with("phased gzip", &gz, None, read);
+    let read_none = |path: &Path| -> Result<usize, String> {
+        read_all_frames_phased(path, None)
+            .map(|got| got.frames.len())
+            .map_err(|err| err.to_string())
+    };
+    check_with("phased none gzip", &gz, None, read_none);
+}
+
+#[test]
+fn stream_zstd_pipe_matches_the_file() {
+    let magic = [0x28u8, 0xb5, 0x2f, 0xfd];
+    check_entry("zstd magic", &magic, Entry::Stream);
+    let got = through_fifo("zstd magic", &magic, None, |path| {
+        run_entry(Entry::Stream, path)
+    });
+    assert!(got.is_err(), "{got:?}");
+    #[cfg(feature = "zstd")]
+    {
+        let text = payload();
+        let frame = zstd::stream::encode_all(text.as_slice(), 3).expect("zstd");
+        assert_eq!(&frame[..4], &magic);
+        check_entry("zstd", &frame, Entry::Stream);
+    }
+}
+
+/// `read_all_frames_indexed` with one worker. A pipe must stay on one handle.
+#[cfg(feature = "parallel")]
+#[test]
+fn indexed_serial_gzip_pipe_reads_like_a_file() {
+    use readcon_core::iterators::read_all_frames_indexed;
+    let gz = gzip_stored(&payload());
+    assert!(gz.len() > 16 * 1024, "gzip {}", gz.len());
+    let read = |path: &Path| -> Result<Summary, String> {
+        read_all_frames_indexed(path, Some(1))
+            .map(|mut frames| (frames.len(), frames.pop()))
+            .map_err(|err| err.to_string())
+    };
+    check_with("indexed gzip", &gz, None, read);
+}
+
+/// Invalid UTF-8 inside a gzip pipe. The indexed reader used to open again.
+#[cfg(feature = "parallel")]
+#[test]
+fn indexed_serial_bad_utf8_gzip_pipe_reads_like_a_file() {
+    use readcon_core::iterators::read_all_frames_indexed;
+    let mut text = payload();
+    let at = text.len() / 2;
+    text[at] = 0xff;
+    let gz = gzip_stored(&text);
+    let read = |path: &Path| -> Result<Summary, String> {
+        read_all_frames_indexed(path, Some(1))
+            .map(|mut frames| (frames.len(), frames.pop()))
+            .map_err(|err| err.to_string())
+    };
+    check_with("indexed bad utf8 gzip", &gz, None, read);
+}
+
+/// Valid UTF-8 that is not a frame. The indexed reader used to open again.
+#[cfg(feature = "parallel")]
+#[test]
+fn indexed_serial_bad_frame_gzip_pipe_reads_like_a_file() {
+    use readcon_core::iterators::read_all_frames_indexed;
+    let mut text = payload();
+    let from = text
+        .windows(6)
+        .position(|window| window == b"6.9753")
+        .expect("coord");
+    text[from] = b'x';
+    let gz = gzip_stored(&text);
+    let read = |path: &Path| -> Result<Summary, String> {
+        read_all_frames_indexed(path, Some(1))
+            .map(|mut frames| (frames.len(), frames.pop()))
+            .map_err(|err| err.to_string())
+    };
+    check_with("indexed bad frame gzip", &gz, None, read);
+}
+
+/// Two workers take the same second open. The pool must not hide it.
+#[cfg(feature = "parallel")]
+#[test]
+fn indexed_two_workers_bad_frame_gzip_pipe_reads_like_a_file() {
+    use readcon_core::iterators::read_all_frames_indexed;
+    let mut text = payload();
+    let from = text
+        .windows(6)
+        .position(|window| window == b"6.9753")
+        .expect("coord");
+    text[from] = b'x';
+    let gz = gzip_stored(&text);
+    let read = |path: &Path| -> Result<Summary, String> {
+        read_all_frames_indexed(path, Some(2))
+            .map(|mut frames| (frames.len(), frames.pop()))
+            .map_err(|err| err.to_string())
+    };
+    check_with("indexed two bad frame gzip", &gz, None, read);
+}
+
+/// A plain pipe is not UTF-8. The indexed reader used to open it again.
+#[cfg(feature = "parallel")]
+#[test]
+fn indexed_serial_bad_utf8_plain_pipe_reads_like_a_file() {
+    use readcon_core::iterators::read_all_frames_indexed;
+    let mut text = payload();
+    let at = text.len() / 2;
+    text[at] = 0xff;
+    let read = |path: &Path| -> Result<Summary, String> {
+        read_all_frames_indexed(path, Some(1))
+            .map(|mut frames| (frames.len(), frames.pop()))
+            .map_err(|err| err.to_string())
+    };
+    check_with("indexed bad utf8 plain", &text, None, read);
+}
+
+/// A zstd pipe takes the same second open on a bad frame or bad UTF-8.
+#[cfg(all(feature = "parallel", feature = "zstd"))]
+#[test]
+fn indexed_serial_zstd_pipe_reads_like_a_file() {
+    use readcon_core::iterators::read_all_frames_indexed;
+    let text = payload();
+    let read = |path: &Path| -> Result<Summary, String> {
+        read_all_frames_indexed(path, Some(1))
+            .map(|mut frames| (frames.len(), frames.pop()))
+            .map_err(|err| err.to_string())
+    };
+    let whole = zstd::stream::encode_all(text.as_slice(), 3).expect("zstd");
+    check_with("indexed zstd", &whole, None, read);
+
+    let mut bad = text.clone();
+    let at = bad.len() / 2;
+    bad[at] = 0xff;
+    let utf8 = zstd::stream::encode_all(bad.as_slice(), 3).expect("zstd");
+    check_with("indexed zstd utf8", &utf8, None, read);
+
+    let mut worse = text;
+    let from = worse
+        .windows(6)
+        .position(|window| window == b"6.9753")
+        .expect("coord");
+    worse[from] = b'x';
+    let frame = zstd::stream::encode_all(worse.as_slice(), 3).expect("zstd");
+    check_with("indexed zstd frame", &frame, None, read);
 }
 
 #[test]

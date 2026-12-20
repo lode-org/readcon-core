@@ -6299,6 +6299,26 @@ pub fn read_all_frames_indexed(
         Err(err) => {
             // A whole-buffer UTF-8 rejection hides the line the parser
             // would name. The byte reader is the same verdict as a full read.
+            // A pipe already spent its bytes on that first read. They ride
+            // on the error, because a second open waits for a new writer.
+            let err = match err.downcast::<std::io::Error>() {
+                Ok(io_err) => {
+                    if let Some(rejected) = io_err
+                        .get_ref()
+                        .and_then(|inner| inner.downcast_ref::<crate::compression::RejectedBytes>())
+                    {
+                        let bytes = rejected.bytes.clone();
+                        return Ok(frames_from_bytes_located(&bytes, num_threads)?);
+                    }
+                    let message = io_err.to_string();
+                    if message.contains("UTF-8") || message.contains("utf-8") {
+                        let source = crate::compression::read_bytes_owned(path)?;
+                        return Ok(frames_from_bytes_located(source.as_slice(), num_threads)?);
+                    }
+                    return Err(io_err);
+                }
+                Err(err) => err,
+            };
             let message = err.to_string();
             if message.contains("UTF-8") || message.contains("utf-8") {
                 let source = crate::compression::read_bytes_owned(path)?;
@@ -6307,6 +6327,10 @@ pub fn read_all_frames_indexed(
             return Err(err);
         }
     };
+    // Set when the stat this read already does says the path is not a file.
+    // The fallback below must not stat again: a regular file keeps its
+    // old stat count, and a pipe must not be opened a second time.
+    let nonfile = std::sync::atomic::AtomicBool::new(false);
     let read = || -> Result<Vec<types::ConFrame>, Box<dyn std::error::Error + Send + Sync>> {
         let text = contents.as_str_sliced()?;
         let idx = match contents {
@@ -6314,8 +6338,9 @@ pub fn read_all_frames_indexed(
                 crate::frame_index::load_or_build(path, text, true)?
             }
             crate::compression::FileContents::Owned(_) => {
-                let on_disk = std::fs::metadata(path)?.len();
-                crate::frame_index::load_or_build(path, text, on_disk == text.len() as u64)?
+                let meta = std::fs::metadata(path)?;
+                nonfile.store(!meta.is_file(), std::sync::atomic::Ordering::Relaxed);
+                crate::frame_index::load_or_build(path, text, meta.len() == text.len() as u64)?
             }
         };
         let offs: Vec<usize> = idx.offsets.iter().map(|&o| o as usize).collect();
@@ -6340,6 +6365,12 @@ pub fn read_all_frames_indexed(
     match frames {
         Ok(frames) if !crate::types::persistent_ids_requested(&frames) => Ok(frames),
         _ => {
+            // A pipe was consumed by the first read. Opening it again waits
+            // for a writer that has finished. A regular file is opened
+            // again, as before, and `nonfile` came from the stat above.
+            if nonfile.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(frames_from_bytes_located(contents.as_bytes(), num_threads)?);
+            }
             let source = crate::compression::read_bytes_owned(path)?;
             Ok(frames_from_bytes_located(source.as_slice(), num_threads)?)
         }
