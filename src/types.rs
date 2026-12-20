@@ -2648,6 +2648,9 @@ impl AtomDatum {
                 if let Some(v) = value {
                     Self::write3(slot.vel, v);
                 } else {
+                    // The atom reports nothing from here on, and the writer emits
+                    // zeros for it, so the column row reads the same.
+                    Self::write3(slot.vel, [0.0; 3]);
                     slot.vel = std::ptr::null_mut();
                 }
                 return;
@@ -2679,6 +2682,7 @@ impl AtomDatum {
             if let Some(v) = value {
                 Self::write3(slot.force, v);
             } else {
+                Self::write3(slot.force, [0.0; 3]);
                 slot.force = std::ptr::null_mut();
             }
             return;
