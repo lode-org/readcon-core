@@ -303,6 +303,10 @@ name = "ffi_builder_bulk"
 required-features = ["capi"]
 
 [[test]]
+name = "ffi_plain_geometry_wide"
+required-features = ["capi", "parallel"]
+
+[[test]]
 name = "ffi_compressed_writer"
 required-features = ["capi"]
 

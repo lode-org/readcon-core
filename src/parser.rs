@@ -28,6 +28,8 @@ pub struct CoordRows {
     pub flags: Vec<[bool; 3]>,
     pub atoms: Vec<crate::types::AtomDatum>,
     pub consumed: usize,
+    /// True when no row has a fixed flag and every id is its row index.
+    pub plain: bool,
 }
 
 /// Worker count for a coordinate block that is too wide to hand to one task.
@@ -61,11 +63,13 @@ pub(crate) struct CoordPtrs {
 /// Output columns for one indexed member, including the atom records.
 #[derive(Clone, Copy)]
 #[cfg(feature = "parallel")]
-pub(crate) struct CoordRunOut {
+pub(crate) struct CoordRunOut<'a> {
     pub xyz: *mut f64,
     pub ids: *mut u64,
     pub flags: *mut [bool; 3],
     pub atoms: *mut std::mem::MaybeUninit<crate::types::AtomDatum>,
+    /// Cleared when a row has a fixed flag or an id that is not its index.
+    pub all_plain: &'a std::sync::atomic::AtomicBool,
 }
 
 /// Fill `n` coordinate rows.
@@ -288,6 +292,7 @@ pub(crate) fn parallel_coord_rows(
             flags: Vec::new(),
             atoms: Vec::new(),
             consumed: 0,
+            plain: true,
         });
     }
     // Same chunking as the column reader: count newlines, then each worker
@@ -312,14 +317,19 @@ pub(crate) fn parallel_coord_rows(
         row0.push(acc);
         acc += *nrows;
     }
+    // A fixed flag or an id that is not the running index clears this. Each
+    // worker folds its rows into a local and stores once per chunk.
+    let all_plain = std::sync::atomic::AtomicBool::new(true);
     let fill_chunk = |index: usize| -> Result<(), ParseError> {
         let (start, nrows) = chunks[index];
         let mut row = row0[index];
         let mut pos = start;
         let mut shares = symbol.map(|symbol| symbol_shares(symbol, nrows));
+        let mut off_plain = false;
         for _ in 0..nrows {
             let ((xyz, fixed, atom_id), next) =
                 parse_coord_row_at(bytes, pos, spec_version, start_id + row as u64)?;
+            off_plain |= fixed != [false, false, false] || atom_id != start_id + row as u64;
             unsafe {
                 std::ptr::copy_nonoverlapping(xyz.as_ptr(), (xyz_ptr as *mut f64).add(row * 3), 3);
                 *((ids_ptr as *mut u64).add(row)) = atom_id;
@@ -339,6 +349,9 @@ pub(crate) fn parallel_coord_rows(
             }
             pos = next;
             row += 1;
+        }
+        if off_plain {
+            all_plain.store(false, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(())
     };
@@ -379,6 +392,7 @@ pub(crate) fn parallel_coord_rows(
         flags,
         atoms,
         consumed,
+        plain: all_plain.load(std::sync::atomic::Ordering::Relaxed),
     })
 }
 
@@ -395,20 +409,23 @@ pub(crate) fn parse_coord_run(
     spec_version: u32,
     row_base: usize,
     symbol: Option<&std::sync::Arc<str>>,
-    ptrs: CoordRunOut,
+    ptrs: CoordRunOut<'_>,
 ) -> Result<usize, ParseError> {
     let CoordRunOut {
         xyz,
         ids,
         flags,
         atoms,
+        all_plain,
     } = ptrs;
     let mut pos = start;
     let mut shares = symbol.map(|symbol| symbol_shares(symbol, nrows));
+    let mut off_plain = false;
     for step in 0..nrows {
         let row = row_base + step;
         let ((xyz_row, fixed, atom_id), next) =
             parse_coord_row_at(bytes, pos, spec_version, row as u64)?;
+        off_plain |= fixed != [false, false, false] || atom_id != row as u64;
         unsafe {
             let dest = xyz.add(row * 3);
             std::ptr::copy_nonoverlapping(xyz_row.as_ptr(), dest, 3);
@@ -427,6 +444,9 @@ pub(crate) fn parse_coord_run(
             }
         }
         pos = next;
+    }
+    if off_plain {
+        all_plain.store(false, std::sync::atomic::Ordering::Relaxed);
     }
     Ok(pos)
 }
@@ -4267,6 +4287,9 @@ where
     };
     // Keep a reservation that covers the whole frame so the next
     // species group does not allocate a second positions buffer.
+    if !block.plain {
+        note_not_sequential_plain();
+    }
     if pos_flat.is_empty() && block.xyz.capacity() >= pos_flat.capacity() {
         *pos_flat = block.xyz;
     } else {
