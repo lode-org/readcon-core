@@ -58,10 +58,22 @@ fn trim(bytes: &[u8]) -> &[u8] {
     &bytes[start..end]
 }
 
+/// A number may end only at the end of the slice or at whitespace.
+///
+/// `fast_float2::parse_partial` stops at the first byte that cannot
+/// continue a number, so `1e2.3` parses as `1e2` with `.3` left over.
+#[inline(always)]
+fn ends_at_boundary(bytes: &[u8], consumed: usize) -> bool {
+    consumed == bytes.len() || bytes[consumed].is_ascii_whitespace()
+}
+
 fn parse_f64(bytes: &[u8]) -> Result<f64, String> {
-    let (value, _consumed) =
+    let (value, consumed) =
         fast_float2::parse_partial::<f64, _>(bytes).map_err(|_| "float".to_string())?;
     // fast_float2 only returns Ok after consuming at least one digit.
+    if !ends_at_boundary(bytes, consumed) {
+        return Err("float".to_string());
+    }
     Ok(value)
 }
 
@@ -185,6 +197,9 @@ fn lattice_cell(lattice: &[u8], frame: usize) -> Result<[f64; 6], ConvertError> 
         rest = trim(rest);
         let (value, consumed) =
             fast_float2::parse_partial::<f64, _>(rest).map_err(|_| "lattice".to_string())?;
+        if !ends_at_boundary(rest, consumed) {
+            return Err("lattice".to_string().into());
+        }
         *slot = value;
         rest = rest.get(consumed..).unwrap_or(b"");
     }
@@ -262,8 +277,11 @@ fn intern_symbol(pool: &mut Vec<String>, token: &[u8]) -> u32 {
 }
 
 fn parse_token_f64(token: &[u8]) -> Result<f64, String> {
-    let (value, _) =
+    let (value, consumed) =
         fast_float2::parse_partial::<f64, _>(token).map_err(|_| "float".to_string())?;
+    if !ends_at_boundary(token, consumed) {
+        return Err("float".to_string());
+    }
     Ok(value)
 }
 
@@ -2092,13 +2110,16 @@ fn next_number(line: &[u8], index: &mut usize) -> Option<f64> {
                 scale += 1;
                 i += 1;
             }
+            if !ends_at_boundary(bytes, i) {
+                return None;
+            }
             let value = magnitude as f64 / POW10[scale as usize];
             *index = i;
             return Some(if negative { -value } else { value });
         } else if byte == b'e' || byte == b'E' {
             let (value, consumed) =
                 fast_float2::parse_partial::<f64, _>(&bytes[number_at..]).ok()?;
-            if !value.is_finite() {
+            if !value.is_finite() || !ends_at_boundary(&bytes[number_at..], consumed) {
                 return None;
             }
             *index = number_at + consumed;
@@ -2106,6 +2127,9 @@ fn next_number(line: &[u8], index: &mut usize) -> Option<f64> {
         } else {
             break;
         }
+    }
+    if !ends_at_boundary(bytes, i) {
+        return None;
     }
     *index = i;
     let value = magnitude as f64;
@@ -3142,6 +3166,81 @@ H 1.0 0.0 0.0
         )
         .unwrap();
         assert_eq!(parallel_bytes, serial_bytes);
+    }
+
+    const BOUNDARY_FRAME: &str = "Lattice=\"1 0 0 0 1 0 0 0 1\" Properties=species:S:1:pos:R:3";
+
+    fn assert_rejected_on_both_worker_counts(bytes: &[u8]) {
+        for workers in [1, 2] {
+            assert!(
+                scan_extxyz_bytes(bytes, workers).is_err(),
+                "workers={workers} accepted {:?}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+    }
+
+    #[test]
+    fn an_exponent_followed_by_a_second_dot_is_rejected() {
+        // Reproducer A: `1e2` then `.3`.
+        let species_pos = format!("1\n{BOUNDARY_FRAME}\nH 1e2.3 0 0\n");
+        assert_rejected_on_both_worker_counts(species_pos.as_bytes());
+        let with_forces = format!("1\n{BOUNDARY_FRAME}:forces:R:3\nH 1e2.3 0 0 0 0 0\n");
+        assert_rejected_on_both_worker_counts(with_forces.as_bytes());
+    }
+
+    #[test]
+    fn a_lattice_entry_with_trailing_text_is_rejected() {
+        // Reproducer B: `1foo` is not a finished lattice entry.
+        let text = b"1\nLattice=\"1 0 0 0 1 0 0 0 1foo\" Properties=species:S:1:pos:R:3\nH 0 0 0\n";
+        assert_rejected_on_both_worker_counts(text);
+        assert!(lattice_cell(b"1 0 0 0 1 0 0 0 1foo", 0).is_err());
+        assert!(lattice_cell(b"1 0 0 0 1 0 0 0 1", 0).is_ok());
+    }
+
+    #[test]
+    fn an_atom_count_with_trailing_text_is_rejected() {
+        // Reproducer C: `2abc` is not a finished count.
+        let text = format!("2abc\n{BOUNDARY_FRAME}\nH 0 0 0\nHe 1 0 0\n");
+        assert_rejected_on_both_worker_counts(text.as_bytes());
+        assert!(parse_f64(b"2abc").is_err());
+        assert!(parse_f64(b"2").is_ok());
+        assert!(parse_token_f64(b"1.5x").is_err());
+        assert!(parse_token_f64(b"1.5e3").is_ok());
+    }
+
+    #[test]
+    fn one_and_two_workers_agree_on_clean_and_unclean_numbers() {
+        let lines = [
+            "H 1e2 0 0",
+            "H 1.5E-3 -2 +3",
+            "H 1e2.3 0 0",
+            "H 1.5-2 3",
+            "H 1-2 3",
+            "H 1.5+2 3",
+            "H 1e2-3 0",
+            "H 1e2.3 0 0",
+            "H 1.5-2 3",
+            "H 1-2 3",
+            "H 1.5+2 3",
+            "H 1e2-3 0",
+            "H 1e2x 0 0",
+            "H 1.5x 0 0",
+            "H 1x 0 0",
+            "H 0 0",
+        ];
+        for line in lines {
+            let text = format!("1\n{BOUNDARY_FRAME}\n{line}\n");
+            let one = scan_extxyz_bytes(text.as_bytes(), 1);
+            let two = scan_extxyz_bytes(text.as_bytes(), 2);
+            assert_eq!(one.is_ok(), two.is_ok(), "{line}");
+            if let (Ok(one), Ok(two)) = (one, two) {
+                assert_eq!(one.positions, two.positions, "{line}");
+            }
+        }
+        let text = format!("1\n{BOUNDARY_FRAME}\nH 1e2 -4.5E1 +3\n");
+        let tables = scan_extxyz_bytes(text.as_bytes(), 1).unwrap();
+        assert_eq!(tables.positions, vec![100.0, -45.0, 3.0]);
     }
 
     #[test]
