@@ -209,7 +209,8 @@ pub(crate) fn handle_is_seekable(file: &mut std::fs::File) -> bool {
 /// opened again for the decoder. Anything else, such as a named pipe, is
 /// opened once. The probe reads until four bytes or end of input, and
 /// those bytes stay in front of the rest of that handle. A second open of
-/// a pipe waits for a new writer, and the bytes already queued are lost.
+/// a pipe would lose the probed bytes, and once the writer has closed it
+/// waits for a new writer.
 pub fn read_bytes_owned(path: &Path) -> Result<ByteSource, Box<dyn std::error::Error>> {
     let mut file = std::fs::File::open(path)?;
     let metadata = file.metadata()?;

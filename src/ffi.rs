@@ -1090,9 +1090,9 @@ fn c_iterator_from_owned_string(contents: String) -> *mut CConFrameIterator {
 /// pipe is opened once. The probe reads until four bytes or the end of
 /// the pipe, and those bytes stay in front of the rest of that handle.
 /// Gzip or zstd on a pipe is inflated from that handle. A second open
-/// waits for a new writer, so the pipe is left on the first handle. A
-/// regular file is probed with one `read`, and gzip or zstd is opened
-/// again for the decoder.
+/// would lose the probed bytes, and once the writer has closed it waits
+/// for a new writer. A regular file is probed with one `read`, and gzip
+/// or zstd is opened again for the decoder.
 ///
 /// Returns NULL when the path cannot be read or decompressed. A byte that
 /// is not UTF-8 is reported when the parser reaches it, and the iterator
