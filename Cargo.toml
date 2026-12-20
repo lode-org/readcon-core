@@ -311,6 +311,10 @@ name = "ffi_copy_masses_overflow"
 required-features = ["capi"]
 
 [[test]]
+name = "ffi_append_null_path"
+required-features = ["capi"]
+
+[[test]]
 name = "ffi_compressed_writer"
 required-features = ["capi"]
 

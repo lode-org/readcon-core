@@ -2046,7 +2046,7 @@ pub unsafe extern "C" fn create_writer_from_path_append_c(
     filename_c: *const c_char,
 ) -> *mut RKRConFrameWriter {
     let Some(filename) = (unsafe { cstr_path(filename_c) }) else {
-        return ptr::null_mut();
+        return null_err::<_>(RKRStatus::RKR_STATUS_INTERNAL_ERROR);
     };
     match crate::writer::open_uncompressed_append(Path::new(filename)) {
         Ok(file) => into_rkr_writer(Box::new(file), None),
@@ -2074,7 +2074,7 @@ pub unsafe extern "C" fn create_writer_from_path_append_with_precision_c(
     precision: u8,
 ) -> *mut RKRConFrameWriter {
     let Some(filename) = (unsafe { cstr_path(filename_c) }) else {
-        return ptr::null_mut();
+        return null_err::<_>(RKRStatus::RKR_STATUS_INTERNAL_ERROR);
     };
     match crate::writer::open_uncompressed_append(Path::new(filename)) {
         Ok(file) => into_rkr_writer(Box::new(file), Some(precision)),
