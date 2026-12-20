@@ -5924,11 +5924,18 @@ fn pack_col(n: usize, mut one: impl FnMut(usize) -> f64) -> Vec<f64> {
     data
 }
 
-/// The value a bound atom holds: row `i` of `column`, which is
-/// authoritative while any atom holds a slot. A slot that is not inside
-/// that column (it was copied on write, replaced or reshaped) may address
-/// a freed block and is never read. `None` for an unbound atom, or when
-/// the slot is inside the column and can be read directly.
+/// Value carried by a slot into `column`.
+///
+/// `None` asks the caller to read the atom. That is an unbound atom, or a
+/// slot that still addresses a row of this column. A resize changes the
+/// atom count before the column is rebuilt, so the block may be longer or
+/// shorter than `n` while the slot is still inside it. Those three
+/// components are live and are the atom's value.
+///
+/// `Some` means the slot is outside the column and must not be read. A
+/// copy, a replacement, or a reshape can leave it aimed at a freed block.
+/// When the column has one row per atom, row `i` is the value. Otherwise
+/// there is no row to read.
 fn slot_value(
     slot: *const f64,
     column: &crate::storage_dtype::Array2Storage,
@@ -5939,10 +5946,20 @@ fn slot_value(
         return None;
     }
     if let Some(rows) = column.f64_rows3()
-        && rows.len() == n * 3
         && rows.as_ptr_range().contains(&slot)
     {
-        return None;
+        if rows.len() == n * 3 {
+            return None;
+        }
+        let start = rows.as_ptr().addr();
+        let at = slot.addr();
+        let size = std::mem::size_of::<f64>();
+        if (at - start).is_multiple_of(size) {
+            let offset = (at - start) / size;
+            if offset + 2 < rows.len() {
+                return None;
+            }
+        }
     }
     Some(if column.nrows() == n {
         column.try_f64_row(i)
@@ -6374,6 +6391,174 @@ mod tests {
         for (i, row) in expect.iter().enumerate() {
             assert_eq!(frame.positions.as_f64_row(i), *row, "row {i}");
         }
+    }
+
+    fn assert_velocity_bits(got: Option<[f64; 3]>, expect: [f64; 3], label: &str) {
+        let Some(got) = got else {
+            panic!("{label}: velocity was cleared, expected {expect:?}");
+        };
+        for axis in 0..3 {
+            assert_eq!(
+                got[axis].to_bits(),
+                expect[axis].to_bits(),
+                "{label} axis {axis}: {got:?} != {expect:?}"
+            );
+        }
+    }
+
+    /// Parsed `.convel` atoms address the velocity column. Growing or
+    /// shrinking the atom list, then [`ConFrame::sync_arrays_from_atom_data`],
+    /// has to keep those values. A new coordinate-only atom has no velocity
+    /// of its own ([`AtomDatum::coords`]); the velocity column keeps a zero
+    /// row, the same default [`ConFrameBuilder::add_atom`] stores once a
+    /// frame already has velocities.
+    #[test]
+    fn resizing_a_parsed_convel_keeps_velocities() {
+        let text = include_str!("../resources/test/tiny_cuh2.convel");
+        let mut frame = crate::iterators::ConFrameIterator::new(text)
+            .next()
+            .expect("frame")
+            .expect("parse");
+        let original: Vec<[f64; 3]> = frame
+            .atom_data
+            .iter()
+            .map(|atom| atom.velocity().expect("parsed velocity"))
+            .collect();
+        assert!(
+            original.iter().any(|row| *row != [0.0; 3]),
+            "the corpus frame should carry a non-zero velocity"
+        );
+        assert_eq!(frame.velocities.nrows(), original.len());
+
+        frame.atom_data.pop();
+        let kept = original.len() - 1;
+        frame.sync_arrays_from_atom_data();
+        assert_eq!(frame.atom_data.len(), kept);
+        for (i, row) in original.iter().take(kept).enumerate() {
+            assert_velocity_bits(
+                frame.atom_data[i].velocity(),
+                *row,
+                &format!("shrink atom {i}"),
+            );
+        }
+        assert_eq!(frame.velocities.nrows(), kept);
+        for (i, row) in original.iter().take(kept).enumerate() {
+            assert_velocity_bits(
+                Some(frame.velocities.as_f64_row(i)),
+                *row,
+                &format!("shrink row {i}"),
+            );
+        }
+
+        let symbol = Arc::clone(&frame.atom_data[0].symbol);
+        let id = frame
+            .atom_data
+            .iter()
+            .map(|atom| atom.atom_id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        frame
+            .atom_data
+            .push(AtomDatum::coords(symbol, 1.0, 2.0, 3.0, [false; 3], id));
+        frame.sync_arrays_from_atom_data();
+        let n = frame.atom_data.len();
+        assert_eq!(n, kept + 1);
+        assert_eq!(frame.velocities.nrows(), n);
+        for (i, row) in original.iter().take(kept).enumerate() {
+            assert_velocity_bits(
+                frame.atom_data[i].velocity(),
+                *row,
+                &format!("grow atom {i}"),
+            );
+            assert_velocity_bits(
+                Some(frame.velocities.as_f64_row(i)),
+                *row,
+                &format!("grow row {i}"),
+            );
+        }
+        assert!(
+            frame.atom_data[kept].velocity().is_none(),
+            "a coordinate-only atom has no velocity until one is set"
+        );
+        assert_eq!(
+            frame.velocities.as_f64_row(kept),
+            [0.0; 3],
+            "the new velocity row is the zero default"
+        );
+    }
+
+    /// A later atom that has left the column for its own tail keeps that
+    /// tail when the frame is resized. Earlier atoms still on the column
+    /// keep the row the slot addresses.
+    #[test]
+    fn resizing_a_parsed_convel_keeps_a_later_private_tail() {
+        let text = include_str!("../resources/test/tiny_cuh2.convel");
+        let mut frame = crate::iterators::ConFrameIterator::new(text)
+            .next()
+            .expect("frame")
+            .expect("parse");
+        let original: Vec<[f64; 3]> = frame
+            .atom_data
+            .iter()
+            .map(|atom| atom.velocity().expect("parsed velocity"))
+            .collect();
+        let energy = 1.0 / 3.0;
+        frame.atom_data[3].set_energy(Some(energy));
+        assert!(frame.atom_data[3].velocity_slot().is_null());
+        frame.atom_data.remove(1);
+        frame.sync_arrays_from_atom_data();
+        let expect = [original[0], original[2], original[3]];
+        assert_eq!(frame.atom_data.len(), expect.len());
+        for (i, row) in expect.iter().enumerate() {
+            assert_velocity_bits(
+                frame.atom_data[i].velocity(),
+                *row,
+                &format!("private-tail atom {i}"),
+            );
+            assert_velocity_bits(
+                Some(frame.velocities.as_f64_row(i)),
+                *row,
+                &format!("private-tail row {i}"),
+            );
+        }
+        assert_eq!(
+            frame.atom_data[2].energy().map(f64::to_bits),
+            Some(energy.to_bits())
+        );
+    }
+
+    /// A frame built in memory stores a later velocity on the atom, not in
+    /// a parsed column slot. Resizing must leave that value in place, and a
+    /// new coordinate-only atom still gets the zero velocity row.
+    #[test]
+    fn resizing_an_in_memory_frame_keeps_a_later_velocity() {
+        let later = [0.5, 0.25, 0.125];
+        let mut builder = ConFrameBuilder::new([10.0, 10.0, 10.0], [90.0, 90.0, 90.0]);
+        builder.add_atom("H", 0.0, 0.0, 0.0, [false; 3], 0, 1.008);
+        builder.add_atom("H", 1.0, 0.0, 0.0, [false; 3], 1, 1.008);
+        builder
+            .add_atom("H", 2.0, 0.0, 0.0, [false; 3], 2, 1.008)
+            .with_velocity(later);
+        let mut frame = builder.build().unwrap();
+        frame.atom_data[0].set_velocity(None);
+        assert_eq!(frame.atom_data[2].velocity(), Some(later));
+        frame.atom_data.remove(0);
+        frame.sync_arrays_from_atom_data();
+        assert_velocity_bits(frame.atom_data[1].velocity(), later, "in-memory later");
+        let symbol = Arc::clone(&frame.atom_data[0].symbol);
+        frame
+            .atom_data
+            .push(AtomDatum::coords(symbol, 4.0, 5.0, 6.0, [false; 3], 3));
+        frame.sync_arrays_from_atom_data();
+        assert_velocity_bits(
+            frame.atom_data[1].velocity(),
+            later,
+            "in-memory later after grow",
+        );
+        let last = frame.atom_data.len() - 1;
+        assert!(frame.atom_data[last].velocity().is_none());
+        assert_eq!(frame.velocities.as_f64_row(last), [0.0; 3]);
     }
 
     #[test]
