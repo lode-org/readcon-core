@@ -57,9 +57,9 @@ pub fn pre_grouping_indices(ids: &[u64]) -> Vec<usize> {
 pub mod meta {
     /// Required JSON key carrying the spec version (unsigned integer).
     pub const CON_SPEC_VERSION: &str = "con_spec_version";
-    /// Minor of a known major. Absent or 0 means minor 0 (CON-line2.10).
+    /// Minor of a known major. Absent or 0 means minor 0 (CON line 2, clause 10).
     pub const CON_SPEC_MINOR: &str = "con_spec_minor";
-    /// Patch of a known major.minor. Absent or 0 means patch 0 (CON-line2.15).
+    /// Patch of a known major.minor. Absent or 0 means patch 0 (CON line 2, clause 15).
     pub const CON_SPEC_PATCH: &str = "con_spec_patch";
     /// When true, column-5 ids name the same atoms in every frame (CON-id.11).
     pub const IDS_PERSISTENT: &str = "ids_persistent";
@@ -247,7 +247,7 @@ impl PartialEq for PreboxHeader {
 /// edit rather than for every frame.
 ///
 /// A stored `con_spec_minor` above `u64` is not a value a reader accepts
-/// (CON-line2.22). Generic `serde::Serialize` still emits those stored digits
+/// (CON line 2, clause 22). Generic `serde::Serialize` still emits those stored digits
 /// as an unquoted integer through `u128::MAX`, and errors past that, because
 /// `serde_json` is built without `arbitrary_precision`.
 #[derive(Debug, Clone)]
@@ -389,7 +389,7 @@ impl FrameMeta {
     /// Sets `con_spec_minor` from a decimal integer string that fits in `u64`.
     ///
     /// An integer literal above `u64` is the same error the reader returns
-    /// (CON-line2.22). A token `serde_json` rejects keeps that error.
+    /// (CON line 2, clause 22). A token `serde_json` rejects keeps that error.
     pub fn set_con_spec_minor_str(&mut self, digits: &str) -> Result<(), ParseError> {
         if !crate::parser::is_nonneg_decimal_int(digits) {
             return Err(ParseError::InvalidMetadataJson(
@@ -607,7 +607,7 @@ impl<'a> IntoIterator for &'a FrameMeta {
 
 /// `u64::MAX`, stored when a `con_spec_minor` integer does not fit in `u64`.
 ///
-/// A reader rejects that integer (CON-line2.22). [`FrameMeta::spec_minor`]
+/// A reader rejects that integer (CON line 2, clause 22). [`FrameMeta::spec_minor`]
 /// returns this value for a minor that was stored anyway, and
 /// [`FrameMeta::spec_minor_str`] keeps the exact digits.
 pub const SATURATED_SPEC_MINOR: u64 = u64::MAX;
@@ -622,7 +622,7 @@ fn extract_minor_from_value(value: &serde_json::Value) -> (u64, Option<Box<str>>
 
 /// In-range top-level `con_spec_minor`, the first one when it is repeated.
 ///
-/// CON-line2.10 says a missing minor is 0. A nested object, an array
+/// Clause 10 of CON line 2 says a missing minor is 0. A nested object, an array
 /// element, or a dotted name is not that field, so the minor stays
 /// missing. The bytes skipped around the key are ASCII whitespace, the
 /// set the fast path skips. `1.5` yields 1, and a token that does not
@@ -4003,7 +4003,7 @@ impl ConFrameBuilder {
     /// Sets `con_spec_minor` from a decimal integer string that fits in `u64`.
     ///
     /// An integer literal above `u64` is the same error the reader returns
-    /// (CON-line2.22). A token `serde_json` rejects keeps that error.
+    /// (CON line 2, clause 22). A token `serde_json` rejects keeps that error.
     pub fn set_con_spec_minor_str(&mut self, digits: &str) -> Result<&mut Self, ParseError> {
         if !crate::parser::is_nonneg_decimal_int(digits) {
             return Err(ParseError::InvalidMetadataJson(
