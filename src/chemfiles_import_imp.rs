@@ -371,27 +371,7 @@ fn lattice_vectors_json(cell: &UnitCell) -> Option<Value> {
     }
 }
 
-/// Convert one chemfiles frame into a writer-ready [`ConFrame`].
-///
-/// Positions always come from the frame. A repeated symbol is one `Arc<str>`,
-/// not a `String` per atom. Name and type sidecars are stored only when a
-/// display name or atomic type differs from that CON symbol. Per-atom property
-/// maps are built only for atoms that actually have properties.
-///
-/// - Velocities are copied when `frame.has_velocities()` is true.
-/// - Chemfiles has no standard per-atom forces API; if a frame property
-///   `forces` is present as a string it is ignored (cannot map safely).
-/// - Frame properties map into reserved `meta::*` keys when names align;
-///   otherwise they are stored under `chemfiles::<name>`.
-/// - Per-atom properties are collected under `chemfiles_atom_properties`.
-/// - Chemfiles topology bonds are stored under reserved `metadata["bonds"]`
-///   (optional; absent when the chemfiles frame has no bonds).
-/// - Residues land under [`CHEMFILES_RESIDUES_KEY`] (optional).
-/// - Line-2 `units` is chemfiles internal (Å, ps, amu); see
-///   [`chemfiles_internal_units_json`].
-/// - `generator` defaults to `readcon-core chemfiles import` when unset.
-/// - `frame_index` defaults to chemfiles `step` when unset.
-///   Positions without `Frame::positions`.
+/// Positions without `Frame::positions`.
 ///
 /// Chemfiles 0.10 builds a slice from a null pointer when a corrupt file
 /// produces a frame with no coordinate storage. That violates
@@ -434,7 +414,31 @@ fn frame_velocities(frame: &Frame) -> Result<&[[f64; 3]], ChemfilesImportError> 
     Ok(unsafe { std::slice::from_raw_parts(ptr, n) })
 }
 
-/// Convert one chemfiles frame.
+/// Convert one chemfiles frame into a writer-ready [`ConFrame`].
+///
+/// Positions always come from the frame. A repeated symbol is one `Arc<str>`,
+/// not a `String` per atom. Name and type sidecars are stored only when a
+/// display name or atomic type differs from that CON symbol. Per-atom property
+/// maps are built only for atoms that actually have properties.
+///
+/// - Velocities become the `velocities` section.
+/// - A per-atom property `forces` or `force` that every atom has becomes the
+///   `forces` section.
+/// - The cell vectors become the rows of `lattice_vectors`. An axis is
+///   periodic when its vector has a length and a frame property `pbc` does
+///   not call it open.
+/// - Frame properties map into reserved `meta::*` keys when names align and
+///   the value has the type of the key; otherwise they are stored under
+///   `chemfiles::<name>`.
+/// - Other per-atom properties are collected under
+///   `chemfiles_atom_properties`.
+/// - Chemfiles topology bonds are stored under reserved `metadata["bonds"]`
+///   (optional; absent when the chemfiles frame has no bonds).
+/// - Residues land under [`CHEMFILES_RESIDUES_KEY`] (optional).
+/// - Line-2 `units` is chemfiles internal (Å, ps, amu); see
+///   [`chemfiles_internal_units_json`].
+/// - `generator` defaults to `readcon-core chemfiles import` when unset.
+/// - `frame_index` defaults to chemfiles `step` when unset.
 ///
 /// # Errors
 ///
@@ -539,9 +543,13 @@ fn con_frame_from_chemfiles_at(
     stamp_chemfiles_units(&mut metadata);
 
     let mut sections = Vec::new();
-    if velocities.is_some() {
+    if geometry.velocities.is_some() {
         sections.push(crate::types::SECTION_VELOCITIES.into());
     }
+    if geometry.forces.is_some() {
+        sections.push(crate::types::SECTION_FORCES.into());
+    }
+    let sections_declared = !sections.is_empty();
     let header = FrameHeader {
         prebox_header: PreboxHeader::new(format!(
             "imported via chemfiles {}",
@@ -557,7 +565,7 @@ fn con_frame_from_chemfiles_at(
         metadata: FrameMeta::from_map(metadata),
         sections,
         strict_validation: false,
-        sections_declared: velocities.is_some(),
+        sections_declared,
         ids_from_file: false,
     };
     let mut con = crate::types::con_frame_coords_only_with_ids(
@@ -566,6 +574,12 @@ fn con_frame_from_chemfiles_at(
         geometry.positions,
         geometry.ids,
     );
+    if let Some(column) = geometry.velocities {
+        con.adopt_velocity_column(column);
+    }
+    if let Some(column) = geometry.forces {
+        con.adopt_force_column(column);
+    }
 
     let topo_empty = unsafe { rc_chemfiles_topology_empty(frame_c_handle(frame)) } != 0;
     let chfl_bonds = if topo_empty {
@@ -629,6 +643,9 @@ struct ImportedGeometry {
     masses: Vec<f64>,
     atoms: Vec<AtomDatum>,
     positions: FloatArray2,
+    /// Row-major `(n, 3)` columns in the order of `atoms`.
+    velocities: Option<Vec<f64>>,
+    forces: Option<Vec<f64>>,
     ids: Vec<u64>,
     sidecars: Option<(Vec<Value>, Vec<Value>)>,
     atom_props: Option<Vec<Value>>,
@@ -890,6 +907,8 @@ fn parallel_uniform(
         masses: vec![stored_mass],
         atoms,
         positions: FloatArray2::from_f64_row_major(n, 3, flat),
+        velocities: None,
+        forces: None,
         ids,
         sidecars: None,
         atom_props: None,
@@ -1007,14 +1026,18 @@ fn parallel_mixed(
     if kinds.is_empty() {
         return Ok(None);
     }
-    Ok(Some(grouped_geometry(kinds, &sym_of, positions, None)))
+    Ok(Some(grouped_geometry(
+        kinds, &sym_of, positions, None, None,
+    )))
 }
 
+/// Groups the atoms by kind, in the order the kinds first occur.
 fn grouped_geometry(
     kinds: Vec<ImportedKind>,
     sym_of: &[u32],
     positions: &[[f64; 3]],
     velocities: Option<&[[f64; 3]]>,
+    forces: Option<&[[f64; 3]]>,
 ) -> ImportedGeometry {
     let n = positions.len();
     let mut counts = vec![0usize; kinds.len()];
@@ -1034,56 +1057,29 @@ fn grouped_geometry(
         next[kind as usize] = slot + 1;
         chem_at[slot] = index;
     }
-    let mut flat = vec![0.0f64; n.saturating_mul(3)];
-    for (grouped, &chem) in chem_at.iter().enumerate() {
-        let row = positions[chem];
-        flat[grouped * 3..grouped * 3 + 3].copy_from_slice(&row);
-    }
-    if velocities.is_none() {
-        for (index, kind) in kinds.iter().enumerate() {
-            crate::types::bump_arc_str(&kind.symbol, counts[index]);
+    let grouped = |rows: &[[f64; 3]]| {
+        let mut flat = vec![0.0f64; n.saturating_mul(3)];
+        for (row, &chem) in flat.chunks_exact_mut(3).zip(&chem_at) {
+            row.copy_from_slice(&rows[chem]);
         }
+        flat
+    };
+    let flat = grouped(positions);
+    for (kind, &count) in kinds.iter().zip(&counts) {
+        crate::types::bump_arc_str(&kind.symbol, count);
     }
     let mut atoms = Vec::with_capacity(n);
     let mut ids = Vec::with_capacity(n);
-    for (grouped, &chem) in chem_at.iter().enumerate() {
-        let kind = sym_of[chem] as usize;
-        let symbol = if velocities.is_none() {
-            crate::types::share_arc_str(&kinds[kind].symbol)
-        } else {
-            Arc::clone(&kinds[kind].symbol)
-        };
-        let atom_id = chem as u64;
-        if let Some(vels) = velocities {
-            let row = positions[chem];
-            atoms.push(AtomDatum::with_sections(
-                symbol,
-                row[0],
-                row[1],
-                row[2],
-                [false, false, false],
-                atom_id,
-                Some(vels[chem]),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ));
-        } else {
-            let base = grouped * 3;
-            atoms.push(AtomDatum::coords(
-                symbol,
-                flat[base],
-                flat[base + 1],
-                flat[base + 2],
-                [false, false, false],
-                atom_id,
-            ));
-        }
-        ids.push(atom_id);
+    for (row, &chem) in flat.chunks_exact(3).zip(&chem_at) {
+        atoms.push(AtomDatum::coords(
+            crate::types::share_arc_str(&kinds[sym_of[chem] as usize].symbol),
+            row[0],
+            row[1],
+            row[2],
+            [false, false, false],
+            chem as u64,
+        ));
+        ids.push(chem as u64);
     }
     let masses = kinds.iter().map(|kind| kind.mass).collect();
     ImportedGeometry {
@@ -1092,6 +1088,8 @@ fn grouped_geometry(
         masses,
         atoms,
         positions: FloatArray2::from_f64_row_major(n, 3, flat),
+        velocities: velocities.map(grouped),
+        forces: forces.map(grouped),
         ids,
         sidecars: None,
         atom_props: None,
@@ -1186,14 +1184,41 @@ fn scan_uniform(
             masses,
             atoms,
             positions: positions_soa,
+            velocities: None,
+            forces: None,
             ids,
             sidecars: None,
             atom_props: None,
         }));
     }
     Ok(Some(grouped_geometry(
-        kinds, &sym_of, positions, velocities,
+        kinds, &sym_of, positions, velocities, None,
     )))
+}
+
+/// Moves the forces out of the property bags of all atoms.
+///
+/// An extended XYZ file has them in a column `forces` (ASE) or `force` (QUIP).
+/// A CON section holds a row for every atom, so forces of some atoms only, or
+/// with a number that is not finite, stay in the bags.
+fn take_forces(bags: &mut [BTreeMap<String, Value>]) -> Option<Vec<[f64; 3]>> {
+    fn row(value: &Value) -> Option<[f64; 3]> {
+        match value.as_array()?.as_slice() {
+            [x, y, z] => Some([x.as_f64()?, y.as_f64()?, z.as_f64()?]),
+            _ => None,
+        }
+    }
+    if bags.is_empty() {
+        return None;
+    }
+    let (name, rows) = ["forces", "force"].into_iter().find_map(|name| {
+        let rows = bags.iter().map(|bag| row(bag.get(name)?));
+        Some((name, rows.collect::<Option<Vec<_>>>()?))
+    })?;
+    for bag in bags {
+        bag.remove(name);
+    }
+    Some(rows)
 }
 
 fn import_geometry(
@@ -1272,74 +1297,10 @@ fn import_geometry(
         sym_of.push(kind as u32);
     }
 
-    let n_kinds = kinds.len();
-    let mut counts = vec![0usize; n_kinds];
-    for &kind in &sym_of {
-        counts[kind as usize] += 1;
-    }
-    let mut cursor = Vec::with_capacity(n_kinds);
-    let mut start = 0usize;
-    for &count in &counts {
-        cursor.push(start);
-        start += count;
-    }
-    let mut place = vec![0usize; n];
-    let mut chem_at = vec![0usize; n];
-    let mut next = cursor;
-    for (index, &kind) in sym_of.iter().enumerate() {
-        let slot = next[kind as usize];
-        next[kind as usize] = slot + 1;
-        place[index] = slot;
-        chem_at[slot] = index;
-    }
+    let forces = take_forces(&mut props);
+    let mut geometry = grouped_geometry(kinds, &sym_of, positions, velocities, forces.as_deref());
 
-    let mut flat = vec![0.0f64; n.saturating_mul(3)];
-    for (index, row) in positions.iter().enumerate() {
-        let slot = place[index] * 3;
-        flat[slot..slot + 3].copy_from_slice(row);
-    }
-    let mut atoms = Vec::with_capacity(n);
-    let mut ids = Vec::with_capacity(n);
-    for (grouped, &chem) in chem_at.iter().enumerate() {
-        let kind = sym_of[chem] as usize;
-        let symbol = Arc::clone(&kinds[kind].symbol);
-        let atom_id = chem as u64;
-        if let Some(vels) = velocities {
-            let row = positions[chem];
-            atoms.push(AtomDatum::with_sections(
-                symbol,
-                row[0],
-                row[1],
-                row[2],
-                [false, false, false],
-                atom_id,
-                Some(vels[chem]),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ));
-        } else {
-            let base = grouped * 3;
-            atoms.push(AtomDatum::coords(
-                symbol,
-                flat[base],
-                flat[base + 1],
-                flat[base + 2],
-                [false, false, false],
-                atom_id,
-            ));
-        }
-        ids.push(atom_id);
-    }
-    let positions_soa = FloatArray2::from_f64_row_major(n, 3, flat);
-
-    let sidecars = if extras.is_empty() {
-        None
-    } else {
+    if !extras.is_empty() {
         let mut names = Vec::with_capacity(n);
         let mut types = Vec::with_capacity(n);
         let mut extra_at = vec![None; n];
@@ -1347,7 +1308,7 @@ fn import_geometry(
             extra_at[index] = Some((display, atomic_type));
         }
         for index in 0..n {
-            let kind = &kinds[sym_of[index] as usize];
+            let kind = &geometry.kinds[sym_of[index] as usize];
             let symbol = kind.symbol.as_ref().to_string();
             if let Some((display, atomic_type)) = extra_at[index].take() {
                 names.push(Value::String(display));
@@ -1357,29 +1318,17 @@ fn import_geometry(
                 types.push(Value::String(symbol));
             }
         }
-        Some((names, types))
-    };
-    let atom_props = if any_props {
-        Some(
+        geometry.sidecars = Some((names, types));
+    }
+    if props.iter().any(|bag| !bag.is_empty()) {
+        geometry.atom_props = Some(
             props
                 .into_iter()
                 .map(|bag| Value::Object(bag.into_iter().collect()))
                 .collect(),
-        )
-    } else {
-        None
-    };
-    let masses = kinds.iter().map(|kind| kind.mass).collect();
-    Ok(ImportedGeometry {
-        kinds,
-        counts,
-        masses,
-        atoms,
-        positions: positions_soa,
-        ids,
-        sidecars,
-        atom_props,
-    })
+        );
+    }
+    Ok(geometry)
 }
 
 /// Open a trajectory with chemfiles and convert every step to [`ConFrame`].
@@ -2526,6 +2475,190 @@ O 3.0 2.0 1.0 0.875 0.1875 -2.5
         let con = one_atom("total_energy=-2.5");
         assert_eq!(con.header.energy(), Some(-2.5));
         assert_eq!(extra(&con, "total_energy"), None);
+    }
+
+    /// Forces by atom id, which is the chemfiles index of the atom.
+    fn forces_by_id(con: &ConFrame) -> Vec<Option<[f64; 3]>> {
+        let mut forces = vec![None; con.atom_data.len()];
+        for atom in &con.atom_data {
+            forces[atom.atom_id as usize] = atom.force();
+        }
+        forces
+    }
+
+    const XYZ_FORCES: [Option<[f64; 3]>; 3] = [
+        Some([0.125, -0.25, 0.5]),
+        Some([-1.0, 0.0625, 2.0]),
+        Some([0.875, 0.1875, -2.5]),
+    ];
+
+    /// The forces that chemfiles itself reads from `text`.
+    fn chemfiles_forces(text: &str) -> Vec<Option<[f64; 3]>> {
+        let mut reader =
+            chemfiles::MemoryTrajectoryReader::new(text.as_bytes(), "XYZ").expect("open");
+        let mut frame = Frame::new();
+        reader.read(&mut frame).expect("read");
+        (0..frame.size())
+            .map(|index| match frame.atom(index).get("forces") {
+                Some(Property::Vector3D(force)) => Some(force),
+                other => panic!("atom {index}: {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn extended_xyz_forces_become_the_forces_section() {
+        for text in [TRICLINIC_XYZ, MOLECULE_XYZ] {
+            // chemfiles adds the decimals of a number one by one, so `0.875`
+            // arrives as 0.8750000000000001. Each decimal costs a division
+            // and an addition, and each of them rounds by at most half an
+            // epsilon. The file has four decimals at most.
+            let forces = chemfiles_forces(text);
+            assert_eq!(forces.len(), XYZ_FORCES.len());
+            for (read, written) in forces.iter().zip(XYZ_FORCES) {
+                for (read, written) in read.unwrap().into_iter().zip(written.unwrap()) {
+                    assert!(
+                        (read - written).abs() <= 4.0 * f64::EPSILON * written.abs(),
+                        "{read} {written}"
+                    );
+                }
+            }
+
+            let con = one_frame(text);
+            assert!(con.has_forces());
+            assert!(!con.has_velocities());
+            // O and H alternate in the file, so the grouped order differs.
+            let ids: Vec<u64> = con.atom_data.iter().map(|atom| atom.atom_id).collect();
+            assert_eq!(ids, [0, 2, 1]);
+            assert_eq!(forces_by_id(&con), forces);
+            assert_eq!(con.forces.nrows(), 3);
+            assert_eq!(Some(con.forces.as_f64_row(1)), forces[2]);
+            assert!(!con.header.metadata.contains_key(CHEMFILES_ATOM_PROPS_KEY));
+            let back = through_con_text(&con);
+            assert_eq!(forces_by_id(&back), forces);
+        }
+    }
+
+    #[test]
+    fn forces_and_velocities_are_both_kept() {
+        let mut frame = Frame::new();
+        frame.add_velocities();
+        for (index, symbol) in ["O", "H", "O"].into_iter().enumerate() {
+            let mut atom = Atom::new(symbol);
+            atom.set("forces", XYZ_FORCES[index].unwrap());
+            atom.set("tag", index as f64);
+            let speed = 0.5 * index as f64;
+            frame.add_atom(&atom, [index as f64, 0.0, 0.0], Some([speed, -speed, 1.0]));
+        }
+        let con = con_frame_from_chemfiles(&frame).expect("convert");
+        for con in [&con, &through_con_text(&con)] {
+            assert!(con.has_velocities());
+            assert_eq!(forces_by_id(con), XYZ_FORCES);
+            assert_eq!([con.velocities.nrows(), con.forces.nrows()], [3, 3]);
+            for (row, atom) in con.atom_data.iter().enumerate() {
+                let speed = 0.5 * atom.atom_id as f64;
+                assert_eq!(atom.velocity(), Some([speed, -speed, 1.0]));
+                assert_eq!(con.velocities.as_f64_row(row), [speed, -speed, 1.0]);
+                assert_eq!(Some(con.forces.as_f64_row(row)), atom.force());
+            }
+        }
+        // The other property stays in the bag, by chemfiles index.
+        assert_eq!(
+            con.header.metadata.get(CHEMFILES_ATOM_PROPS_KEY),
+            Some(&json!([{"tag": 0.0}, {"tag": 1.0}, {"tag": 2.0}]))
+        );
+    }
+
+    /// Without forces and other properties the atoms come from the fast scan.
+    #[test]
+    fn imported_velocities_fill_their_column() {
+        let mut frame = Frame::new();
+        frame.add_velocities();
+        for (index, symbol) in ["O", "H", "O"].into_iter().enumerate() {
+            let speed = 0.5 * index as f64;
+            let velocity = Some([speed, -speed, 1.0]);
+            frame.add_atom(&Atom::new(symbol), [index as f64, 0.0, 0.0], velocity);
+        }
+        let con = con_frame_from_chemfiles(&frame).expect("convert");
+        assert!(!con.has_forces());
+        assert_eq!([con.velocities.nrows(), con.forces.nrows()], [3, 0]);
+        let ids: Vec<u64> = con.atom_data.iter().map(|atom| atom.atom_id).collect();
+        assert_eq!(ids, [0, 2, 1]);
+        for (row, atom) in con.atom_data.iter().enumerate() {
+            let speed = 0.5 * atom.atom_id as f64;
+            assert_eq!(atom.velocity(), Some([speed, -speed, 1.0]));
+            assert_eq!(con.velocities.as_f64_row(row), [speed, -speed, 1.0]);
+        }
+    }
+
+    /// CON has no gap inside a section, so forces of some atoms only stay
+    /// per-atom properties.
+    #[test]
+    fn forces_of_some_atoms_stay_in_the_property_bag() {
+        let mut frame = Frame::new();
+        let mut first = Atom::new("Cu");
+        first.set("forces", [1.0, 2.0, 3.0]);
+        frame.add_atom(&first, [0.0; 3], None);
+        frame.add_atom(&Atom::new("Cu"), [1.0, 0.0, 0.0], None);
+        let con = con_frame_from_chemfiles(&frame).expect("convert");
+        assert!(!con.has_forces());
+        assert_eq!(
+            con.header.metadata.get(CHEMFILES_ATOM_PROPS_KEY),
+            Some(&json!([{"forces": [1.0, 2.0, 3.0]}, {}]))
+        );
+    }
+
+    /// Out through the extended-XYZ writer and in again.
+    ///
+    /// The writer prints ten decimals, so a number moves by at most half a
+    /// unit in the tenth, 5e-11, plus the rounding of its binary64.
+    #[test]
+    fn an_exported_extended_xyz_reads_back_as_the_same_frame() {
+        let third = 1.0 / 3.0;
+        let uneven = format!(
+            "2\nLattice=\"{a} {third} 0.1 -1.7 6.9 {third} 0.7 -2.1 {c}\" \
+             Properties=species:S:1:pos:R:3:forces:R:3 pbc=\"F T T\" energy={e}\n\
+             Cu {third} 0.1 0.2 {third} -0.7 0.3\nH 1.1 2.2 {c} -0.1 1e-7 {a}\n",
+            a = 20.0 * third,
+            c = 9.0 + third,
+            e = -1234.0 - third,
+        );
+        for text in [TRICLINIC_XYZ, MOLECULE_XYZ, uneven.as_str()] {
+            let con = one_frame(text);
+            let mut bytes = Vec::new();
+            crate::export_xyz::write_frame_extxyz(&mut bytes, &con, "energy").expect("export");
+            let back = one_frame(std::str::from_utf8(&bytes).expect("utf8"));
+            let near = |left: f64, right: f64| {
+                assert!((left - right).abs() <= 5.1e-11, "{left} {right}\n{text}");
+            };
+
+            assert_eq!(back.header.pbc(), con.header.pbc());
+            near(back.header.energy().unwrap(), con.header.energy().unwrap());
+            match (back.header.lattice_vectors(), con.header.lattice_vectors()) {
+                (Some(left), Some(right)) => {
+                    for (left, right) in left.iter().flatten().zip(right.iter().flatten()) {
+                        near(*left, *right);
+                    }
+                }
+                (left, right) => assert_eq!(left, right),
+            }
+            assert_eq!(back.atom_data.len(), con.atom_data.len());
+            for index in 0..con.atom_data.len() {
+                assert_eq!(back.atom_data[index].symbol, con.atom_data[index].symbol);
+                let pairs = [
+                    (back.xyz_at(index), con.xyz_at(index)),
+                    (
+                        back.atom_data[index].force().expect("force"),
+                        con.atom_data[index].force().expect("force"),
+                    ),
+                ];
+                for (left, right) in pairs {
+                    for axis in 0..3 {
+                        near(left[axis], right[axis]);
+                    }
+                }
+            }
+        }
     }
 
     /// Identical atoms must share one symbol and must not allocate a heap
