@@ -166,49 +166,48 @@ pub fn map_frame_property_key(name: &str) -> Option<&'static str> {
     }
 }
 
+/// The value of a reserved key in the type the key has. `None` for a property
+/// that holds anything else.
+///
+/// Every value of an extended XYZ comment line arrives as text, so numbers and
+/// logicals are read from text too. A reserved number is finite, as the rules
+/// of CON line 2 ask.
+fn reserved_value(meta_key: &str, prop: &Property) -> Option<Value> {
+    match (meta_key, prop) {
+        (meta::GENERATOR, Property::String(text)) => Some(json!(text)),
+        (meta::CONVERGED, Property::Bool(flag)) => Some(json!(flag)),
+        (meta::CONVERGED, Property::String(text)) => {
+            crate::extxyz_scan::logical(text.trim().as_bytes()).map(Value::Bool)
+        }
+        (meta::GENERATOR | meta::CONVERGED, _) => None,
+        (meta::FRAME_INDEX | meta::NEB_BEAD | meta::NEB_BAND, Property::Double(number)) => {
+            (number.is_finite() && *number >= 0.0 && number.fract() == 0.0)
+                .then(|| json!(*number as u64))
+        }
+        (meta::FRAME_INDEX | meta::NEB_BEAD | meta::NEB_BAND, Property::String(text)) => {
+            text.trim().parse::<u64>().ok().map(Value::from)
+        }
+        (_, Property::Double(number)) => number.is_finite().then(|| json!(number)),
+        (_, Property::String(text)) => {
+            let number = text.trim().parse::<f64>().ok()?;
+            number.is_finite().then(|| json!(number))
+        }
+        (_, Property::Bool(_) | Property::Vector3D(_)) => None,
+    }
+}
+
+/// Stores a property under its reserved key, or as an extra when it has none,
+/// when its value does not fit the key, or when the key is taken.
 fn insert_mapped_or_extra(
     metadata: &mut BTreeMap<String, Value>,
     chemfiles_name: &str,
     prop: &Property,
 ) {
-    if let Some(meta_key) = map_frame_property_key(chemfiles_name) {
-        // Reserved keys prefer scalar/bool/string shapes from the property.
-        match (meta_key, prop) {
-            (
-                meta::ENERGY
-                | meta::TIME
-                | meta::TIMESTEP
-                | meta::FMAX
-                | meta::CONVERGENCE_FMAX
-                | meta::CONVERGENCE_ENERGY,
-                Property::Double(d),
-            ) => {
-                metadata.insert(meta_key.into(), json!(d));
-            }
-            (meta::FRAME_INDEX | meta::NEB_BEAD | meta::NEB_BAND, Property::Double(d)) => {
-                if d.is_finite() && *d >= 0.0 && d.fract() == 0.0 {
-                    metadata.insert(meta_key.into(), json!(*d as u64));
-                } else {
-                    metadata.insert(
-                        format!("{CHEMFILES_EXTRA_PREFIX}{chemfiles_name}"),
-                        property_to_json(prop),
-                    );
-                }
-            }
-            (meta::GENERATOR, Property::String(s)) => {
-                metadata.insert(meta_key.into(), Value::String(s.clone()));
-            }
-            (meta::CONVERGED, Property::Bool(b)) => {
-                metadata.insert(meta_key.into(), Value::Bool(*b));
-            }
-            _ => {
-                // Wrong type for reserved key: keep as extra so nothing is lost.
-                metadata.insert(
-                    format!("{CHEMFILES_EXTRA_PREFIX}{chemfiles_name}"),
-                    property_to_json(prop),
-                );
-            }
-        }
+    if let Some(meta_key) = map_frame_property_key(chemfiles_name)
+        && !metadata.contains_key(meta_key)
+        && let Some(value) = reserved_value(meta_key, prop)
+    {
+        metadata.insert(meta_key.into(), value);
     } else {
         metadata.insert(
             format!("{CHEMFILES_EXTRA_PREFIX}{chemfiles_name}"),
@@ -217,15 +216,48 @@ fn insert_mapped_or_extra(
     }
 }
 
-fn cell_to_box_and_angles(cell: &UnitCell) -> ([f64; 3], [f64; 3], bool) {
+fn cell_to_box_and_angles(cell: &UnitCell) -> ([f64; 3], [f64; 3]) {
     match cell.shape() {
-        CellShape::Infinite => ([0.0, 0.0, 0.0], [90.0, 90.0, 90.0], false),
+        CellShape::Infinite => ([0.0, 0.0, 0.0], [90.0, 90.0, 90.0]),
         CellShape::Orthorhombic | CellShape::Triclinic => {
             let lengths = cell.lengths();
-            let angles = cell.angles();
-            let pbc = lengths.iter().any(|&l| l > 0.0);
-            (lengths, angles, pbc)
+            let mut angles = cell.angles();
+            // A triclinic cell has a NaN for the angles at a vector of length
+            // zero. Those are 90, as `lengths_and_angles` has them.
+            for (axis, angle) in angles.iter_mut().enumerate() {
+                if lengths[(axis + 1) % 3] == 0.0 || lengths[(axis + 2) % 3] == 0.0 {
+                    *angle = 90.0;
+                }
+            }
+            (lengths, angles)
         }
+    }
+}
+
+/// The axes that a `pbc` property calls periodic: one logical for all three
+/// or one for each. `None` for any other value.
+///
+/// A chemfiles cell has no periodicity of its own. The property is the `pbc`
+/// of an extended XYZ comment line, which arrives as text.
+fn pbc_from_property(prop: &Property) -> Option<[bool; 3]> {
+    let text = match prop {
+        Property::Bool(all) => return Some([*all; 3]),
+        Property::String(text) => text.trim(),
+        Property::Double(_) | Property::Vector3D(_) => return None,
+    };
+    let list = text
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(text);
+    let flags: Vec<bool> = list
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|token| !token.is_empty())
+        .map(|token| crate::extxyz_scan::logical(token.as_bytes()))
+        .collect::<Option<_>>()?;
+    match flags[..] {
+        [all] => Some([all; 3]),
+        [a, b, c] => Some([a, b, c]),
+        _ => None,
     }
 }
 
@@ -323,42 +355,23 @@ fn open_trajectory(
     Ok(traj)
 }
 
+/// The cell vectors a, b and c, one per row (CON-cell.1).
+///
+/// `UnitCell::matrix` holds them as columns: its first row is
+/// `a_x b_x c_x`.
 fn lattice_vectors_json(cell: &UnitCell) -> Option<Value> {
     match cell.shape() {
         CellShape::Infinite => None,
         CellShape::Orthorhombic | CellShape::Triclinic => {
-            let m = cell.matrix();
-            // chemfiles matrix is column-major style in docs; store as 3 row vectors.
-            Some(json!([
-                [m[0][0], m[0][1], m[0][2]],
-                [m[1][0], m[1][1], m[1][2]],
-                [m[2][0], m[2][1], m[2][2]],
-            ]))
+            let columns = cell.matrix();
+            let rows: [[f64; 3]; 3] =
+                std::array::from_fn(|vector| std::array::from_fn(|axis| columns[axis][vector]));
+            Some(json!(rows))
         }
     }
 }
 
-/// Convert one chemfiles frame into a writer-ready [`ConFrame`].
-///
-/// Positions always come from the frame. A repeated symbol is one `Arc<str>`,
-/// not a `String` per atom. Name and type sidecars are stored only when a
-/// display name or atomic type differs from that CON symbol. Per-atom property
-/// maps are built only for atoms that actually have properties.
-///
-/// - Velocities are copied when `frame.has_velocities()` is true.
-/// - Chemfiles has no standard per-atom forces API; if a frame property
-///   `forces` is present as a string it is ignored (cannot map safely).
-/// - Frame properties map into reserved `meta::*` keys when names align;
-///   otherwise they are stored under `chemfiles::<name>`.
-/// - Per-atom properties are collected under `chemfiles_atom_properties`.
-/// - Chemfiles topology bonds are stored under reserved `metadata["bonds"]`
-///   (optional; absent when the chemfiles frame has no bonds).
-/// - Residues land under [`CHEMFILES_RESIDUES_KEY`] (optional).
-/// - Line-2 `units` is chemfiles internal (Å, ps, amu); see
-///   [`chemfiles_internal_units_json`].
-/// - `generator` defaults to `readcon-core chemfiles import` when unset.
-/// - `frame_index` defaults to chemfiles `step` when unset.
-///   Positions without `Frame::positions`.
+/// Positions without `Frame::positions`.
 ///
 /// Chemfiles 0.10 builds a slice from a null pointer when a corrupt file
 /// produces a frame with no coordinate storage. That violates
@@ -401,7 +414,31 @@ fn frame_velocities(frame: &Frame) -> Result<&[[f64; 3]], ChemfilesImportError> 
     Ok(unsafe { std::slice::from_raw_parts(ptr, n) })
 }
 
-/// Convert one chemfiles frame.
+/// Convert one chemfiles frame into a writer-ready [`ConFrame`].
+///
+/// Positions always come from the frame. A repeated symbol is one `Arc<str>`,
+/// not a `String` per atom. Name and type sidecars are stored only when a
+/// display name or atomic type differs from that CON symbol. Per-atom property
+/// maps are built only for atoms that actually have properties.
+///
+/// - Velocities become the `velocities` section.
+/// - A per-atom property `forces` or `force` that every atom has becomes the
+///   `forces` section.
+/// - The cell vectors become the rows of `lattice_vectors`. An axis is
+///   periodic when its vector has a length and a frame property `pbc` does
+///   not call it open.
+/// - Frame properties map into reserved `meta::*` keys when names align and
+///   the value has the type of the key; otherwise they are stored under
+///   `chemfiles::<name>`.
+/// - Other per-atom properties are collected under
+///   `chemfiles_atom_properties`.
+/// - Chemfiles topology bonds are stored under reserved `metadata["bonds"]`
+///   (optional; absent when the chemfiles frame has no bonds).
+/// - Residues land under [`CHEMFILES_RESIDUES_KEY`] (optional).
+/// - Line-2 `units` is chemfiles internal (Å, ps, amu); see
+///   [`chemfiles_internal_units_json`].
+/// - `generator` defaults to `readcon-core chemfiles import` when unset.
+/// - `frame_index` defaults to chemfiles `step` when unset.
 ///
 /// # Errors
 ///
@@ -429,7 +466,7 @@ fn con_frame_from_chemfiles_at(
     }
 
     let cell_ref = frame.cell();
-    let (boxl, angles, has_pbc) = cell_to_box_and_angles(&cell_ref);
+    let (boxl, angles) = cell_to_box_and_angles(&cell_ref);
     crate::types::check_cell_finite(&boxl, "boxl", &angles, "angles").map_err(|error| {
         let error = match index {
             Some(index) => error.in_frame(index as u64),
@@ -445,10 +482,32 @@ fn con_frame_from_chemfiles_at(
 
     let geometry = import_geometry(frame, positions, velocities, n_threads)?;
 
+    // An axis without a cell vector is open. A `pbc` property opens more of
+    // them. It stays an extra when it calls an axis without a vector periodic.
+    let has_vector = boxl.map(|length| length > 0.0);
+    let mut pbc = has_vector;
     let mut metadata = BTreeMap::new();
-    for (key, prop) in frame.properties() {
+    // chemfiles lists the properties in the order of a hash table. A reserved
+    // key takes the property of its own name before one of another name.
+    let mut properties: Vec<(String, Property)> = frame.properties().collect();
+    properties.sort_by_cached_key(|(name, _)| {
+        (
+            map_frame_property_key(name) != Some(name.as_str()),
+            name.clone(),
+        )
+    });
+    for (key, prop) in properties {
+        if normalize_meta_key(&key) == meta::PBC
+            && let Some(named) = pbc_from_property(&prop)
+        {
+            pbc = std::array::from_fn(|axis| has_vector[axis] && named[axis]);
+            if pbc == named {
+                continue;
+            }
+        }
         insert_mapped_or_extra(&mut metadata, &key, &prop);
     }
+    metadata.insert(meta::PBC.into(), json!(pbc));
 
     if !metadata.contains_key(meta::GENERATOR) {
         metadata.insert(
@@ -463,12 +522,6 @@ fn con_frame_from_chemfiles_at(
 
     if !metadata.contains_key(meta::FRAME_INDEX) {
         metadata.insert(meta::FRAME_INDEX.into(), json!(frame.step() as u64));
-    }
-
-    if has_pbc {
-        metadata.insert(meta::PBC.into(), json!([true, true, true]));
-    } else {
-        metadata.insert(meta::PBC.into(), json!([false, false, false]));
     }
 
     if let Some(lv) = lattice_vectors_json(&cell_ref) {
@@ -490,9 +543,13 @@ fn con_frame_from_chemfiles_at(
     stamp_chemfiles_units(&mut metadata);
 
     let mut sections = Vec::new();
-    if velocities.is_some() {
+    if geometry.velocities.is_some() {
         sections.push(crate::types::SECTION_VELOCITIES.into());
     }
+    if geometry.forces.is_some() {
+        sections.push(crate::types::SECTION_FORCES.into());
+    }
+    let sections_declared = !sections.is_empty();
     let header = FrameHeader {
         prebox_header: PreboxHeader::new(format!(
             "imported via chemfiles {}",
@@ -508,7 +565,7 @@ fn con_frame_from_chemfiles_at(
         metadata: FrameMeta::from_map(metadata),
         sections,
         strict_validation: false,
-        sections_declared: velocities.is_some(),
+        sections_declared,
         ids_from_file: false,
     };
     let mut con = crate::types::con_frame_coords_only_with_ids(
@@ -517,6 +574,12 @@ fn con_frame_from_chemfiles_at(
         geometry.positions,
         geometry.ids,
     );
+    if let Some(column) = geometry.velocities {
+        con.adopt_velocity_column(column);
+    }
+    if let Some(column) = geometry.forces {
+        con.adopt_force_column(column);
+    }
 
     let topo_empty = unsafe { rc_chemfiles_topology_empty(frame_c_handle(frame)) } != 0;
     let chfl_bonds = if topo_empty {
@@ -580,6 +643,9 @@ struct ImportedGeometry {
     masses: Vec<f64>,
     atoms: Vec<AtomDatum>,
     positions: FloatArray2,
+    /// Row-major `(n, 3)` columns in the order of `atoms`.
+    velocities: Option<Vec<f64>>,
+    forces: Option<Vec<f64>>,
     ids: Vec<u64>,
     sidecars: Option<(Vec<Value>, Vec<Value>)>,
     atom_props: Option<Vec<Value>>,
@@ -841,6 +907,8 @@ fn parallel_uniform(
         masses: vec![stored_mass],
         atoms,
         positions: FloatArray2::from_f64_row_major(n, 3, flat),
+        velocities: None,
+        forces: None,
         ids,
         sidecars: None,
         atom_props: None,
@@ -958,14 +1026,18 @@ fn parallel_mixed(
     if kinds.is_empty() {
         return Ok(None);
     }
-    Ok(Some(grouped_geometry(kinds, &sym_of, positions, None)))
+    Ok(Some(grouped_geometry(
+        kinds, &sym_of, positions, None, None,
+    )))
 }
 
+/// Groups the atoms by kind, in the order the kinds first occur.
 fn grouped_geometry(
     kinds: Vec<ImportedKind>,
     sym_of: &[u32],
     positions: &[[f64; 3]],
     velocities: Option<&[[f64; 3]]>,
+    forces: Option<&[[f64; 3]]>,
 ) -> ImportedGeometry {
     let n = positions.len();
     let mut counts = vec![0usize; kinds.len()];
@@ -985,56 +1057,29 @@ fn grouped_geometry(
         next[kind as usize] = slot + 1;
         chem_at[slot] = index;
     }
-    let mut flat = vec![0.0f64; n.saturating_mul(3)];
-    for (grouped, &chem) in chem_at.iter().enumerate() {
-        let row = positions[chem];
-        flat[grouped * 3..grouped * 3 + 3].copy_from_slice(&row);
-    }
-    if velocities.is_none() {
-        for (index, kind) in kinds.iter().enumerate() {
-            crate::types::bump_arc_str(&kind.symbol, counts[index]);
+    let grouped = |rows: &[[f64; 3]]| {
+        let mut flat = vec![0.0f64; n.saturating_mul(3)];
+        for (row, &chem) in flat.chunks_exact_mut(3).zip(&chem_at) {
+            row.copy_from_slice(&rows[chem]);
         }
+        flat
+    };
+    let flat = grouped(positions);
+    for (kind, &count) in kinds.iter().zip(&counts) {
+        crate::types::bump_arc_str(&kind.symbol, count);
     }
     let mut atoms = Vec::with_capacity(n);
     let mut ids = Vec::with_capacity(n);
-    for (grouped, &chem) in chem_at.iter().enumerate() {
-        let kind = sym_of[chem] as usize;
-        let symbol = if velocities.is_none() {
-            crate::types::share_arc_str(&kinds[kind].symbol)
-        } else {
-            Arc::clone(&kinds[kind].symbol)
-        };
-        let atom_id = chem as u64;
-        if let Some(vels) = velocities {
-            let row = positions[chem];
-            atoms.push(AtomDatum::with_sections(
-                symbol,
-                row[0],
-                row[1],
-                row[2],
-                [false, false, false],
-                atom_id,
-                Some(vels[chem]),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ));
-        } else {
-            let base = grouped * 3;
-            atoms.push(AtomDatum::coords(
-                symbol,
-                flat[base],
-                flat[base + 1],
-                flat[base + 2],
-                [false, false, false],
-                atom_id,
-            ));
-        }
-        ids.push(atom_id);
+    for (row, &chem) in flat.chunks_exact(3).zip(&chem_at) {
+        atoms.push(AtomDatum::coords(
+            crate::types::share_arc_str(&kinds[sym_of[chem] as usize].symbol),
+            row[0],
+            row[1],
+            row[2],
+            [false, false, false],
+            chem as u64,
+        ));
+        ids.push(chem as u64);
     }
     let masses = kinds.iter().map(|kind| kind.mass).collect();
     ImportedGeometry {
@@ -1043,6 +1088,8 @@ fn grouped_geometry(
         masses,
         atoms,
         positions: FloatArray2::from_f64_row_major(n, 3, flat),
+        velocities: velocities.map(grouped),
+        forces: forces.map(grouped),
         ids,
         sidecars: None,
         atom_props: None,
@@ -1137,14 +1184,41 @@ fn scan_uniform(
             masses,
             atoms,
             positions: positions_soa,
+            velocities: None,
+            forces: None,
             ids,
             sidecars: None,
             atom_props: None,
         }));
     }
     Ok(Some(grouped_geometry(
-        kinds, &sym_of, positions, velocities,
+        kinds, &sym_of, positions, velocities, None,
     )))
+}
+
+/// Moves the forces out of the property bags of all atoms.
+///
+/// An extended XYZ file has them in a column `forces` (ASE) or `force` (QUIP).
+/// A CON section holds a row for every atom, so forces of some atoms only, or
+/// with a number that is not finite, stay in the bags.
+fn take_forces(bags: &mut [BTreeMap<String, Value>]) -> Option<Vec<[f64; 3]>> {
+    fn row(value: &Value) -> Option<[f64; 3]> {
+        match value.as_array()?.as_slice() {
+            [x, y, z] => Some([x.as_f64()?, y.as_f64()?, z.as_f64()?]),
+            _ => None,
+        }
+    }
+    if bags.is_empty() {
+        return None;
+    }
+    let (name, rows) = ["forces", "force"].into_iter().find_map(|name| {
+        let rows = bags.iter().map(|bag| row(bag.get(name)?));
+        Some((name, rows.collect::<Option<Vec<_>>>()?))
+    })?;
+    for bag in bags {
+        bag.remove(name);
+    }
+    Some(rows)
 }
 
 fn import_geometry(
@@ -1223,74 +1297,10 @@ fn import_geometry(
         sym_of.push(kind as u32);
     }
 
-    let n_kinds = kinds.len();
-    let mut counts = vec![0usize; n_kinds];
-    for &kind in &sym_of {
-        counts[kind as usize] += 1;
-    }
-    let mut cursor = Vec::with_capacity(n_kinds);
-    let mut start = 0usize;
-    for &count in &counts {
-        cursor.push(start);
-        start += count;
-    }
-    let mut place = vec![0usize; n];
-    let mut chem_at = vec![0usize; n];
-    let mut next = cursor;
-    for (index, &kind) in sym_of.iter().enumerate() {
-        let slot = next[kind as usize];
-        next[kind as usize] = slot + 1;
-        place[index] = slot;
-        chem_at[slot] = index;
-    }
+    let forces = take_forces(&mut props);
+    let mut geometry = grouped_geometry(kinds, &sym_of, positions, velocities, forces.as_deref());
 
-    let mut flat = vec![0.0f64; n.saturating_mul(3)];
-    for (index, row) in positions.iter().enumerate() {
-        let slot = place[index] * 3;
-        flat[slot..slot + 3].copy_from_slice(row);
-    }
-    let mut atoms = Vec::with_capacity(n);
-    let mut ids = Vec::with_capacity(n);
-    for (grouped, &chem) in chem_at.iter().enumerate() {
-        let kind = sym_of[chem] as usize;
-        let symbol = Arc::clone(&kinds[kind].symbol);
-        let atom_id = chem as u64;
-        if let Some(vels) = velocities {
-            let row = positions[chem];
-            atoms.push(AtomDatum::with_sections(
-                symbol,
-                row[0],
-                row[1],
-                row[2],
-                [false, false, false],
-                atom_id,
-                Some(vels[chem]),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ));
-        } else {
-            let base = grouped * 3;
-            atoms.push(AtomDatum::coords(
-                symbol,
-                flat[base],
-                flat[base + 1],
-                flat[base + 2],
-                [false, false, false],
-                atom_id,
-            ));
-        }
-        ids.push(atom_id);
-    }
-    let positions_soa = FloatArray2::from_f64_row_major(n, 3, flat);
-
-    let sidecars = if extras.is_empty() {
-        None
-    } else {
+    if !extras.is_empty() {
         let mut names = Vec::with_capacity(n);
         let mut types = Vec::with_capacity(n);
         let mut extra_at = vec![None; n];
@@ -1298,7 +1308,7 @@ fn import_geometry(
             extra_at[index] = Some((display, atomic_type));
         }
         for index in 0..n {
-            let kind = &kinds[sym_of[index] as usize];
+            let kind = &geometry.kinds[sym_of[index] as usize];
             let symbol = kind.symbol.as_ref().to_string();
             if let Some((display, atomic_type)) = extra_at[index].take() {
                 names.push(Value::String(display));
@@ -1308,29 +1318,17 @@ fn import_geometry(
                 types.push(Value::String(symbol));
             }
         }
-        Some((names, types))
-    };
-    let atom_props = if any_props {
-        Some(
+        geometry.sidecars = Some((names, types));
+    }
+    if props.iter().any(|bag| !bag.is_empty()) {
+        geometry.atom_props = Some(
             props
                 .into_iter()
                 .map(|bag| Value::Object(bag.into_iter().collect()))
                 .collect(),
-        )
-    } else {
-        None
-    };
-    let masses = kinds.iter().map(|kind| kind.mass).collect();
-    Ok(ImportedGeometry {
-        kinds,
-        counts,
-        masses,
-        atoms,
-        positions: positions_soa,
-        ids,
-        sidecars,
-        atom_props,
-    })
+        );
+    }
+    Ok(geometry)
 }
 
 /// Open a trajectory with chemfiles and convert every step to [`ConFrame`].
@@ -2237,6 +2235,429 @@ Cu 0.00000000 0.00000000 0.00000000
         assert!((boxl[2] - 3.0).abs() < 1e-6, "{boxl:?}");
         for angle in frames[0].header.angles {
             assert!((angle - 90.0).abs() < 1e-6, "{angle}");
+        }
+    }
+
+    /// A triclinic cell that is open along `c`. `Lattice` holds the vectors
+    /// a, b and c one after the other, and no number of it repeats at the
+    /// mirrored place. Every number is exact in binary.
+    const TRICLINIC_XYZ: &str = "\
+3
+Lattice=\"8.0 0.0 0.0 1.5 7.0 0.0 -0.75 2.25 9.0\" Properties=species:S:1:pos:R:3:forces:R:3 pbc=\"T T F\" energy=-12.625 time=0.5
+O 0.25 0.5 0.75 0.125 -0.25 0.5
+H 1.25 0.5 0.75 -1.0 0.0625 2.0
+O 3.0 2.0 1.0 0.875 0.1875 -2.5
+";
+    const TRICLINIC_ROWS: [[f64; 3]; 3] = [[8.0, 0.0, 0.0], [1.5, 7.0, 0.0], [-0.75, 2.25, 9.0]];
+
+    /// The same atoms without a cell.
+    const MOLECULE_XYZ: &str = "\
+3
+Properties=species:S:1:pos:R:3:forces:R:3 pbc=\"F F F\" energy=-12.625 time=0.5
+O 0.25 0.5 0.75 0.125 -0.25 0.5
+H 1.25 0.5 0.75 -1.0 0.0625 2.0
+O 3.0 2.0 1.0 0.875 0.1875 -2.5
+";
+
+    fn one_frame(text: &str) -> ConFrame {
+        let mut frames = con_frames_from_memory(text, "XYZ").expect("extended XYZ");
+        assert_eq!(frames.len(), 1);
+        frames.remove(0)
+    }
+
+    /// One atom under the extended-XYZ comment line `keys`.
+    fn one_atom(keys: &str) -> ConFrame {
+        one_frame(&format!(
+            "1\n{keys} Properties=species:S:1:pos:R:3\nCu 0.5 0.25 0.125\n"
+        ))
+    }
+
+    fn extra<'a>(con: &'a ConFrame, name: &str) -> Option<&'a Value> {
+        con.header
+            .metadata
+            .get(&format!("{CHEMFILES_EXTRA_PREFIX}{name}"))
+    }
+
+    /// The frame after one write and read as CON text.
+    fn through_con_text(con: &ConFrame) -> ConFrame {
+        let bytes = crate::writer::write_frames_to_vec(std::slice::from_ref(con)).expect("write");
+        let text = String::from_utf8(bytes).expect("utf8");
+        let mut frames = crate::iterators::frames_from_text(&text, None).expect("read back");
+        assert_eq!(frames.len(), 1);
+        frames.remove(0)
+    }
+
+    #[test]
+    fn a_triclinic_cell_keeps_its_vectors_as_rows() {
+        let turned_rows = [[6.0, 2.0, 0.5], [-1.5, 7.0, 0.25], [0.75, -2.25, 9.0]];
+        let turned = one_atom("Lattice=\"6.0 2.0 0.5 -1.5 7.0 0.25 0.75 -2.25 9.0\"");
+        for (con, rows) in [
+            (one_frame(TRICLINIC_XYZ), TRICLINIC_ROWS),
+            (turned, turned_rows),
+        ] {
+            assert_eq!(con.header.lattice_vectors(), Some(rows));
+            assert_eq!(con.header.cell_matrix(), rows);
+            // CON-cell.2: lines 3-4 describe the same cell.
+            let (lengths, angles) = crate::types::lengths_and_angles(rows);
+            for axis in 0..3 {
+                assert!((con.header.boxl[axis] - lengths[axis]).abs() < 1e-12);
+                assert!((con.header.angles[axis] - angles[axis]).abs() < 1e-12);
+            }
+            assert_eq!(
+                through_con_text(&con).header.lattice_vectors(),
+                Some(rows),
+                "through CON text"
+            );
+        }
+        assert_eq!(one_frame(MOLECULE_XYZ).header.lattice_vectors(), None);
+    }
+
+    #[test]
+    fn periodicity_is_one_flag_per_axis() {
+        const BULK: &str = "Lattice=\"8.0 0.0 0.0 1.5 7.0 0.0 -0.75 2.25 9.0\"";
+        const SLAB: &str = "Lattice=\"8.0 0.0 0.0 0.0 7.0 0.0 0.0 0.0 0.0\"";
+        const WIRE: &str = "Lattice=\"0.0 0.0 0.0 0.0 7.0 0.0 0.0 0.0 0.0\"";
+        let none = [false; 3];
+        let all = [true; 3];
+        for (keys, expected) in [
+            (BULK.to_string(), all),
+            (format!("{BULK} pbc=\"T T F\""), [true, true, false]),
+            (format!("{BULK} pbc=\"F T T\""), [false, true, true]),
+            (
+                format!("{BULK} pbc=\"False True False\""),
+                [false, true, false],
+            ),
+            (format!("{BULK} pbc=[T,F,T]"), [true, false, true]),
+            (format!("{BULK} pbc=\"F F F\""), none),
+            (format!("{BULK} pbc=F"), none),
+            (format!("{BULK} pbc=T"), all),
+            (format!("{BULK} pbc"), all),
+            (SLAB.to_string(), [true, true, false]),
+            (format!("{SLAB} pbc=\"F T F\""), [false, true, false]),
+            (WIRE.to_string(), [false, true, false]),
+            (String::new(), none),
+            ("pbc=\"F F F\"".to_string(), none),
+        ] {
+            let con = one_atom(&keys);
+            assert_eq!(con.header.pbc(), Some(expected), "{keys}");
+            assert_eq!(extra(&con, "pbc"), None, "{keys}");
+        }
+        assert_eq!(
+            one_frame(TRICLINIC_XYZ).header.pbc(),
+            Some([true, true, false])
+        );
+        assert_eq!(one_frame(MOLECULE_XYZ).header.pbc(), Some(none));
+    }
+
+    /// A `pbc` that the cell contradicts, or that is not made of logicals, is
+    /// kept as it came. The flags then follow the cell.
+    #[test]
+    fn a_pbc_text_that_cannot_be_applied_is_kept() {
+        const SLAB: &str = "Lattice=\"8 0 0 0 7 0 0 0 0\"";
+        const BULK: &str = "Lattice=\"8 0 0 0 7 0 0 0 9\"";
+        for (lattice, text, expected) in [
+            (SLAB, "T T T", [true, true, false]),
+            (SLAB, "F T T", [false, true, false]),
+            ("", "T T T", [false; 3]),
+            (BULK, "slab", [true; 3]),
+            (BULK, "T F", [true; 3]),
+            (BULK, "2", [true; 3]),
+            (BULK, "", [true; 3]),
+        ] {
+            let con = one_atom(&format!("{lattice} pbc=\"{text}\""));
+            assert_eq!(con.header.pbc(), Some(expected), "{lattice} {text}");
+            assert_eq!(extra(&con, "pbc"), Some(&json!(text)), "{lattice} {text}");
+        }
+    }
+
+    /// The angles at a vector of length zero are right angles, and the CON
+    /// text of the frame gives the same cell back.
+    #[test]
+    fn a_cell_with_a_missing_vector_imports_and_survives_con_text() {
+        for (keys, rows) in [
+            (
+                "Lattice=\"8.0 0.0 0.0 0.0 7.0 0.0 0.0 0.0 0.0\"",
+                [[8.0, 0.0, 0.0], [0.0, 7.0, 0.0], [0.0; 3]],
+            ),
+            (
+                "Lattice=\"8.0 0.0 0.0 1.5 7.0 0.0 0.0 0.0 0.0\"",
+                [[8.0, 0.0, 0.0], [1.5, 7.0, 0.0], [0.0; 3]],
+            ),
+            (
+                "Lattice=\"0.0 0.0 0.0 1.5 7.0 0.0 0.0 2.0 9.0\"",
+                [[0.0; 3], [1.5, 7.0, 0.0], [0.0, 2.0, 9.0]],
+            ),
+        ] {
+            let con = one_atom(keys);
+            let periodic = rows.map(|row| row != [0.0; 3]);
+            assert_eq!(con.header.lattice_vectors(), Some(rows), "{keys}");
+            assert_eq!(con.header.pbc(), Some(periodic), "{keys}");
+            for (axis, angle) in con.header.angles.iter().enumerate() {
+                if !(periodic[(axis + 1) % 3] && periodic[(axis + 2) % 3]) {
+                    assert_eq!(*angle, 90.0, "{keys} angle {axis}");
+                }
+            }
+            let back = through_con_text(&con);
+            assert_eq!(back.header.lattice_vectors(), Some(rows), "{keys}");
+            assert_eq!(back.header.pbc(), Some(periodic), "{keys}");
+            for (read, imported) in [
+                (back.header.boxl, con.header.boxl),
+                (back.header.angles, con.header.angles),
+            ] {
+                for axis in 0..3 {
+                    assert!((read[axis] - imported[axis]).abs() < 1e-12, "{keys}");
+                }
+            }
+        }
+    }
+
+    /// Every value of an extended-XYZ comment line reaches the import as text.
+    #[test]
+    fn numbers_and_logicals_in_an_extended_xyz_comment_are_typed() {
+        for text in [TRICLINIC_XYZ, MOLECULE_XYZ] {
+            let con = one_frame(text);
+            assert_eq!(con.header.energy(), Some(-12.625));
+            assert_eq!(con.header.time(), Some(0.5));
+            assert_eq!(extra(&con, "energy"), None);
+            assert_eq!(extra(&con, "time"), None);
+            let back = through_con_text(&con);
+            assert_eq!(back.header.energy(), Some(-12.625));
+        }
+        let con = one_atom("fmax=1.5e-2 frame=12 converged=T neb_bead=3 generator=relaxer");
+        assert_eq!(con.header.metadata.get(meta::FMAX), Some(&json!(0.015)));
+        assert_eq!(con.header.frame_index(), Some(12));
+        assert_eq!(con.header.metadata.get(meta::CONVERGED), Some(&json!(true)));
+        assert_eq!(con.header.neb_bead(), Some(3));
+        assert_eq!(
+            con.header.metadata.get(meta::GENERATOR),
+            Some(&json!("relaxer"))
+        );
+    }
+
+    /// A reserved key of a number holds a finite number (CON line 2, clause
+    /// 19), so any other text stays an extra.
+    #[test]
+    fn text_that_is_not_the_reserved_type_stays_an_extra() {
+        let con = one_atom("energy=unknown time=nan fmax=inf frame=-2 bead=1.5 converged=maybe");
+        for (name, text, key) in [
+            ("energy", "unknown", meta::ENERGY),
+            ("time", "nan", meta::TIME),
+            ("fmax", "inf", meta::FMAX),
+            ("bead", "1.5", meta::NEB_BEAD),
+            ("converged", "maybe", meta::CONVERGED),
+        ] {
+            assert_eq!(extra(&con, name), Some(&json!(text)), "{name}");
+            assert!(!con.header.metadata.contains_key(key), "{key}");
+        }
+        assert_eq!(extra(&con, "frame"), Some(&json!("-2")));
+        // The step of the trajectory, as for a file without the key.
+        assert_eq!(con.header.frame_index(), Some(0));
+        through_con_text(&con);
+    }
+
+    /// Two names of one key do not overwrite each other, in either order.
+    #[test]
+    fn a_key_keeps_its_own_name_before_an_alias() {
+        for keys in [
+            "energy=-1.5 total_energy=-2.5 potential_energy=-3.5",
+            "potential_energy=-3.5 total_energy=-2.5 energy=-1.5",
+        ] {
+            let con = one_atom(keys);
+            assert_eq!(con.header.energy(), Some(-1.5), "{keys}");
+            assert_eq!(extra(&con, "energy"), None, "{keys}");
+            assert_eq!(extra(&con, "total_energy"), Some(&json!("-2.5")), "{keys}");
+            assert_eq!(
+                extra(&con, "potential_energy"),
+                Some(&json!("-3.5")),
+                "{keys}"
+            );
+        }
+        let con = one_atom("total_energy=-2.5");
+        assert_eq!(con.header.energy(), Some(-2.5));
+        assert_eq!(extra(&con, "total_energy"), None);
+    }
+
+    /// Forces by atom id, which is the chemfiles index of the atom.
+    fn forces_by_id(con: &ConFrame) -> Vec<Option<[f64; 3]>> {
+        let mut forces = vec![None; con.atom_data.len()];
+        for atom in &con.atom_data {
+            forces[atom.atom_id as usize] = atom.force();
+        }
+        forces
+    }
+
+    const XYZ_FORCES: [Option<[f64; 3]>; 3] = [
+        Some([0.125, -0.25, 0.5]),
+        Some([-1.0, 0.0625, 2.0]),
+        Some([0.875, 0.1875, -2.5]),
+    ];
+
+    /// The forces that chemfiles itself reads from `text`.
+    fn chemfiles_forces(text: &str) -> Vec<Option<[f64; 3]>> {
+        let mut reader =
+            chemfiles::MemoryTrajectoryReader::new(text.as_bytes(), "XYZ").expect("open");
+        let mut frame = Frame::new();
+        reader.read(&mut frame).expect("read");
+        (0..frame.size())
+            .map(|index| match frame.atom(index).get("forces") {
+                Some(Property::Vector3D(force)) => Some(force),
+                other => panic!("atom {index}: {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn extended_xyz_forces_become_the_forces_section() {
+        for text in [TRICLINIC_XYZ, MOLECULE_XYZ] {
+            // chemfiles adds the decimals of a number one by one, so `0.875`
+            // arrives as 0.8750000000000001. Each decimal costs a division
+            // and an addition, and each of them rounds by at most half an
+            // epsilon. The file has four decimals at most.
+            let forces = chemfiles_forces(text);
+            assert_eq!(forces.len(), XYZ_FORCES.len());
+            for (read, written) in forces.iter().zip(XYZ_FORCES) {
+                for (read, written) in read.unwrap().into_iter().zip(written.unwrap()) {
+                    assert!(
+                        (read - written).abs() <= 4.0 * f64::EPSILON * written.abs(),
+                        "{read} {written}"
+                    );
+                }
+            }
+
+            let con = one_frame(text);
+            assert!(con.has_forces());
+            assert!(!con.has_velocities());
+            // O and H alternate in the file, so the grouped order differs.
+            let ids: Vec<u64> = con.atom_data.iter().map(|atom| atom.atom_id).collect();
+            assert_eq!(ids, [0, 2, 1]);
+            assert_eq!(forces_by_id(&con), forces);
+            assert_eq!(con.forces.nrows(), 3);
+            assert_eq!(Some(con.forces.as_f64_row(1)), forces[2]);
+            assert!(!con.header.metadata.contains_key(CHEMFILES_ATOM_PROPS_KEY));
+            let back = through_con_text(&con);
+            assert_eq!(forces_by_id(&back), forces);
+        }
+    }
+
+    #[test]
+    fn forces_and_velocities_are_both_kept() {
+        let mut frame = Frame::new();
+        frame.add_velocities();
+        for (index, symbol) in ["O", "H", "O"].into_iter().enumerate() {
+            let mut atom = Atom::new(symbol);
+            atom.set("forces", XYZ_FORCES[index].unwrap());
+            atom.set("tag", index as f64);
+            let speed = 0.5 * index as f64;
+            frame.add_atom(&atom, [index as f64, 0.0, 0.0], Some([speed, -speed, 1.0]));
+        }
+        let con = con_frame_from_chemfiles(&frame).expect("convert");
+        for con in [&con, &through_con_text(&con)] {
+            assert!(con.has_velocities());
+            assert_eq!(forces_by_id(con), XYZ_FORCES);
+            assert_eq!([con.velocities.nrows(), con.forces.nrows()], [3, 3]);
+            for (row, atom) in con.atom_data.iter().enumerate() {
+                let speed = 0.5 * atom.atom_id as f64;
+                assert_eq!(atom.velocity(), Some([speed, -speed, 1.0]));
+                assert_eq!(con.velocities.as_f64_row(row), [speed, -speed, 1.0]);
+                assert_eq!(Some(con.forces.as_f64_row(row)), atom.force());
+            }
+        }
+        // The other property stays in the bag, by chemfiles index.
+        assert_eq!(
+            con.header.metadata.get(CHEMFILES_ATOM_PROPS_KEY),
+            Some(&json!([{"tag": 0.0}, {"tag": 1.0}, {"tag": 2.0}]))
+        );
+    }
+
+    /// Without forces and other properties the atoms come from the fast scan.
+    #[test]
+    fn imported_velocities_fill_their_column() {
+        let mut frame = Frame::new();
+        frame.add_velocities();
+        for (index, symbol) in ["O", "H", "O"].into_iter().enumerate() {
+            let speed = 0.5 * index as f64;
+            let velocity = Some([speed, -speed, 1.0]);
+            frame.add_atom(&Atom::new(symbol), [index as f64, 0.0, 0.0], velocity);
+        }
+        let con = con_frame_from_chemfiles(&frame).expect("convert");
+        assert!(!con.has_forces());
+        assert_eq!([con.velocities.nrows(), con.forces.nrows()], [3, 0]);
+        let ids: Vec<u64> = con.atom_data.iter().map(|atom| atom.atom_id).collect();
+        assert_eq!(ids, [0, 2, 1]);
+        for (row, atom) in con.atom_data.iter().enumerate() {
+            let speed = 0.5 * atom.atom_id as f64;
+            assert_eq!(atom.velocity(), Some([speed, -speed, 1.0]));
+            assert_eq!(con.velocities.as_f64_row(row), [speed, -speed, 1.0]);
+        }
+    }
+
+    /// CON has no gap inside a section, so forces of some atoms only stay
+    /// per-atom properties.
+    #[test]
+    fn forces_of_some_atoms_stay_in_the_property_bag() {
+        let mut frame = Frame::new();
+        let mut first = Atom::new("Cu");
+        first.set("forces", [1.0, 2.0, 3.0]);
+        frame.add_atom(&first, [0.0; 3], None);
+        frame.add_atom(&Atom::new("Cu"), [1.0, 0.0, 0.0], None);
+        let con = con_frame_from_chemfiles(&frame).expect("convert");
+        assert!(!con.has_forces());
+        assert_eq!(
+            con.header.metadata.get(CHEMFILES_ATOM_PROPS_KEY),
+            Some(&json!([{"forces": [1.0, 2.0, 3.0]}, {}]))
+        );
+    }
+
+    /// Out through the extended-XYZ writer and in again.
+    ///
+    /// The writer prints ten decimals, so a number moves by at most half a
+    /// unit in the tenth, 5e-11, plus the rounding of its binary64.
+    #[test]
+    fn an_exported_extended_xyz_reads_back_as_the_same_frame() {
+        let third = 1.0 / 3.0;
+        let uneven = format!(
+            "2\nLattice=\"{a} {third} 0.1 -1.7 6.9 {third} 0.7 -2.1 {c}\" \
+             Properties=species:S:1:pos:R:3:forces:R:3 pbc=\"F T T\" energy={e}\n\
+             Cu {third} 0.1 0.2 {third} -0.7 0.3\nH 1.1 2.2 {c} -0.1 1e-7 {a}\n",
+            a = 20.0 * third,
+            c = 9.0 + third,
+            e = -1234.0 - third,
+        );
+        for text in [TRICLINIC_XYZ, MOLECULE_XYZ, uneven.as_str()] {
+            let con = one_frame(text);
+            let mut bytes = Vec::new();
+            crate::export_xyz::write_frame_extxyz(&mut bytes, &con, "energy").expect("export");
+            let back = one_frame(std::str::from_utf8(&bytes).expect("utf8"));
+            let near = |left: f64, right: f64| {
+                assert!((left - right).abs() <= 5.1e-11, "{left} {right}\n{text}");
+            };
+
+            assert_eq!(back.header.pbc(), con.header.pbc());
+            near(back.header.energy().unwrap(), con.header.energy().unwrap());
+            match (back.header.lattice_vectors(), con.header.lattice_vectors()) {
+                (Some(left), Some(right)) => {
+                    for (left, right) in left.iter().flatten().zip(right.iter().flatten()) {
+                        near(*left, *right);
+                    }
+                }
+                (left, right) => assert_eq!(left, right),
+            }
+            assert_eq!(back.atom_data.len(), con.atom_data.len());
+            for index in 0..con.atom_data.len() {
+                assert_eq!(back.atom_data[index].symbol, con.atom_data[index].symbol);
+                let pairs = [
+                    (back.xyz_at(index), con.xyz_at(index)),
+                    (
+                        back.atom_data[index].force().expect("force"),
+                        con.atom_data[index].force().expect("force"),
+                    ),
+                ];
+                for (left, right) in pairs {
+                    for axis in 0..3 {
+                        near(left[axis], right[axis]);
+                    }
+                }
+            }
         }
     }
 

@@ -7682,24 +7682,21 @@ fn pyconframe_from_ase(py: Python<'_>, ase_atoms: &Bound<'_, PyAny>) -> PyResult
         .call_method0("tolist")?
         .extract()?;
 
-    // Lines 3-4 are lengths and angles. `lengths_and_angles` has no
-    // angle for a zero-length edge and returns a non-finite value. The
-    // writer rebuilds those lines from `lattice_vectors`, so a zero
-    // matrix would be written as a non-finite angle and rejected on read.
-    // A zero edge keeps its length and takes a right angle, and that
-    // matrix stays out of the metadata. Periodic flags still come from
-    // the Atoms object, so a cell that was never set stays non-periodic.
+    // Lines 3-4 are lengths and angles. A zero edge keeps its length and
+    // takes a right angle, and that matrix stays out of the metadata.
+    // Periodic flags still come from the Atoms object, so a cell that was
+    // never set stays non-periodic.
     let cell_obj = ase_atoms.call_method0("get_cell")?;
     let cell_matrix = cell_obj.call_method0("tolist")?;
     let rows: [[f64; 3]; 3] = cell_matrix
         .extract()
         .map_err(|_| PyValueError::new_err("ASE cell must be a 3x3 matrix of finite numbers"))?;
     crate::types::check_lattice_finite(&rows).map_err(|err| cell_err_to_py(py, &err))?;
-    let (lengths, raw_angles) = crate::types::lengths_and_angles(rows);
-    crate::types::check_cell_finite(&lengths, "cell", &[90.0; 3], "angles")
+    let (lengths, angles) = crate::types::lengths_and_angles(rows);
+    crate::types::check_cell_finite(&lengths, "cell", &angles, "angles")
         .map_err(|err| cell_err_to_py(py, &err))?;
-    let angles_defined = raw_angles.iter().all(|angle| angle.is_finite());
-    let (cell, angles) = if angles_defined {
+    let has_every_vector = lengths.iter().all(|&length| length > 0.0);
+    let (cell, angles) = if has_every_vector {
         let cellpar: Vec<f64> = cell_obj
             .call_method0("cellpar")?
             .call_method0("tolist")?
@@ -7710,29 +7707,10 @@ fn pyconframe_from_ase(py: Python<'_>, ase_atoms: &Bound<'_, PyAny>) -> PyResult
                 [cellpar[3], cellpar[4], cellpar[5]],
             )
         } else {
-            (lengths, raw_angles)
+            (lengths, angles)
         }
     } else {
-        (
-            lengths,
-            [
-                if raw_angles[0].is_finite() {
-                    raw_angles[0]
-                } else {
-                    90.0
-                },
-                if raw_angles[1].is_finite() {
-                    raw_angles[1]
-                } else {
-                    90.0
-                },
-                if raw_angles[2].is_finite() {
-                    raw_angles[2]
-                } else {
-                    90.0
-                },
-            ],
-        )
+        (lengths, angles)
     };
     let pbc = ase_pbc(ase_atoms)?;
 
@@ -7884,7 +7862,7 @@ fn pyconframe_from_ase(py: Python<'_>, ase_atoms: &Bound<'_, PyAny>) -> PyResult
 
     let metadata = PyDict::new(py);
     metadata.set_item(meta::PBC, pbc.to_vec())?;
-    if angles_defined {
+    if has_every_vector {
         metadata.set_item(meta::LATTICE_VECTORS, cell_matrix)?;
     }
     metadata.set_item(

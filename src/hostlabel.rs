@@ -65,7 +65,7 @@ mod tests {
     fn cpu_model_is_not_a_hostname_token() {
         let cpu = cpu_model();
         assert!(!cpu.is_empty());
-        match fs::read_to_string("/etc/hostname") {
+        match fs::read_to_string("/proc/sys/kernel/hostname") {
             Ok(text) => {
                 let node = text.trim();
                 if !node.is_empty() {
@@ -73,7 +73,7 @@ mod tests {
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => panic!("reading /etc/hostname failed: {err}"),
+            Err(err) => panic!("reading the node name failed: {err}"),
         }
     }
 }

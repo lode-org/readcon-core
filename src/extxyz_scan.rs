@@ -221,11 +221,17 @@ fn property_columns(properties: &[u8]) -> Result<Vec<ColumnSpec>, String> {
     Ok(columns)
 }
 
-fn logical_value(token: &[u8]) -> f64 {
+/// A logical of the extended XYZ format, `None` for any other token.
+pub(crate) fn logical(token: &[u8]) -> Option<bool> {
     match token {
-        b"T" | b"t" | b"1" | b"true" | b"True" | b"TRUE" => 1.0,
-        _ => 0.0,
+        b"T" | b"t" | b"1" | b"true" | b"True" | b"TRUE" => Some(true),
+        b"F" | b"f" | b"0" | b"false" | b"False" | b"FALSE" => Some(false),
+        _ => None,
     }
+}
+
+fn logical_value(token: &[u8]) -> f64 {
+    f64::from(logical(token) == Some(true))
 }
 
 /// The six cell parameters of the nine `Lattice` numbers of frame `frame`.

@@ -57,9 +57,9 @@ pub fn pre_grouping_indices(ids: &[u64]) -> Vec<usize> {
 pub mod meta {
     /// Required JSON key carrying the spec version (unsigned integer).
     pub const CON_SPEC_VERSION: &str = "con_spec_version";
-    /// Minor of a known major. Absent or 0 means minor 0 (CON-line2.10).
+    /// Minor of a known major. Absent or 0 means minor 0 (CON line 2, clause 10).
     pub const CON_SPEC_MINOR: &str = "con_spec_minor";
-    /// Patch of a known major.minor. Absent or 0 means patch 0 (CON-line2.15).
+    /// Patch of a known major.minor. Absent or 0 means patch 0 (CON line 2, clause 15).
     pub const CON_SPEC_PATCH: &str = "con_spec_patch";
     /// When true, column-5 ids name the same atoms in every frame (CON-id.11).
     pub const IDS_PERSISTENT: &str = "ids_persistent";
@@ -247,7 +247,7 @@ impl PartialEq for PreboxHeader {
 /// edit rather than for every frame.
 ///
 /// A stored `con_spec_minor` above `u64` is not a value a reader accepts
-/// (CON-line2.22). Generic `serde::Serialize` still emits those stored digits
+/// (CON line 2, clause 22). Generic `serde::Serialize` still emits those stored digits
 /// as an unquoted integer through `u128::MAX`, and errors past that, because
 /// `serde_json` is built without `arbitrary_precision`.
 #[derive(Debug, Clone)]
@@ -389,7 +389,7 @@ impl FrameMeta {
     /// Sets `con_spec_minor` from a decimal integer string that fits in `u64`.
     ///
     /// An integer literal above `u64` is the same error the reader returns
-    /// (CON-line2.22). A token `serde_json` rejects keeps that error.
+    /// (CON line 2, clause 22). A token `serde_json` rejects keeps that error.
     pub fn set_con_spec_minor_str(&mut self, digits: &str) -> Result<(), ParseError> {
         if !crate::parser::is_nonneg_decimal_int(digits) {
             return Err(ParseError::InvalidMetadataJson(
@@ -607,7 +607,7 @@ impl<'a> IntoIterator for &'a FrameMeta {
 
 /// `u64::MAX`, stored when a `con_spec_minor` integer does not fit in `u64`.
 ///
-/// A reader rejects that integer (CON-line2.22). [`FrameMeta::spec_minor`]
+/// A reader rejects that integer (CON line 2, clause 22). [`FrameMeta::spec_minor`]
 /// returns this value for a minor that was stored anyway, and
 /// [`FrameMeta::spec_minor_str`] keeps the exact digits.
 pub const SATURATED_SPEC_MINOR: u64 = u64::MAX;
@@ -622,7 +622,7 @@ fn extract_minor_from_value(value: &serde_json::Value) -> (u64, Option<Box<str>>
 
 /// In-range top-level `con_spec_minor`, the first one when it is repeated.
 ///
-/// CON-line2.10 says a missing minor is 0. A nested object, an array
+/// Clause 10 of CON line 2 says a missing minor is 0. A nested object, an array
 /// element, or a dotted name is not that field, so the minor stays
 /// missing. The bytes skipped around the key are ASCII whitespace, the
 /// set the fast path skips. `1.5` yields 1, and a token that does not
@@ -2790,6 +2790,9 @@ impl AtomDatum {
 /// Lengths `|a| |b| |c|` and angles `alpha beta gamma` in degrees.
 /// `alpha` is the angle between b and c, `beta` between a and c,
 /// `gamma` between a and b (CON-cell, D12).
+///
+/// A vector of length zero has no direction. The angles at it are 90, so
+/// lines 3-4 are finite for a cell that is open along an axis.
 pub fn lengths_and_angles(vecs: [[f64; 3]; 3]) -> ([f64; 3], [f64; 3]) {
     fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
         a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -2798,12 +2801,11 @@ pub fn lengths_and_angles(vecs: [[f64; 3]; 3]) -> ([f64; 3], [f64; 3]) {
         dot(v, v).sqrt()
     }
     fn angle_deg(a: [f64; 3], b: [f64; 3]) -> f64 {
-        let la = len(a);
-        let lb = len(b);
-        if la == 0.0 || lb == 0.0 {
-            return f64::NAN;
+        let norm = len(a) * len(b);
+        if norm == 0.0 {
+            return 90.0;
         }
-        let cosine = (dot(a, b) / (la * lb)).clamp(-1.0, 1.0);
+        let cosine = (dot(a, b) / norm).clamp(-1.0, 1.0);
         cosine.acos().to_degrees()
     }
     let a = vecs[0];
@@ -3888,65 +3890,63 @@ impl ConFrame {
         Ok(Some(self.atom_energies.as_dlpack(device)?))
     }
 
+    /// Whether a section column of `rows` rows has one for every atom.
+    ///
+    /// A caller that holds the coordinates itself takes `positions` out of the
+    /// frame, so the count of atoms answers as well as the coordinate column.
+    fn covers(&self, rows: usize) -> bool {
+        rows > 0 && (rows == self.positions.nrows() || rows == self.atom_data.len())
+    }
+
     /// Returns `true` if any atom in this frame has velocity data.
     ///
     /// A velocity column with one row per atom answers on its own. A value
     /// stored on an atom after the first counts as well.
     pub fn has_velocities(&self) -> bool {
-        let n = self.positions.nrows();
-        self.velocities.nrows() == n && n > 0 || self.section_flags()[0]
+        self.covers(self.velocities.nrows()) || self.section_flags()[0]
     }
 
     /// Returns `true` if any atom in this frame has force data.
     pub fn has_forces(&self) -> bool {
-        let n = self.positions.nrows();
-        self.forces.nrows() == n && n > 0 || self.section_flags()[1]
+        self.covers(self.forces.nrows()) || self.section_flags()[1]
     }
 
     /// Returns `true` if any atom in this frame carries a per-atom charge.
     pub fn has_charges(&self) -> bool {
-        let n = self.positions.nrows();
-        self.charges.len() == n && n > 0 || self.section_flags()[3]
+        self.covers(self.charges.len()) || self.section_flags()[3]
     }
 
     pub fn has_spins(&self) -> bool {
-        let n = self.positions.nrows();
-        self.spins.len() == n && n > 0 || self.section_flags()[4]
+        self.covers(self.spins.len()) || self.section_flags()[4]
     }
 
     pub fn has_magmoms(&self) -> bool {
-        let n = self.positions.nrows();
-        self.magmoms.nrows() == n && n > 0 || self.section_flags()[5]
+        self.covers(self.magmoms.nrows()) || self.section_flags()[5]
     }
 
     pub fn has_displacements(&self) -> bool {
-        let n = self.positions.nrows();
-        self.displacements.nrows() == n && n > 0 || self.section_flags()[6]
+        self.covers(self.displacements.nrows()) || self.section_flags()[6]
     }
 
     pub fn has_spreads(&self) -> bool {
-        let n = self.positions.nrows();
-        self.spreads.nrows() == n && n > 0 || self.section_flags()[7]
+        self.covers(self.spreads.nrows()) || self.section_flags()[7]
     }
 
     pub fn has_energies(&self) -> bool {
-        let n = self.positions.nrows();
-        self.atom_energies.len() == n && n > 0 || self.section_flags()[2]
+        self.covers(self.atom_energies.len()) || self.section_flags()[2]
     }
 
     /// Column sections with one row per atom. No atom is read.
     pub(crate) fn covered_sections(&self) -> [bool; 8] {
-        let n = self.positions.nrows();
-        let covers = |rows: usize| rows == n && n > 0;
         [
-            covers(self.velocities.nrows()),
-            covers(self.forces.nrows()),
-            covers(self.atom_energies.len()),
-            covers(self.charges.len()),
-            covers(self.spins.len()),
-            covers(self.magmoms.nrows()),
-            covers(self.displacements.nrows()),
-            covers(self.spreads.nrows()),
+            self.covers(self.velocities.nrows()),
+            self.covers(self.forces.nrows()),
+            self.covers(self.atom_energies.len()),
+            self.covers(self.charges.len()),
+            self.covers(self.spins.len()),
+            self.covers(self.magmoms.nrows()),
+            self.covers(self.displacements.nrows()),
+            self.covers(self.spreads.nrows()),
         ]
     }
 
@@ -4330,7 +4330,7 @@ impl ConFrameBuilder {
     /// Sets `con_spec_minor` from a decimal integer string that fits in `u64`.
     ///
     /// An integer literal above `u64` is the same error the reader returns
-    /// (CON-line2.22). A token `serde_json` rejects keeps that error.
+    /// (CON line 2, clause 22). A token `serde_json` rejects keeps that error.
     pub fn set_con_spec_minor_str(&mut self, digits: &str) -> Result<&mut Self, ParseError> {
         if !crate::parser::is_nonneg_decimal_int(digits) {
             return Err(ParseError::InvalidMetadataJson(
@@ -7530,6 +7530,62 @@ mod tests {
         frame.positions = crate::storage_dtype::FloatArray2::zeros_f64(n, 3);
         assert_eq!(frame.positions.as_f64_row(0), [0.0; 3]);
         assert_eq!(frame.xyz_at(0), [0.0; 3]);
+    }
+
+    /// A caller that holds the coordinates itself takes `positions` out of
+    /// the frame. The other columns still have a row for every atom.
+    #[test]
+    fn taking_the_coordinate_column_keeps_every_section() {
+        let set: [fn(&mut AtomDatum); 8] = [
+            |atom| atom.set_velocity(Some([0.5, 0.25, 0.125])),
+            |atom| atom.set_force(Some([-0.5, 1.25, 0.75])),
+            |atom| atom.set_energy(Some(-1.5)),
+            |atom| atom.set_charge(Some(0.5)),
+            |atom| atom.set_spin(Some(1.5)),
+            |atom| atom.set_magmom(Some([0.0, 0.5, 1.0])),
+            |atom| atom.set_displacement(Some([0.25, 0.0, -0.25])),
+            |atom| atom.set_spread(Some([1.0, 2.0, 3.0])),
+        ];
+        let present = |frame: &ConFrame| {
+            [
+                frame.has_velocities(),
+                frame.has_forces(),
+                frame.has_energies(),
+                frame.has_charges(),
+                frame.has_spins(),
+                frame.has_magmoms(),
+                frame.has_displacements(),
+                frame.has_spreads(),
+            ]
+        };
+        for chosen in 0u32..256 {
+            let expected: [bool; 8] = std::array::from_fn(|bit| chosen >> bit & 1 == 1);
+            let mut builder = ConFrameBuilder::new([10.0; 3], [90.0; 3]);
+            builder
+                .set_metadata_json(&format!(
+                    r#"{{"units":{{"length":"angstrom","energy":"eV","mass":"amu","time":"{}"}}}}"#,
+                    crate::units::NATURAL_TIME_UNIT
+                ))
+                .expect("units");
+            builder.add_atom("Cu", 0.0, 1.0, 2.0, [false; 3], 0, 63.546);
+            builder.add_atom("H", 3.0, 4.0, 5.0, [false; 3], 1, 1.008);
+            let mut built = builder.build().expect("build");
+            for atom in &mut built.atom_data {
+                for (set, _) in set.iter().zip(expected).filter(|(_, wanted)| *wanted) {
+                    set(atom);
+                }
+            }
+            let bytes = crate::writer::write_frames_to_vec(&[built]).expect("write");
+            let text = String::from_utf8(bytes).expect("utf8");
+            let mut frame = crate::iterators::ConFrameIterator::new(&text)
+                .next()
+                .expect("frame")
+                .expect("parse");
+            assert_eq!(present(&frame), expected, "parsed {chosen:#010b}");
+            frame.positions = crate::storage_dtype::FloatArray2::zeros_f64(0, 3);
+            assert_eq!(present(&frame), expected, "taken {chosen:#010b}");
+            assert_eq!(frame.section_flags(), expected, "taken {chosen:#010b}");
+        }
     }
 
     /// A store through the positions column is the value the accessor returns.

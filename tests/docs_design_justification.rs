@@ -21,14 +21,14 @@ fn read_repo(rel: &str) -> String {
     fs::read_to_string(&p).unwrap_or_else(|e| panic!("missing {}: {e}", p.display()))
 }
 
-/// Machine names of the host running the test: `/etc/hostname` and `$HOSTNAME`.
-/// `localhost` and empty values are skipped.
+/// Machine names of the host running the test: the node name of the kernel and
+/// `$HOSTNAME`. `localhost` and empty values are skipped.
 fn machine_names() -> Vec<String> {
     let mut names = Vec::new();
-    let file = match fs::read_to_string("/etc/hostname") {
+    let file = match fs::read_to_string("/proc/sys/kernel/hostname") {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(err) => panic!("reading /etc/hostname failed: {err}"),
+        Err(err) => panic!("reading the node name failed: {err}"),
     };
     for raw in [file, std::env::var("HOSTNAME").unwrap_or_default()] {
         let node = raw.trim().to_string();

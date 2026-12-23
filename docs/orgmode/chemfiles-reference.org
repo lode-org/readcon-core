@@ -73,6 +73,18 @@ GRO nm → Å (and other format units) on read; the CON numbers are
 already in that system. Energy stays the CON default =eV= because
 chemfiles does not convert energies.
 
+*Where the parts of a frame go*
+
+| Chemfiles | CON |
+|---|---|
+| Cell vectors | Rows of =lattice_vectors=; lengths and angles on lines 3 and 4. A frame without a cell has no =lattice_vectors= |
+| =pbc= of an extended XYZ comment line | =pbc=. An axis is periodic when its cell vector has a length and this property does not call it open |
+| Velocities | =velocities= section |
+| Per-atom property =forces= or =force=, when every atom has it | =forces= section |
+| Frame property with a reserved key, such as =energy=, =time= or =converged= | That key, as a number or a boolean also when the file has it as text |
+| Other frame properties | =chemfiles::<name>= |
+| Other per-atom properties | =chemfiles_atom_properties= |
+
 Error: =ChemfilesImportError= (=Chemfiles= / =InvalidFrame= / =Io= /
 =FeatureDisabled=; =Chemfiles= variant only in full builds).
 
@@ -117,8 +129,8 @@ Frames are the same at every count.
 | =bonds= | Array of =[i,j]= or ={i,j,order?}=; 0-based =atom_data= indices |
 | =chemfiles_atom_names= | Display names, chemfiles/=atom_id= order |
 | =chemfiles_atom_types= | Atomic types, parallel to names |
-| =chemfiles_atom_properties= | Per-atom property bags |
-| =chemfiles::…= | Unmapped frame properties |
+| =chemfiles_atom_properties= | Per-atom properties without a section |
+| =chemfiles::…= | Frame properties without a reserved key, or with a value that does not fit the key |
 
 See [[file:spec.org][spec]] § frame topology for normative wording.
 

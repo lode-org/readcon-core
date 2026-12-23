@@ -9597,7 +9597,27 @@ mod nonfile_phased {
                 );
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            out.write_all(&tail)
+            // An older kernel lets one long `read` wait for a writer that
+            // sleeps on the full pipe, and that read then takes the whole
+            // tail. This writer never sleeps in the kernel, so the capacity
+            // of the pipe bounds each read.
+            // SAFETY: `out` is open. The calls read and set its status flags.
+            let rc = unsafe {
+                let status = libc::fcntl(out.as_raw_fd(), libc::F_GETFL);
+                libc::fcntl(out.as_raw_fd(), libc::F_SETFL, status | libc::O_NONBLOCK)
+            };
+            assert_eq!(rc, 0, "F_SETFL: {}", std::io::Error::last_os_error());
+            let mut left = tail.as_slice();
+            while !left.is_empty() {
+                match out.write(left) {
+                    Ok(written) => left = &left[written..],
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(())
         });
         let err = match read_all_frames_phased(&path, None) {
             Err(err) => err,

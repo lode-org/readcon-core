@@ -1,0 +1,1 @@
+On a Linux kernel before 5.14, which has no `MADV_POPULATE_READ`, the CON-bin reader returns an error for a range that is not mapped, as it does on a newer kernel. It read the page and ended in a segmentation fault.

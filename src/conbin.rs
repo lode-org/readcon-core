@@ -1027,6 +1027,11 @@ fn wait_resident(addr: usize, off: usize, len: usize, page: usize) -> Result<(),
             continue;
         }
         if populate_followup(code).is_ok() {
+            // Reading an unmapped page would end the process, and `mincore`
+            // has `ENOMEM` for one (man 2 mincore). Its residency bits do not
+            // say whether to read: they are all set for a file the caller
+            // may not write.
+            pages_all_resident(start, len, page).map_err(|err| err.to_string())?;
             touch_pages(addr, off, len, page);
             return Ok(());
         }
