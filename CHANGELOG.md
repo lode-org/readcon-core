@@ -71,6 +71,13 @@ All notable changes to this project will be documented in this file. See [conven
 - A write keeps a velocity, force, energy, charge, spin, magnetic moment,
   displacement or spread that only an atom after the first carries.
   The writer looked at the first atom alone and left the section out.
+- A shared library that links readcon-core on Linux exports the C names of
+  its Rust crates again.
+  Since 0.25.0 the build script asked the linker to hide the names of every
+  archive, and cargo hands that argument on to the shared library of a
+  dependent crate.
+  Its own C functions stayed, but those of readcon-core with `capi` and of
+  every other crate were gone.
 - On a Linux kernel before 5.14, which has no `MADV_POPULATE_READ`, the CON-bin
   reader returns an error for a range that is not mapped, as it does on a newer
   kernel. It read the page and ended in a segmentation fault.

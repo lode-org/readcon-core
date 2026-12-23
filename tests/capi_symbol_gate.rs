@@ -556,6 +556,96 @@ fn capi_mpi_cdylib_exports_exact_symbol_set() {
     assert_eq!(actual, declared);
 }
 
+/// A shared library exports the C names of every crate it is made of. Cargo
+/// hands a cdylib link argument of a dependency on to that library, and the
+/// linker reads each crate from an archive, so an argument that hides the
+/// names of archives would empty the interface of every dependent library.
+#[cfg(unix)]
+#[test]
+fn a_dependent_shared_library_exports_the_c_names_of_its_crates() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest_path = root.to_str().expect("utf8 manifest path");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let write = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, text).unwrap_or_else(|e| panic!("write {name}: {e}"));
+    };
+    write(
+        "names/Cargo.toml",
+        r#"[package]
+name = "names"
+version = "0.0.0"
+edition = "2024"
+publish = false
+"#,
+    );
+    write(
+        "names/src/lib.rs",
+        r#"#[unsafe(no_mangle)]
+pub extern "C" fn c_name_of_another_crate() -> i32 {
+    7
+}
+"#,
+    );
+    write(
+        "Cargo.toml",
+        &format!(
+            r#"[package]
+name = "names-host"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+names = {{ path = "names" }}
+readcon-core = {{ path = {manifest_path:?}, features = ["capi"] }}
+
+[workspace]
+"#
+        ),
+    );
+    write(
+        "src/lib.rs",
+        "pub use names::c_name_of_another_crate;\npub use readcon_core::VERSION;\n",
+    );
+
+    let target = work_dir("capi-gate-dependent");
+    let output = Command::new("cargo")
+        .args(["build", "--offline", "--manifest-path"])
+        .arg(dir.path().join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(&target)
+        .output()
+        .expect("cargo build dependent cdylib");
+    assert!(
+        output.status.success(),
+        "dependent cdylib failed to build:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let ext = if cfg!(target_os = "macos") {
+        "dylib"
+    } else {
+        "so"
+    };
+    let actual = exported_symbols(&target.join("debug").join(format!("libnames_host.{ext}")));
+    let mut expected = expected_capi_symbols();
+    expected.insert("c_name_of_another_crate".to_string());
+    let missing: Vec<&String> = expected.difference(&actual).collect();
+    let unexpected: Vec<&String> = actual.difference(&expected).collect();
+    assert_eq!(
+        actual,
+        expected,
+        "missing ({}): {missing:#?}\nunexpected ({}): {unexpected:#?}",
+        missing.len(),
+        unexpected.len()
+    );
+}
+
 #[test]
 fn consumer_crate_defining_rkr_symbol_links_against_default_features() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));

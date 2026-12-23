@@ -239,13 +239,6 @@ fn main() {
 
     #[cfg(feature = "chemfiles")]
     compile_chemfiles_atom_view();
-
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
-        // Keep symbols from statically linked C/C++ archives (such as
-        // libreadcon_chemfiles_atom_view.a and libchemfiles.a) out of the
-        // cdylib dynamic export table.
-        println!("cargo:rustc-cdylib-link-arg=-Wl,--exclude-libs=ALL");
-    }
 }
 
 #[cfg(feature = "chemfiles")]
