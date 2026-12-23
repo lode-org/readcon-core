@@ -11,20 +11,20 @@ Getting started
 Install
 -------
 
-Pick **one** language. Version pins match this tree (``0.27.2``).
+Pick **one** language. Version pins match this tree (``0.27.3``).
 
 .. table::
 
     +--------------------+-------------------------------------------------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------+
     | Package            | Install                                                                             | Destination                                                                                                                     |
     +====================+=====================================================================================+=================================================================================================================================+
-    | Python CON I/O     | ``pip install 'readcon==0.27.2'``                                                   | `readcon on PyPI <https://pypi.org/project/readcon/>`_                                                                          |
+    | Python CON I/O     | ``pip install 'readcon==0.27.3'``                                                   | `readcon on PyPI <https://pypi.org/project/readcon/>`_                                                                          |
     +--------------------+-------------------------------------------------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------+
-    | Python + chemfiles | ``pip install 'readcon-chemfiles==0.27.2'``                                         | `readcon-chemfiles on PyPI <https://pypi.org/project/readcon-chemfiles/>`_ (do not mix with lean ``readcon`` in the same venv)  |
+    | Python + chemfiles | ``pip install 'readcon-chemfiles==0.27.3'``                                         | `readcon-chemfiles on PyPI <https://pypi.org/project/readcon-chemfiles/>`_ (do not mix with lean ``readcon`` in the same venv)  |
     +--------------------+-------------------------------------------------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------+
-    | Rust CON I/O       | ``cargo add readcon-core@0.27.2``                                                   | `docs.rs <https://docs.rs/readcon-core>`_                                                                                       |
+    | Rust CON I/O       | ``cargo add readcon-core@0.27.3``                                                   | `docs.rs <https://docs.rs/readcon-core>`_                                                                                       |
     +--------------------+-------------------------------------------------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------+
-    | Rust + chemfiles   | ``cargo add readcon-core@0.27.2 --features chemfiles``                              | same crate                                                                                                                      |
+    | Rust + chemfiles   | ``cargo add readcon-core@0.27.3 --features chemfiles``                              | same crate                                                                                                                      |
     +--------------------+-------------------------------------------------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------+
     | readcon-db         | ``cargo add readcon-db`` / ``pip install readcon-db``                               | `readcon-db docs <https://lode-org.github.io/readcon-db/docs/>`_ · `readcon-db on PyPI <https://pypi.org/project/readcon-db/>`_ |
     +--------------------+-------------------------------------------------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------+
@@ -40,14 +40,14 @@ Python: CON I/O
 
 .. code:: shell
 
-    pip install 'readcon==0.27.2'
+    pip install 'readcon==0.27.3'
 
 Python: CON I/O plus format conversion
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. code:: shell
 
-    pip install 'readcon-chemfiles==0.27.2'
+    pip install 'readcon-chemfiles==0.27.3'
     # do not also install lean readcon in the same venv
 
 Rust: CON I/O
@@ -55,14 +55,14 @@ Rust: CON I/O
 
 .. code:: shell
 
-    cargo add readcon-core@0.27.2
+    cargo add readcon-core@0.27.3
 
 Rust: with conversion
 ~~~~~~~~~~~~~~~~~~~~~
 
 .. code:: shell
 
-    cargo add readcon-core@0.27.2 --features chemfiles
+    cargo add readcon-core@0.27.3 --features chemfiles
 
 readcon-db
 ~~~~~~~~~~
@@ -100,14 +100,14 @@ after a prefix install. The cxx tarball on the GitHub Release is
     include(FetchContent)
     FetchContent_Declare(
       readcon-core
-      URL https://github.com/lode-org/readcon-core/releases/download/v0.27.2/readcon-core-cxx-0.27.2.tar.gz
-      URL_HASH SHA256=a9ca61363b066af897a95aaa6f54cd6e942ec03bcc120fac715285e1f5dcbd39
+      URL https://github.com/lode-org/readcon-core/releases/download/v0.27.3/readcon-core-cxx-0.27.3.tar.gz
+      URL_HASH SHA256=unrecorded
     )
     FetchContent_MakeAvailable(readcon-core)
     target_link_libraries(app PRIVATE readcon-core::shared)
 
-The slim cxx tarball on the ``v0.27.2`` GitHub Release is the FetchContent
-URL. A vendor tarball (``readcon-core-cxx-0.27.2-vendor.tar.gz``) ships
+The slim cxx tarball on the ``v0.27.3`` GitHub Release is the FetchContent
+URL. A vendor tarball (``readcon-core-cxx-0.27.3-vendor.tar.gz``) ships
 crates for offline builds. The Meson wrap file is
 ``packaging/wrapdb/readcon-core.wrap`` on that same release.
 
@@ -152,7 +152,7 @@ group when the format name is one of those two.
 
 .. code:: shell
 
-    pip install 'readcon==0.27.2' ase
+    pip install 'readcon==0.27.3' ase
     pip install -e ase-readcon
 
 Smoke test

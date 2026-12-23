@@ -5,6 +5,180 @@ All notable changes to this project will be documented in this file. See [conven
 
 <!-- towncrier release notes start -->
 
+## v0.27.3 - 2026-12-23
+
+### Features
+
+- Python `write_columns` takes an optional `spec_patch`.
+  When set, the header carries that `con_spec_patch`.
+  When omitted, the file is the same as before.
+  `spec_version=3` with `spec_patch` raises `ValueError`, as a major 3
+  header has no patch.
+- Writers stamp `con_spec_patch` 6 on a new frame.
+  That patch is the patch of specification text 4.0.6.
+  A reader accepts a frame stamped with any earlier patch.
+
+### Bugfixes
+
+- A frame whose `lattice_vectors` hold a vector of length zero can be
+  written.
+  A slab or a wire has such a vector.
+  The angles at it are written as 90, as `from_ase` writes them. They came
+  out as NaN before, and the writer refused the frame.
+  The chemfiles import takes such a triclinic cell as well.
+- A gzip or zstd named pipe no longer hangs the Python `read_extxyz`
+  reader.
+  It read the first bytes of the path, closed the handle and opened the
+  path again for the decoder.
+  A second open of a pipe waits for a new writer, so the call never
+  returned.
+  When a writer was still attached, the second open read a stream with its
+  first bytes gone and failed with a number error.
+  The scan is now `scan_extxyz_path`.
+  It keeps a pipe on one handle, reads until end of input and inflates the
+  buffered bytes.
+  A gzip magic split across two writes is no longer read as text.
+  A regular file keeps its single probe read, its reopen for gzip and zstd,
+  its map and the same errors.
+  The frame readers `read_all_frames`, `read_all_frames_with_threads`
+  with one thread and `ConFrameReader::open` already read a pipe once.
+  New tests pin that for plain, gzip, split gzip magic, truncated gzip and
+  zstd input.
+- A gzip or zstd named pipe no longer hangs the path readers behind the
+  iterator API.
+  `read_con_file_iterator`, `read_first_frame`, `read_nth_frame`,
+  `count_frames` and `read_all_frames_with_threads` with two or more
+  threads probed four bytes, closed the handle and opened the path again
+  for the decoder.
+  A second open of a pipe waits for a new writer, so these calls never
+  returned.
+  The Julia binding and the C++ wrapper call `read_con_file_iterator` and
+  hung the same way.
+  `read_bytes_owned` now keeps a pipe on one handle and inflates the
+  buffered bytes.
+  The probe reads until four bytes or end of input, so a short first read
+  cannot hide the magic bytes.
+  Four zstd magic bytes alone, on a build without the `zstd` feature,
+  return the unsupported error at once.
+  A regular file keeps its single probe read and its reopen for gzip and
+  zstd, with the same errors.
+- A scan of an extended XYZ `species:S:1:pos:R:3` file with 2 workers
+  now keeps a NaN or infinite coordinate and ignores a field after the
+  last column, as 1 worker does.
+  It refused such a line, so 2 workers failed on a file that 1 worker
+  read.
+  Both worker counts now give the same positions and species for it.
+- A write keeps a velocity, force, energy, charge, spin, magnetic moment,
+  displacement or spread that only an atom after the first carries.
+  The writer looked at the first atom alone and left the section out.
+- On a Linux kernel before 5.14, which has no `MADV_POPULATE_READ`, the CON-bin
+  reader returns an error for a range that is not mapped, as it does on a newer
+  kernel. It read the page and ended in a segmentation fault.
+- The PDB scan refuses a number that stops inside its token.
+  It read `1e2.3` as `100` and `1d0` as `1` in an `ATOM` coordinate and
+  in a `CRYST1` number.
+  A number must now end at the end of its field or at whitespace, as in
+  the extended XYZ scan.
+- The chemfiles import keeps forces.
+  The column `forces` or `force` of an extended XYZ file becomes the
+  `forces` section of the frame when every atom has it. It was left in the
+  per-atom property bag, so `has_forces()` was false and an export dropped
+  them.
+  Imported velocities and forces also fill the frame's columns.
+  `ConFrame::velocities` had no rows after an import, although each atom had
+  its velocity.
+- The chemfiles import sets `pbc` for each axis.
+  An axis whose cell vector has length zero is open, and so is an axis that
+  the `pbc` of an extended XYZ comment line calls open.
+  A frame with any cell came in as periodic along all three axes, and the
+  text of the comment line was kept as `chemfiles::pbc`.
+  That key is now left only for a text that is not made of logicals, or
+  that calls an axis without a cell vector periodic.
+- The chemfiles import stores the vectors of a triclinic cell as the rows
+  of `lattice_vectors`.
+  It stored the matrix transposed, so a tilted cell came in with other
+  vectors than the file has.
+  A cell with three right angles along the axes was not affected.
+- The energy of an extended XYZ frame that comes in through chemfiles is a
+  number.
+  So are the time, the time step, the maximum force, the convergence
+  thresholds, and the frame, bead and band index. `converged` is a boolean.
+  The values of the comment line arrive as text, and the import kept them
+  as `chemfiles::energy` and so on, so `energy()` found nothing.
+  A text that is not a finite number stays under that key.
+  A file with both `energy` and `total_energy` always gives the first as
+  the energy.
+- The extended XYZ scan finds `Properties=` and `Lattice=` only outside the
+  quoted values of the comment line.
+  Such a word inside an earlier value, as in
+  `comment="Properties=species:S:1:pos:R:3 relaxed"`, won over the real key,
+  and one worker then dropped the columns it did not list, forces for
+  example, without an error.
+- The extended XYZ scan gives a decimal with 15 or more digits after the
+  point the bits of `str::parse`.
+  The last bit could differ, because the digits were rounded twice.
+- The extended XYZ scan refuses a number that stops inside its token, with
+  one worker as with two.
+  One worker read `1e2.3` as `100`, a lattice entry `1foo` as `1` and an
+  atom count `2abc` as `2`.
+- The metadata schema names `con_spec_patch`.
+  It is an integer from 0 through 18446744073709551615.
+  That matches CON line 2, clauses 15 and 22.
+- The metadata schema types `bonds` order as an integer with
+  endpoints -9223372036854775808 and 9223372036854775807.
+  CON line 2, clause 24, says that the schema is informative and the
+  clauses decide.
+  Those endpoints are not an exact match for the strict check.
+  Some integers just below the minimum still validate.
+  A fractional order such as `1.5` no longer validates.
+- `read_all_frames_indexed` opens a named pipe once. After that
+  read, a gzip pipe whose text is not UTF-8, or whose index span
+  is not one frame, used to be opened again. A zstd pipe does the
+  same when the `zstd` feature is on. A plain pipe that is not
+  UTF-8 did too. The second open waits for a new writer, so the
+  read never returned. The bytes from the first read stay on that
+  error, and the pipe is parsed from them. A regular file is still
+  opened again for that second parse, with the same error.
+- `read_all_frames` opens a named pipe once. The probe reads until
+  four bytes or end of file, and those bytes stay in front of the
+  rest of that handle. A gzip or zstd pipe is not opened again. A
+  short first read of a gzip or zstd magic used to be reported as
+  `invalid utf-8 sequence of 1 bytes from index 1`, and a probe that
+  already held the magic waited on a second open. An early close of
+  a gzip pipe now returns `unexpected end of file`. Four zstd magic
+  bytes, without the `zstd` feature, return `zstd-compressed input
+  detected; rebuild readcon-core with --features zstd`.
+
+  `read_all_frames_phased` already kept the pipe open. A pipe
+  shorter than four bytes returns the same error as a regular file
+  of those bytes, for every such input. Three zstd magic bytes are
+  `CON validation failed: invalid UTF-8` at line 1, frame 0.
+  `\n{` plus one byte that is not UTF-8 is that same validation
+  error at line 2, frame 0. It used to be `invalid JSON metadata on
+  line 2: EOF while parsing an object at line 1 column 1` on the
+  pipe. A plain pipe of four or more bytes reports the same error
+  as a regular file that fits in one buffer, when a byte is not
+  UTF-8. A regular file past that cutoff keeps the raw UTF-8
+  error. A regular file whose reported length is 0 keeps that
+  same error. A length of 0 is not what selects the pipe.
+  `\n{\x80A` is
+  `CON validation failed: invalid UTF-8` at line 2, frame 0. The
+  pipe used to report `invalid JSON metadata on line 2: EOF while
+  parsing an object at line 1 column 1`. A finished frame plus a
+  trailing non-UTF-8 byte is that validation error too. The pipe
+  used to report `invalid utf-8 sequence of 1 bytes from index N`.
+
+  A regular file is opened and read as before.
+- `read_all_frames`, and `read_all_frames_with_threads` and
+  `read_all_frames_located` with one thread, no longer open a plain
+  pipe a second time when its reported length is not 0. macOS reports
+  the bytes queued in a pipe opened through `/dev/fd`, such as
+  `/dev/stdin` or a shell `<(...)`, as its length. The reader closed
+  the handle that took the four probe bytes and opened the path again,
+  so the first header line lost those bytes. A plain regular file up
+  to 128 MiB is still opened again for its one-buffer read.
+
+
 ## v0.27.2 - 2026-12-17
 
 ### Bugfixes
@@ -2223,6 +2397,7 @@ All notable changes to this project will be documented in this file. See [conven
 - (**version**) v0.1.0 - (fd6972a) - *HaoZeke*
 
 <!-- [[[cog exec(open("scripts/cog_inline.py").read()); emit_changelog_links(cog)]]] -->
+[v0.27.3]: https://github.com/lode-org/readcon-core/compare/v0.27.2...v0.27.3
 [v0.27.2]: https://github.com/lode-org/readcon-core/compare/v0.27.1...v0.27.2
 [v0.27.1]: https://github.com/lode-org/readcon-core/compare/v0.27.0...v0.27.1
 [v0.27.0]: https://github.com/lode-org/readcon-core/compare/v0.26.1...v0.27.0

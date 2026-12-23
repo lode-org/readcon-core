@@ -221,7 +221,7 @@ Version and spec queries
 
     import readcon
 
-    print(readcon.__version__)       # e.g. "0.27.2"
+    print(readcon.__version__)       # e.g. "0.27.3"
     print(readcon.CON_SPEC_VERSION)  # 4
 
 Usage
@@ -877,8 +877,8 @@ CMake FetchContent
     include(FetchContent)
     FetchContent_Declare(
       readcon-core
-      URL https://github.com/lode-org/readcon-core/releases/download/v0.27.2/readcon-core-cxx-0.27.2.tar.gz
-      URL_HASH SHA256=a9ca61363b066af897a95aaa6f54cd6e942ec03bcc120fac715285e1f5dcbd39
+      URL https://github.com/lode-org/readcon-core/releases/download/v0.27.3/readcon-core-cxx-0.27.3.tar.gz
+      URL_HASH SHA256=unrecorded
     )
     FetchContent_MakeAvailable(readcon-core)
     target_link_libraries(my_app PRIVATE readcon-core::shared)

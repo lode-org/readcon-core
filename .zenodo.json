@@ -1,8 +1,8 @@
 {
   "title": "readcon-core: a CON/convel reader/writer with FFI bindings",
-  "version": "0.27.2",
+  "version": "0.27.3",
   "upload_type": "software",
-  "publication_date": "2026-12-16",
+  "publication_date": "2026-12-23",
   "creators": [
     {
       "name": "Goswami, Rohit",
@@ -21,10 +21,10 @@
   "license": "MIT",
   "related_identifiers": [
     {
-      "identifier": "https://github.com/lode-org/readcon-core/tree/v0.27.2",
+      "identifier": "https://github.com/lode-org/readcon-core/tree/v0.27.3",
       "relation": "isSupplementTo",
       "scheme": "url"
     }
   ],
-  "notes": "Deposit the v0.27.2 software tag only. Do not attach the manuscript, cover letters, or reviewer correspondence. Do not mint a new version for prose edits."
+  "notes": "Deposit the v0.27.3 software tag only. Do not attach the manuscript, cover letters, or reviewer correspondence. Do not mint a new version for prose edits."
 }
