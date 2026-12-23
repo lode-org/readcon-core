@@ -27,23 +27,4 @@ parsing an object at line 1 column 1`. A finished frame plus a
 trailing non-UTF-8 byte is that validation error too. The pipe
 used to report `invalid utf-8 sequence of 1 bytes from index N`.
 
-Regular files keep their open and `statx` counts. On a plain file
-of 134218026 bytes, `read_all_frames` is one `O_RDONLY` and one
-`statx`, and `read_all_frames_phased` is two of each. The gzip of
-that file, 1887297 bytes, is two `O_RDONLY` for `read_all_frames`,
-plus one `lseek` after the probe, and one `statx` plus two
-`O_RDONLY` for `read_all_frames_phased`. A 499-byte plain file is
-still opened twice by `read_all_frames` and three times on the
-serial phased path.
-
-Release builds, one core (`taskset -c 0`), eight interleaved
-runs. Median milliseconds, this tree over the parent. The
-stock file is 134168000 bytes: `read_all_frames` 225.538 /
-225.663, phased 221.141 / 219.214. A plain file of 134218026
-bytes: `read_all_frames` 852.083 / 852.736, phased 855.679 /
-852.450. No median is more than 1% slower than the parent.
-`rchar` and `syscr` matched on every run. The stock file was
-103 and 6 for `read_all_frames`, and 107 and 7 for phased.
-The longer file was 134218121 and 23, and 134218125 and 24.
-Stock `VmHWM` stayed inside 264276 to 264528 KiB. The longer
-file stayed inside 360760 to 360988 KiB.
+A regular file is opened and read as before.

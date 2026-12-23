@@ -11,8 +11,8 @@ All notable changes to this project will be documented in this file. See [conven
 
 - A non-finite number under `bonds`, such as an index `1e999`, is
   `InvalidMetadataJson` on line 2. That class also comes before a
-  missing `con_spec_version`. `CON-line2.19` names the reserved keys
-  that must hold a finite number.
+  missing `con_spec_version`. CON line 2, clause 19, names the reserved
+  keys that must hold a finite number.
 - A version 2 line whose length or energy unit has the wrong dimension
   is `InvalidUnits` on line 2. So is a unit spelling the specification
   does not list, such as `furlong` or an empty string, which was also
