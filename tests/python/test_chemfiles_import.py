@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 import readcon
@@ -86,6 +87,66 @@ def test_chemfiles_stamps_internal_units(water_xyz: Path):
     assert units["time"] == "ps"
     assert units["mass"] == "amu"
     assert frame.metadata["chemfiles::unit_system"]["velocity"] == "angstrom/ps"
+
+
+# The cell is tilted along all three axes, so its rows and columns differ.
+EXTENDED_XYZ = {
+    "triclinic, open along b": (
+        "3\n"
+        'Lattice="6.0 0.25 0.0 1.5 5.0 0.0 0.5 -0.25 8.0" '
+        'Properties=species:S:1:pos:R:3:forces:R:3 energy=-12.5 pbc="T F T"\n'
+        "H 0.5 1.25 2.0 0.125 -0.25 0.5\n"
+        "Cu 1.5 2.25 3.5 -0.5 0.75 0.25\n"
+        "H 2.5 3.25 4.5 0.375 -0.5 -0.75\n"
+    ),
+    "triclinic, no pbc": (
+        "2\n"
+        'Lattice="6.0 0.25 0.0 1.5 5.0 0.0 0.5 -0.25 8.0" '
+        "Properties=species:S:1:pos:R:3:forces:R:3 energy=-3.25\n"
+        "Cu 1.5 2.25 3.5 -0.5 0.75 0.25\n"
+        "H 2.5 3.25 4.5 0.5 -0.75 -0.25\n"
+    ),
+    "no cell": (
+        "2\n"
+        "Properties=species:S:1:pos:R:3:forces:R:3 energy=-1.25\n"
+        "O 0.0 0.0 0.0 0.125 0.0 0.0\n"
+        "H 0.75 0.5 0.0 -0.125 0.0 0.0\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("text", EXTENDED_XYZ.values(), ids=EXTENDED_XYZ.keys())
+def test_extended_xyz_import_agrees_with_ase(tmp_path: Path, text: str):
+    """Cell, periodicity, energy and forces are those of ASE's own reader."""
+    ase_io = pytest.importorskip("ase.io")
+    source = tmp_path / "frame.xyz"
+    source.write_text(text)
+    expected = ase_io.read(str(source), format="extxyz")
+
+    frame = readcon.read_chemfiles_first(str(source))
+    assert frame.has_forces
+    assert list(frame.pbc_effective) == list(expected.pbc)
+    # chemfiles sums the decimal digits of a number. Up to three decimals are
+    # three divisions and three additions of half an epsilon each at most.
+    close = {"rtol": 3 * np.finfo(float).eps, "atol": 0.0}
+    if expected.cell.rank:
+        np.testing.assert_allclose(frame.cell_matrix, expected.cell.array, **close)
+    np.testing.assert_allclose(
+        frame.metadata["energy"], expected.get_potential_energy(), **close
+    )
+    # The import groups the atoms by species. `atom_id` is the place in the file.
+    file_order = np.argsort(frame.atom_ids_array())
+    np.testing.assert_allclose(
+        frame.forces_array()[file_order], expected.get_forces(), **close
+    )
+
+    back = frame.to_ase()
+    np.testing.assert_allclose(back.cell.array, expected.cell.array, **close)
+    assert list(back.pbc) == list(expected.pbc)
+    assert back.get_potential_energy() == frame.metadata["energy"]
+    np.testing.assert_allclose(
+        back.get_forces()[file_order], expected.get_forces(), **close
+    )
 
 
 def test_read_chemfiles_nth_and_nsteps(tmp_path: Path):
