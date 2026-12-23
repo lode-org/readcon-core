@@ -1,0 +1,25 @@
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+[*.{rs,py}]
+indent_style = space
+indent_size = 4
+
+[*.{yml,yaml,json,toml,sh}]
+indent_style = space
+indent_size = 2
+
+[*.{md,org,rst}]
+trim_trailing_whitespace = false
+
+# Data files of the tests. The readers are tested on these exact bytes.
+[{resources,tests/fixtures,tests/corpus31,fuzz/corpus,bench/h2h/fixtures}/**]
+charset = unset
+end_of_line = unset
+insert_final_newline = unset
+trim_trailing_whitespace = unset
