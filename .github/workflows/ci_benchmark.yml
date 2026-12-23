@@ -19,6 +19,9 @@ on:
       - ".github/workflows/ci_benchmark.yml"
       - ".github/workflows/ci_bench_commenter.yml"
 
+permissions:
+  contents: read
+
 jobs:
   # One job builds and measures base and head on the same runner.
   # Snakemake only launches asv. Timings are asv. Memory is asv_bench_memray.

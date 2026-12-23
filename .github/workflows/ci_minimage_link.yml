@@ -16,6 +16,9 @@ concurrency:
   group: minimage-link-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
+permissions:
+  contents: read
+
 jobs:
   minimage-link:
     runs-on: ubuntu-22.04
