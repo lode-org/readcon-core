@@ -68,6 +68,13 @@ jobs:
         with:
           components: llvm-tools-preview
 
+      # Until the archive of VERSION is published, two tests of
+      # tests/ci_gates.rs run scripts/package-cxx.sh at the same time, and
+      # that script names 1.88.0. The first use of a missing toolchain
+      # installs it, and two of those fail on each other's files.
+      - name: Install the toolchain of the cxx packager
+        run: rustup toolchain install 1.88.0 --profile minimal --no-self-update
+
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@e84908970a1382fc59610f774352e02d2a3bd167 # cargo-llvm-cov
 
