@@ -166,49 +166,48 @@ pub fn map_frame_property_key(name: &str) -> Option<&'static str> {
     }
 }
 
+/// The value of a reserved key in the type the key has. `None` for a property
+/// that holds anything else.
+///
+/// Every value of an extended XYZ comment line arrives as text, so numbers and
+/// logicals are read from text too. A reserved number is finite, as the rules
+/// of CON line 2 ask.
+fn reserved_value(meta_key: &str, prop: &Property) -> Option<Value> {
+    match (meta_key, prop) {
+        (meta::GENERATOR, Property::String(text)) => Some(json!(text)),
+        (meta::CONVERGED, Property::Bool(flag)) => Some(json!(flag)),
+        (meta::CONVERGED, Property::String(text)) => {
+            crate::extxyz_scan::logical(text.trim().as_bytes()).map(Value::Bool)
+        }
+        (meta::GENERATOR | meta::CONVERGED, _) => None,
+        (meta::FRAME_INDEX | meta::NEB_BEAD | meta::NEB_BAND, Property::Double(number)) => {
+            (number.is_finite() && *number >= 0.0 && number.fract() == 0.0)
+                .then(|| json!(*number as u64))
+        }
+        (meta::FRAME_INDEX | meta::NEB_BEAD | meta::NEB_BAND, Property::String(text)) => {
+            text.trim().parse::<u64>().ok().map(Value::from)
+        }
+        (_, Property::Double(number)) => number.is_finite().then(|| json!(number)),
+        (_, Property::String(text)) => {
+            let number = text.trim().parse::<f64>().ok()?;
+            number.is_finite().then(|| json!(number))
+        }
+        (_, Property::Bool(_) | Property::Vector3D(_)) => None,
+    }
+}
+
+/// Stores a property under its reserved key, or as an extra when it has none,
+/// when its value does not fit the key, or when the key is taken.
 fn insert_mapped_or_extra(
     metadata: &mut BTreeMap<String, Value>,
     chemfiles_name: &str,
     prop: &Property,
 ) {
-    if let Some(meta_key) = map_frame_property_key(chemfiles_name) {
-        // Reserved keys prefer scalar/bool/string shapes from the property.
-        match (meta_key, prop) {
-            (
-                meta::ENERGY
-                | meta::TIME
-                | meta::TIMESTEP
-                | meta::FMAX
-                | meta::CONVERGENCE_FMAX
-                | meta::CONVERGENCE_ENERGY,
-                Property::Double(d),
-            ) => {
-                metadata.insert(meta_key.into(), json!(d));
-            }
-            (meta::FRAME_INDEX | meta::NEB_BEAD | meta::NEB_BAND, Property::Double(d)) => {
-                if d.is_finite() && *d >= 0.0 && d.fract() == 0.0 {
-                    metadata.insert(meta_key.into(), json!(*d as u64));
-                } else {
-                    metadata.insert(
-                        format!("{CHEMFILES_EXTRA_PREFIX}{chemfiles_name}"),
-                        property_to_json(prop),
-                    );
-                }
-            }
-            (meta::GENERATOR, Property::String(s)) => {
-                metadata.insert(meta_key.into(), Value::String(s.clone()));
-            }
-            (meta::CONVERGED, Property::Bool(b)) => {
-                metadata.insert(meta_key.into(), Value::Bool(*b));
-            }
-            _ => {
-                // Wrong type for reserved key: keep as extra so nothing is lost.
-                metadata.insert(
-                    format!("{CHEMFILES_EXTRA_PREFIX}{chemfiles_name}"),
-                    property_to_json(prop),
-                );
-            }
-        }
+    if let Some(meta_key) = map_frame_property_key(chemfiles_name)
+        && !metadata.contains_key(meta_key)
+        && let Some(value) = reserved_value(meta_key, prop)
+    {
+        metadata.insert(meta_key.into(), value);
     } else {
         metadata.insert(
             format!("{CHEMFILES_EXTRA_PREFIX}{chemfiles_name}"),
@@ -484,7 +483,16 @@ fn con_frame_from_chemfiles_at(
     let has_vector = boxl.map(|length| length > 0.0);
     let mut pbc = has_vector;
     let mut metadata = BTreeMap::new();
-    for (key, prop) in frame.properties() {
+    // chemfiles lists the properties in the order of a hash table. A reserved
+    // key takes the property of its own name before one of another name.
+    let mut properties: Vec<(String, Property)> = frame.properties().collect();
+    properties.sort_by_cached_key(|(name, _)| {
+        (
+            map_frame_property_key(name) != Some(name.as_str()),
+            name.clone(),
+        )
+    });
+    for (key, prop) in properties {
         if normalize_meta_key(&key) == meta::PBC
             && let Some(named) = pbc_from_property(&prop)
         {
@@ -2452,6 +2460,72 @@ O 3.0 2.0 1.0 0.875 0.1875 -2.5
                 }
             }
         }
+    }
+
+    /// Every value of an extended-XYZ comment line reaches the import as text.
+    #[test]
+    fn numbers_and_logicals_in_an_extended_xyz_comment_are_typed() {
+        for text in [TRICLINIC_XYZ, MOLECULE_XYZ] {
+            let con = one_frame(text);
+            assert_eq!(con.header.energy(), Some(-12.625));
+            assert_eq!(con.header.time(), Some(0.5));
+            assert_eq!(extra(&con, "energy"), None);
+            assert_eq!(extra(&con, "time"), None);
+            let back = through_con_text(&con);
+            assert_eq!(back.header.energy(), Some(-12.625));
+        }
+        let con = one_atom("fmax=1.5e-2 frame=12 converged=T neb_bead=3 generator=relaxer");
+        assert_eq!(con.header.metadata.get(meta::FMAX), Some(&json!(0.015)));
+        assert_eq!(con.header.frame_index(), Some(12));
+        assert_eq!(con.header.metadata.get(meta::CONVERGED), Some(&json!(true)));
+        assert_eq!(con.header.neb_bead(), Some(3));
+        assert_eq!(
+            con.header.metadata.get(meta::GENERATOR),
+            Some(&json!("relaxer"))
+        );
+    }
+
+    /// A reserved key of a number holds a finite number (CON line 2, clause
+    /// 19), so any other text stays an extra.
+    #[test]
+    fn text_that_is_not_the_reserved_type_stays_an_extra() {
+        let con = one_atom("energy=unknown time=nan fmax=inf frame=-2 bead=1.5 converged=maybe");
+        for (name, text, key) in [
+            ("energy", "unknown", meta::ENERGY),
+            ("time", "nan", meta::TIME),
+            ("fmax", "inf", meta::FMAX),
+            ("bead", "1.5", meta::NEB_BEAD),
+            ("converged", "maybe", meta::CONVERGED),
+        ] {
+            assert_eq!(extra(&con, name), Some(&json!(text)), "{name}");
+            assert!(!con.header.metadata.contains_key(key), "{key}");
+        }
+        assert_eq!(extra(&con, "frame"), Some(&json!("-2")));
+        // The step of the trajectory, as for a file without the key.
+        assert_eq!(con.header.frame_index(), Some(0));
+        through_con_text(&con);
+    }
+
+    /// Two names of one key do not overwrite each other, in either order.
+    #[test]
+    fn a_key_keeps_its_own_name_before_an_alias() {
+        for keys in [
+            "energy=-1.5 total_energy=-2.5 potential_energy=-3.5",
+            "potential_energy=-3.5 total_energy=-2.5 energy=-1.5",
+        ] {
+            let con = one_atom(keys);
+            assert_eq!(con.header.energy(), Some(-1.5), "{keys}");
+            assert_eq!(extra(&con, "energy"), None, "{keys}");
+            assert_eq!(extra(&con, "total_energy"), Some(&json!("-2.5")), "{keys}");
+            assert_eq!(
+                extra(&con, "potential_energy"),
+                Some(&json!("-3.5")),
+                "{keys}"
+            );
+        }
+        let con = one_atom("total_energy=-2.5");
+        assert_eq!(con.header.energy(), Some(-2.5));
+        assert_eq!(extra(&con, "total_energy"), None);
     }
 
     /// Identical atoms must share one symbol and must not allocate a heap
