@@ -9321,6 +9321,15 @@ mod nonfile_phased {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
+    /// The wait for a step that only a blocked reader leaves out.
+    ///
+    /// Such a reader waits for as long as the pipe is held, so this limit
+    /// ends a failing test and decides nothing else. A machine with several
+    /// runnable threads per processor holds a reader back for up to about a
+    /// second, which is why the limit is far above that.
+    #[cfg(target_os = "linux")]
+    const BLOCKED: std::time::Duration = std::time::Duration::from_secs(60);
+
     fn plain_fixture() -> Vec<u8> {
         std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/test/tiny_cuh2.con"))
             .expect("fixture")
@@ -9591,10 +9600,7 @@ mod nonfile_phased {
                 if avail == 0 {
                     break;
                 }
-                assert!(
-                    start.elapsed() < std::time::Duration::from_secs(5),
-                    "reader left the prefix queued"
-                );
+                assert!(start.elapsed() < BLOCKED, "reader left the prefix queued");
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             // An older kernel lets one long `read` wait for a writer that
@@ -9781,16 +9787,17 @@ mod nonfile_phased {
     }
 
     /// `reader` runs against a fifo whose writer has queued `prefix` and
-    /// is still holding the pipe. The tail is written only after the
-    /// reader returns, or after the wait, so a blocked reader fails
-    /// here and then unblocks. A tail that stays queued is unread.
-    /// A byte that leaves the queue is a read.
+    /// is still holding the pipe. The writer goes on only when it is
+    /// released, and that happens after the reader has returned. The value
+    /// therefore shows that the reader needed neither the tail nor the end
+    /// of the pipe. A blocked reader fails here and then unblocks. A tail
+    /// that stays queued is unread. A byte that leaves the queue is a read.
     #[cfg(target_os = "linux")]
     fn held_prefix<T: Send + 'static>(
         name: &str,
         prefix: &[u8],
         reader: impl FnOnce(&std::path::Path) -> T + Send + 'static,
-    ) -> (std::time::Duration, T, std::io::Result<()>) {
+    ) -> (T, std::io::Result<()>) {
         let dir = tempfile::tempdir().unwrap();
         let path = make_fifo(dir.path(), name);
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -9807,26 +9814,26 @@ mod nonfile_phased {
                 std::io::Error::last_os_error()
             );
             out.write_all(&prefix).expect("prefix");
-            let _ = release_rx.recv_timeout(std::time::Duration::from_millis(800));
+            // The sender lives until the reader has returned or the wait is
+            // over, so this cannot hang.
+            let _ = release_rx.recv();
             let tail = vec![b'Z'; 64 * 1024];
             finish_tail(&mut out, &tail)
         });
         let path_r = path.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
-            let started = std::time::Instant::now();
-            let value = reader(&path_r);
-            let _ = tx.send((started.elapsed(), value));
+            let _ = tx.send(reader(&path_r));
         });
-        let outcome = rx.recv_timeout(std::time::Duration::from_millis(500));
+        let outcome = rx.recv_timeout(BLOCKED);
         let _ = release_tx.send(());
         let wrote = writer.join().expect("writer thread");
         reader.join().expect("reader thread");
         // The fifo node lives in `dir`. Keep the directory until both
         // threads have joined.
         drop(dir);
-        let (elapsed, value) = outcome.expect("reader blocked while the writer held the pipe");
-        (elapsed, value, wrote)
+        let value = outcome.expect("reader blocked while the writer held the pipe");
+        (value, wrote)
     }
 
     #[cfg(target_os = "linux")]
@@ -9963,7 +9970,7 @@ mod nonfile_phased {
     #[test]
     fn a_forked_copy_of_the_read_end_does_not_hide_the_broken_pipe() {
         let prefix = b"user\n{\"con_spec_version\":2}\n10 10 nope\r ".to_vec();
-        let (_, pid, wrote) = held_prefix("forked-copy", &prefix, |path| {
+        let (pid, wrote) = held_prefix("forked-copy", &prefix, |path| {
             let file = std::fs::File::open(path).expect("open fifo");
             // SAFETY: the child calls only `nanosleep` and `_exit`.
             let pid = unsafe { libc::fork() };
@@ -9993,7 +10000,7 @@ mod nonfile_phased {
     #[test]
     fn a_forked_reader_through_held_prefix_is_not_unread() {
         let prefix = b"user\n{\"con_spec_version\":2}\n10 10 nope\r ".to_vec();
-        let (_, (pid, report_rd), wrote) = held_prefix("fork-reads", &prefix, |path| {
+        let ((pid, report_rd), wrote) = held_prefix("fork-reads", &prefix, |path| {
             let file = std::fs::File::open(path).expect("open fifo");
             let read_fd = file.as_raw_fd();
             let mut report = [0i32; 2];
@@ -10068,7 +10075,7 @@ mod nonfile_phased {
             let mut prefix = b"user\n{\"con_spec_version\":2}\n".to_vec();
             prefix.extend_from_slice(cell);
             let prefix_len = prefix.len();
-            let (elapsed, counts, wrote) = held_prefix(label, &prefix, move |path| {
+            let (counts, wrote) = held_prefix(label, &prefix, move |path| {
                 let file = std::fs::File::open(path).expect("open fifo");
                 let mut src = CountRead {
                     inner: file,
@@ -10078,10 +10085,6 @@ mod nonfile_phased {
                 let err = stream_reader(&mut src, &[], 0, 8 << 20, true).expect_err("parsed");
                 (err.to_string(), src.reads, src.pulled)
             });
-            assert!(
-                elapsed < std::time::Duration::from_millis(400),
-                "{label} {elapsed:?}"
-            );
             let (message, reads, pulled) = counts;
             assert!(
                 message.contains(fragment),
@@ -10117,7 +10120,7 @@ mod nonfile_phased {
             ("closed-phased", closed, "phased", "invalid float: nope\r"),
         ];
         for (label, prefix, which, fragment) in cases {
-            let (elapsed, message, wrote) = held_prefix(label, &prefix, move |path| {
+            let (message, wrote) = held_prefix(label, &prefix, move |path| {
                 if which == "all" {
                     match read_all_frames(path) {
                         Err(err) => err.to_string(),
@@ -10135,10 +10138,6 @@ mod nonfile_phased {
                     }
                 }
             });
-            assert!(
-                elapsed < std::time::Duration::from_millis(400),
-                "{label} {elapsed:?}"
-            );
             assert!(
                 message.contains(fragment),
                 "{label} {message} missing {fragment}"
@@ -10191,10 +10190,7 @@ mod nonfile_phased {
                     if avail == 0 {
                         break;
                     }
-                    assert!(
-                        start.elapsed() < std::time::Duration::from_secs(5),
-                        "byte {i} stayed queued"
-                    );
+                    assert!(start.elapsed() < BLOCKED, "byte {i} stayed queued");
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
             }
@@ -10227,7 +10223,7 @@ mod nonfile_phased {
         use super::super::{
             LoadError, read_all_frames, read_all_frames_located, read_all_frames_phased,
         };
-        use super::{make_fifo, plain_fixture};
+        use super::{BLOCKED, make_fifo, plain_fixture};
         use std::io::Write;
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::OpenOptionsExt;
@@ -10298,7 +10294,7 @@ mod nonfile_phased {
             let handle = std::thread::spawn(move || {
                 let _ = tx.send(run_reader(&path, which));
             });
-            match rx.recv_timeout(Duration::from_secs(2)) {
+            match rx.recv_timeout(BLOCKED) {
                 Ok(value) => {
                     handle.join().expect("reader thread");
                     value
@@ -10328,7 +10324,7 @@ mod nonfile_phased {
                 if avail == 0 {
                     return Ok(());
                 }
-                if start.elapsed() > Duration::from_secs(5) {
+                if start.elapsed() > BLOCKED {
                     return Err(std::io::Error::other("queued bytes were not read"));
                 }
                 std::thread::sleep(Duration::from_millis(1));
