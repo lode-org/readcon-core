@@ -3890,65 +3890,63 @@ impl ConFrame {
         Ok(Some(self.atom_energies.as_dlpack(device)?))
     }
 
+    /// Whether a section column of `rows` rows has one for every atom.
+    ///
+    /// A caller that holds the coordinates itself takes `positions` out of the
+    /// frame, so the count of atoms answers as well as the coordinate column.
+    fn covers(&self, rows: usize) -> bool {
+        rows > 0 && (rows == self.positions.nrows() || rows == self.atom_data.len())
+    }
+
     /// Returns `true` if any atom in this frame has velocity data.
     ///
     /// A velocity column with one row per atom answers on its own. A value
     /// stored on an atom after the first counts as well.
     pub fn has_velocities(&self) -> bool {
-        let n = self.positions.nrows();
-        self.velocities.nrows() == n && n > 0 || self.section_flags()[0]
+        self.covers(self.velocities.nrows()) || self.section_flags()[0]
     }
 
     /// Returns `true` if any atom in this frame has force data.
     pub fn has_forces(&self) -> bool {
-        let n = self.positions.nrows();
-        self.forces.nrows() == n && n > 0 || self.section_flags()[1]
+        self.covers(self.forces.nrows()) || self.section_flags()[1]
     }
 
     /// Returns `true` if any atom in this frame carries a per-atom charge.
     pub fn has_charges(&self) -> bool {
-        let n = self.positions.nrows();
-        self.charges.len() == n && n > 0 || self.section_flags()[3]
+        self.covers(self.charges.len()) || self.section_flags()[3]
     }
 
     pub fn has_spins(&self) -> bool {
-        let n = self.positions.nrows();
-        self.spins.len() == n && n > 0 || self.section_flags()[4]
+        self.covers(self.spins.len()) || self.section_flags()[4]
     }
 
     pub fn has_magmoms(&self) -> bool {
-        let n = self.positions.nrows();
-        self.magmoms.nrows() == n && n > 0 || self.section_flags()[5]
+        self.covers(self.magmoms.nrows()) || self.section_flags()[5]
     }
 
     pub fn has_displacements(&self) -> bool {
-        let n = self.positions.nrows();
-        self.displacements.nrows() == n && n > 0 || self.section_flags()[6]
+        self.covers(self.displacements.nrows()) || self.section_flags()[6]
     }
 
     pub fn has_spreads(&self) -> bool {
-        let n = self.positions.nrows();
-        self.spreads.nrows() == n && n > 0 || self.section_flags()[7]
+        self.covers(self.spreads.nrows()) || self.section_flags()[7]
     }
 
     pub fn has_energies(&self) -> bool {
-        let n = self.positions.nrows();
-        self.atom_energies.len() == n && n > 0 || self.section_flags()[2]
+        self.covers(self.atom_energies.len()) || self.section_flags()[2]
     }
 
     /// Column sections with one row per atom. No atom is read.
     pub(crate) fn covered_sections(&self) -> [bool; 8] {
-        let n = self.positions.nrows();
-        let covers = |rows: usize| rows == n && n > 0;
         [
-            covers(self.velocities.nrows()),
-            covers(self.forces.nrows()),
-            covers(self.atom_energies.len()),
-            covers(self.charges.len()),
-            covers(self.spins.len()),
-            covers(self.magmoms.nrows()),
-            covers(self.displacements.nrows()),
-            covers(self.spreads.nrows()),
+            self.covers(self.velocities.nrows()),
+            self.covers(self.forces.nrows()),
+            self.covers(self.atom_energies.len()),
+            self.covers(self.charges.len()),
+            self.covers(self.spins.len()),
+            self.covers(self.magmoms.nrows()),
+            self.covers(self.displacements.nrows()),
+            self.covers(self.spreads.nrows()),
         ]
     }
 
@@ -7532,6 +7530,62 @@ mod tests {
         frame.positions = crate::storage_dtype::FloatArray2::zeros_f64(n, 3);
         assert_eq!(frame.positions.as_f64_row(0), [0.0; 3]);
         assert_eq!(frame.xyz_at(0), [0.0; 3]);
+    }
+
+    /// A caller that holds the coordinates itself takes `positions` out of
+    /// the frame. The other columns still have a row for every atom.
+    #[test]
+    fn taking_the_coordinate_column_keeps_every_section() {
+        let set: [fn(&mut AtomDatum); 8] = [
+            |atom| atom.set_velocity(Some([0.5, 0.25, 0.125])),
+            |atom| atom.set_force(Some([-0.5, 1.25, 0.75])),
+            |atom| atom.set_energy(Some(-1.5)),
+            |atom| atom.set_charge(Some(0.5)),
+            |atom| atom.set_spin(Some(1.5)),
+            |atom| atom.set_magmom(Some([0.0, 0.5, 1.0])),
+            |atom| atom.set_displacement(Some([0.25, 0.0, -0.25])),
+            |atom| atom.set_spread(Some([1.0, 2.0, 3.0])),
+        ];
+        let present = |frame: &ConFrame| {
+            [
+                frame.has_velocities(),
+                frame.has_forces(),
+                frame.has_energies(),
+                frame.has_charges(),
+                frame.has_spins(),
+                frame.has_magmoms(),
+                frame.has_displacements(),
+                frame.has_spreads(),
+            ]
+        };
+        for chosen in 0u32..256 {
+            let expected: [bool; 8] = std::array::from_fn(|bit| chosen >> bit & 1 == 1);
+            let mut builder = ConFrameBuilder::new([10.0; 3], [90.0; 3]);
+            builder
+                .set_metadata_json(&format!(
+                    r#"{{"units":{{"length":"angstrom","energy":"eV","mass":"amu","time":"{}"}}}}"#,
+                    crate::units::NATURAL_TIME_UNIT
+                ))
+                .expect("units");
+            builder.add_atom("Cu", 0.0, 1.0, 2.0, [false; 3], 0, 63.546);
+            builder.add_atom("H", 3.0, 4.0, 5.0, [false; 3], 1, 1.008);
+            let mut built = builder.build().expect("build");
+            for atom in &mut built.atom_data {
+                for (set, _) in set.iter().zip(expected).filter(|(_, wanted)| *wanted) {
+                    set(atom);
+                }
+            }
+            let bytes = crate::writer::write_frames_to_vec(&[built]).expect("write");
+            let text = String::from_utf8(bytes).expect("utf8");
+            let mut frame = crate::iterators::ConFrameIterator::new(&text)
+                .next()
+                .expect("frame")
+                .expect("parse");
+            assert_eq!(present(&frame), expected, "parsed {chosen:#010b}");
+            frame.positions = crate::storage_dtype::FloatArray2::zeros_f64(0, 3);
+            assert_eq!(present(&frame), expected, "taken {chosen:#010b}");
+            assert_eq!(frame.section_flags(), expected, "taken {chosen:#010b}");
+        }
     }
 
     /// A store through the positions column is the value the accessor returns.
