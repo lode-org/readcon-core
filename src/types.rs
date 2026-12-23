@@ -2500,6 +2500,9 @@ impl AtomDatum {
 /// Lengths `|a| |b| |c|` and angles `alpha beta gamma` in degrees.
 /// `alpha` is the angle between b and c, `beta` between a and c,
 /// `gamma` between a and b (CON-cell, D12).
+///
+/// A vector of length zero has no direction. The angles at it are 90, so
+/// lines 3-4 are finite for a cell that is open along an axis.
 pub fn lengths_and_angles(vecs: [[f64; 3]; 3]) -> ([f64; 3], [f64; 3]) {
     fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
         a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -2508,12 +2511,11 @@ pub fn lengths_and_angles(vecs: [[f64; 3]; 3]) -> ([f64; 3], [f64; 3]) {
         dot(v, v).sqrt()
     }
     fn angle_deg(a: [f64; 3], b: [f64; 3]) -> f64 {
-        let la = len(a);
-        let lb = len(b);
-        if la == 0.0 || lb == 0.0 {
-            return f64::NAN;
+        let norm = len(a) * len(b);
+        if norm == 0.0 {
+            return 90.0;
         }
-        let cosine = (dot(a, b) / (la * lb)).clamp(-1.0, 1.0);
+        let cosine = (dot(a, b) / norm).clamp(-1.0, 1.0);
         cosine.acos().to_degrees()
     }
     let a = vecs[0];

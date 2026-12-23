@@ -297,6 +297,42 @@ fn set_lattice_vectors_refuses_a_non_finite_matrix_and_keeps_the_header() {
     assert_eq!(frame.header.lattice_vectors(), Some(good));
 }
 
+/// A slab, a wire, and no cell. A vector of length zero has no direction, so
+/// the angles at it are right angles and the frame can be written.
+#[test]
+fn a_lattice_with_a_missing_vector_is_written_and_read_back() {
+    let edge = (1.5_f64 * 1.5 + 7.0 * 7.0).sqrt();
+    let gamma = (1.5 / edge).acos().to_degrees();
+    for (rows, lengths, angles) in [
+        (
+            [[8.0, 0.0, 0.0], [1.5, 7.0, 0.0], [0.0; 3]],
+            [8.0, edge, 0.0],
+            [90.0, 90.0, gamma],
+        ),
+        (
+            [[0.0; 3], [1.5, 7.0, 0.0], [0.0; 3]],
+            [0.0, edge, 0.0],
+            [90.0; 3],
+        ),
+        ([[0.0; 3]; 3], [0.0; 3], [90.0; 3]),
+    ] {
+        let mut frame = built_frame();
+        frame.header.set_lattice_vectors(rows).unwrap();
+        // CON-cell.2: lines 3-4 follow the lattice.
+        for axis in 0..3 {
+            assert!((frame.header.boxl[axis] - lengths[axis]).abs() < 1e-12);
+            assert!((frame.header.angles[axis] - angles[axis]).abs() < 1e-12);
+        }
+        let text = write_frames_to_string(std::slice::from_ref(&frame)).unwrap();
+        let back = ConFrameIterator::new(&text).next().unwrap().unwrap();
+        assert_eq!(back.header.lattice_vectors(), Some(rows));
+        for axis in 0..3 {
+            assert!((back.header.boxl[axis] - lengths[axis]).abs() < 1e-12);
+            assert!((back.header.angles[axis] - angles[axis]).abs() < 1e-12);
+        }
+    }
+}
+
 #[test]
 fn the_check_helpers_name_their_fields() {
     let error = check_cell_finite(&[1.0, f64::NAN, 3.0], "boxl", &[90.0; 3], "angles").unwrap_err();

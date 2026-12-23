@@ -220,7 +220,18 @@ fn insert_mapped_or_extra(
 fn cell_to_box_and_angles(cell: &UnitCell) -> ([f64; 3], [f64; 3]) {
     match cell.shape() {
         CellShape::Infinite => ([0.0, 0.0, 0.0], [90.0, 90.0, 90.0]),
-        CellShape::Orthorhombic | CellShape::Triclinic => (cell.lengths(), cell.angles()),
+        CellShape::Orthorhombic | CellShape::Triclinic => {
+            let lengths = cell.lengths();
+            let mut angles = cell.angles();
+            // A triclinic cell has a NaN for the angles at a vector of length
+            // zero. Those are 90, as `lengths_and_angles` has them.
+            for (axis, angle) in angles.iter_mut().enumerate() {
+                if lengths[(axis + 1) % 3] == 0.0 || lengths[(axis + 2) % 3] == 0.0 {
+                    *angle = 90.0;
+                }
+            }
+            (lengths, angles)
+        }
     }
 }
 
@@ -2399,6 +2410,47 @@ O 3.0 2.0 1.0 0.875 0.1875 -2.5
             let con = one_atom(&format!("{lattice} pbc=\"{text}\""));
             assert_eq!(con.header.pbc(), Some(expected), "{lattice} {text}");
             assert_eq!(extra(&con, "pbc"), Some(&json!(text)), "{lattice} {text}");
+        }
+    }
+
+    /// The angles at a vector of length zero are right angles, and the CON
+    /// text of the frame gives the same cell back.
+    #[test]
+    fn a_cell_with_a_missing_vector_imports_and_survives_con_text() {
+        for (keys, rows) in [
+            (
+                "Lattice=\"8.0 0.0 0.0 0.0 7.0 0.0 0.0 0.0 0.0\"",
+                [[8.0, 0.0, 0.0], [0.0, 7.0, 0.0], [0.0; 3]],
+            ),
+            (
+                "Lattice=\"8.0 0.0 0.0 1.5 7.0 0.0 0.0 0.0 0.0\"",
+                [[8.0, 0.0, 0.0], [1.5, 7.0, 0.0], [0.0; 3]],
+            ),
+            (
+                "Lattice=\"0.0 0.0 0.0 1.5 7.0 0.0 0.0 2.0 9.0\"",
+                [[0.0; 3], [1.5, 7.0, 0.0], [0.0, 2.0, 9.0]],
+            ),
+        ] {
+            let con = one_atom(keys);
+            let periodic = rows.map(|row| row != [0.0; 3]);
+            assert_eq!(con.header.lattice_vectors(), Some(rows), "{keys}");
+            assert_eq!(con.header.pbc(), Some(periodic), "{keys}");
+            for (axis, angle) in con.header.angles.iter().enumerate() {
+                if !(periodic[(axis + 1) % 3] && periodic[(axis + 2) % 3]) {
+                    assert_eq!(*angle, 90.0, "{keys} angle {axis}");
+                }
+            }
+            let back = through_con_text(&con);
+            assert_eq!(back.header.lattice_vectors(), Some(rows), "{keys}");
+            assert_eq!(back.header.pbc(), Some(periodic), "{keys}");
+            for (read, imported) in [
+                (back.header.boxl, con.header.boxl),
+                (back.header.angles, con.header.angles),
+            ] {
+                for axis in 0..3 {
+                    assert!((read[axis] - imported[axis]).abs() < 1e-12, "{keys}");
+                }
+            }
         }
     }
 
