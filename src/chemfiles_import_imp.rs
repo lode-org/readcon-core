@@ -217,15 +217,37 @@ fn insert_mapped_or_extra(
     }
 }
 
-fn cell_to_box_and_angles(cell: &UnitCell) -> ([f64; 3], [f64; 3], bool) {
+fn cell_to_box_and_angles(cell: &UnitCell) -> ([f64; 3], [f64; 3]) {
     match cell.shape() {
-        CellShape::Infinite => ([0.0, 0.0, 0.0], [90.0, 90.0, 90.0], false),
-        CellShape::Orthorhombic | CellShape::Triclinic => {
-            let lengths = cell.lengths();
-            let angles = cell.angles();
-            let pbc = lengths.iter().any(|&l| l > 0.0);
-            (lengths, angles, pbc)
-        }
+        CellShape::Infinite => ([0.0, 0.0, 0.0], [90.0, 90.0, 90.0]),
+        CellShape::Orthorhombic | CellShape::Triclinic => (cell.lengths(), cell.angles()),
+    }
+}
+
+/// The axes that a `pbc` property calls periodic: one logical for all three
+/// or one for each. `None` for any other value.
+///
+/// A chemfiles cell has no periodicity of its own. The property is the `pbc`
+/// of an extended XYZ comment line, which arrives as text.
+fn pbc_from_property(prop: &Property) -> Option<[bool; 3]> {
+    let text = match prop {
+        Property::Bool(all) => return Some([*all; 3]),
+        Property::String(text) => text.trim(),
+        Property::Double(_) | Property::Vector3D(_) => return None,
+    };
+    let list = text
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(text);
+    let flags: Vec<bool> = list
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|token| !token.is_empty())
+        .map(|token| crate::extxyz_scan::logical(token.as_bytes()))
+        .collect::<Option<_>>()?;
+    match flags[..] {
+        [all] => Some([all; 3]),
+        [a, b, c] => Some([a, b, c]),
+        _ => None,
     }
 }
 
@@ -430,7 +452,7 @@ fn con_frame_from_chemfiles_at(
     }
 
     let cell_ref = frame.cell();
-    let (boxl, angles, has_pbc) = cell_to_box_and_angles(&cell_ref);
+    let (boxl, angles) = cell_to_box_and_angles(&cell_ref);
     crate::types::check_cell_finite(&boxl, "boxl", &angles, "angles").map_err(|error| {
         let error = match index {
             Some(index) => error.in_frame(index as u64),
@@ -446,10 +468,23 @@ fn con_frame_from_chemfiles_at(
 
     let geometry = import_geometry(frame, positions, velocities, n_threads)?;
 
+    // An axis without a cell vector is open. A `pbc` property opens more of
+    // them. It stays an extra when it calls an axis without a vector periodic.
+    let has_vector = boxl.map(|length| length > 0.0);
+    let mut pbc = has_vector;
     let mut metadata = BTreeMap::new();
     for (key, prop) in frame.properties() {
+        if normalize_meta_key(&key) == meta::PBC
+            && let Some(named) = pbc_from_property(&prop)
+        {
+            pbc = std::array::from_fn(|axis| has_vector[axis] && named[axis]);
+            if pbc == named {
+                continue;
+            }
+        }
         insert_mapped_or_extra(&mut metadata, &key, &prop);
     }
+    metadata.insert(meta::PBC.into(), json!(pbc));
 
     if !metadata.contains_key(meta::GENERATOR) {
         metadata.insert(
@@ -464,12 +499,6 @@ fn con_frame_from_chemfiles_at(
 
     if !metadata.contains_key(meta::FRAME_INDEX) {
         metadata.insert(meta::FRAME_INDEX.into(), json!(frame.step() as u64));
-    }
-
-    if has_pbc {
-        metadata.insert(meta::PBC.into(), json!([true, true, true]));
-    } else {
-        metadata.insert(meta::PBC.into(), json!([false, false, false]));
     }
 
     if let Some(lv) = lattice_vectors_json(&cell_ref) {
@@ -2275,6 +2304,12 @@ O 3.0 2.0 1.0 0.875 0.1875 -2.5
         ))
     }
 
+    fn extra<'a>(con: &'a ConFrame, name: &str) -> Option<&'a Value> {
+        con.header
+            .metadata
+            .get(&format!("{CHEMFILES_EXTRA_PREFIX}{name}"))
+    }
+
     /// The frame after one write and read as CON text.
     fn through_con_text(con: &ConFrame) -> ConFrame {
         let bytes = crate::writer::write_frames_to_vec(std::slice::from_ref(con)).expect("write");
@@ -2307,6 +2342,64 @@ O 3.0 2.0 1.0 0.875 0.1875 -2.5
             );
         }
         assert_eq!(one_frame(MOLECULE_XYZ).header.lattice_vectors(), None);
+    }
+
+    #[test]
+    fn periodicity_is_one_flag_per_axis() {
+        const BULK: &str = "Lattice=\"8.0 0.0 0.0 1.5 7.0 0.0 -0.75 2.25 9.0\"";
+        const SLAB: &str = "Lattice=\"8.0 0.0 0.0 0.0 7.0 0.0 0.0 0.0 0.0\"";
+        const WIRE: &str = "Lattice=\"0.0 0.0 0.0 0.0 7.0 0.0 0.0 0.0 0.0\"";
+        let none = [false; 3];
+        let all = [true; 3];
+        for (keys, expected) in [
+            (BULK.to_string(), all),
+            (format!("{BULK} pbc=\"T T F\""), [true, true, false]),
+            (format!("{BULK} pbc=\"F T T\""), [false, true, true]),
+            (
+                format!("{BULK} pbc=\"False True False\""),
+                [false, true, false],
+            ),
+            (format!("{BULK} pbc=[T,F,T]"), [true, false, true]),
+            (format!("{BULK} pbc=\"F F F\""), none),
+            (format!("{BULK} pbc=F"), none),
+            (format!("{BULK} pbc=T"), all),
+            (format!("{BULK} pbc"), all),
+            (SLAB.to_string(), [true, true, false]),
+            (format!("{SLAB} pbc=\"F T F\""), [false, true, false]),
+            (WIRE.to_string(), [false, true, false]),
+            (String::new(), none),
+            ("pbc=\"F F F\"".to_string(), none),
+        ] {
+            let con = one_atom(&keys);
+            assert_eq!(con.header.pbc(), Some(expected), "{keys}");
+            assert_eq!(extra(&con, "pbc"), None, "{keys}");
+        }
+        assert_eq!(
+            one_frame(TRICLINIC_XYZ).header.pbc(),
+            Some([true, true, false])
+        );
+        assert_eq!(one_frame(MOLECULE_XYZ).header.pbc(), Some(none));
+    }
+
+    /// A `pbc` that the cell contradicts, or that is not made of logicals, is
+    /// kept as it came. The flags then follow the cell.
+    #[test]
+    fn a_pbc_text_that_cannot_be_applied_is_kept() {
+        const SLAB: &str = "Lattice=\"8 0 0 0 7 0 0 0 0\"";
+        const BULK: &str = "Lattice=\"8 0 0 0 7 0 0 0 9\"";
+        for (lattice, text, expected) in [
+            (SLAB, "T T T", [true, true, false]),
+            (SLAB, "F T T", [false, true, false]),
+            ("", "T T T", [false; 3]),
+            (BULK, "slab", [true; 3]),
+            (BULK, "T F", [true; 3]),
+            (BULK, "2", [true; 3]),
+            (BULK, "", [true; 3]),
+        ] {
+            let con = one_atom(&format!("{lattice} pbc=\"{text}\""));
+            assert_eq!(con.header.pbc(), Some(expected), "{lattice} {text}");
+            assert_eq!(extra(&con, "pbc"), Some(&json!(text)), "{lattice} {text}");
+        }
     }
 
     /// Identical atoms must share one symbol and must not allocate a heap
