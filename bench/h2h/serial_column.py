@@ -156,7 +156,7 @@ def main() -> None:
         "readcon-rust calls read_positions_with_threads (column walker)",
         "readcon-python calls read_coords (column walker)",
         "readcon-c calls rkr_read_positions (column walker)",
-        "eon-loadcons is eon.fileio.loadcons at 579738a9387e8d0ea55496f45dd057812cfab892",
+        "eon-loadcons is eon.fileio.loadcons at 64774a7bc7d3b6d4c4b19fd64cb14052abe89e58",
         f"eon_root {eon_root}",
         f"cpu {os.cpu_count()} pinned Cpus_allowed_list checked",
     ]

@@ -128,22 +128,111 @@ impl ByteSource {
     }
 }
 
+/// Magic bytes read from the front of an open handle by [`probe_magic`].
+pub(crate) struct MagicProbe {
+    buf: [u8; 4],
+    n: usize,
+    /// A `read` returned 0, so fewer than four bytes is the whole input.
+    pub(crate) saw_eof: bool,
+    /// Set when a short read had to be told apart from a pipe.
+    pub(crate) seekable: Option<bool>,
+}
+
+impl MagicProbe {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.buf[..self.n]
+    }
+}
+
+/// Up to four magic bytes from `file`: the one probe of an opened path.
+///
+/// `regular` is what the caller already knows. `Some(true)` is a regular
+/// file, where one `read` is enough and a short count is the end.
+/// `Some(false)` is a pipe or other non-file, where a `read` returns only
+/// the bytes queued, so the probe is filled until four bytes or end of
+/// input. `None` is unknown: one `read` settles a full probe, and a short
+/// one is told apart by seeking, which a file of four bytes or more never
+/// needs. The bytes stay in front of the rest of the handle.
+pub(crate) fn probe_magic(
+    file: &mut std::fs::File,
+    regular: Option<bool>,
+) -> io::Result<MagicProbe> {
+    let mut probe = MagicProbe {
+        buf: [0; 4],
+        n: 0,
+        saw_eof: false,
+        seekable: None,
+    };
+    probe.n = read_retrying(file, &mut probe.buf)?;
+    if probe.n == 0 {
+        probe.saw_eof = true;
+        return Ok(probe);
+    }
+    if probe.n == 4 || regular == Some(true) {
+        return Ok(probe);
+    }
+    if regular.is_none() && handle_is_seekable(file) {
+        probe.seekable = Some(true);
+        return Ok(probe);
+    }
+    probe.seekable = Some(false);
+    while probe.n < 4 {
+        let mut more = [0u8; 4];
+        let got = read_retrying(file, &mut more[..4 - probe.n])?;
+        if got == 0 {
+            probe.saw_eof = true;
+            break;
+        }
+        probe.buf[probe.n..probe.n + got].copy_from_slice(&more[..got]);
+        probe.n += got;
+    }
+    Ok(probe)
+}
+
+fn read_retrying(file: &mut std::fs::File, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match file.read(buf) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
+pub(crate) fn handle_is_seekable(file: &mut std::fs::File) -> bool {
+    use std::io::Seek;
+    file.stream_position().is_ok()
+}
+
 /// Load `path` for a parse. See [`ByteSource`].
+///
+/// A regular file is probed with one `read`, and gzip or zstd input is
+/// opened again for the decoder. Anything else, such as a named pipe, is
+/// opened once. The probe reads until four bytes or end of input, and
+/// those bytes stay in front of the rest of that handle. A second open of
+/// a pipe would lose the probed bytes, and once the writer has closed it
+/// waits for a new writer.
 pub fn read_bytes_owned(path: &Path) -> Result<ByteSource, Box<dyn std::error::Error>> {
     let mut file = std::fs::File::open(path)?;
     let metadata = file.metadata()?;
-    let mut magic = [0u8; 4];
-    let n = (&mut file).take(4).read(&mut magic)?;
-    match detect_compression(&magic[..n]) {
-        Compression::None if metadata.is_file() && metadata.len() >= MMAP_THRESHOLD => {
+    let is_file = metadata.is_file();
+    let probe = probe_magic(&mut file, Some(is_file))?;
+    let magic = probe.bytes();
+    match detect_compression(magic) {
+        Compression::None if is_file && metadata.len() >= MMAP_THRESHOLD => {
             let map = unsafe { memmap2::Mmap::map(&file)? };
             Ok(ByteSource::Map(map))
         }
         Compression::None => {
             let mut bytes = Vec::with_capacity(metadata.len().saturating_add(4) as usize);
-            bytes.extend_from_slice(&magic[..n]);
+            bytes.extend_from_slice(magic);
             file.read_to_end(&mut bytes)?;
             Ok(ByteSource::Buf(bytes))
+        }
+        Compression::Gzip | Compression::Zstd if !is_file => {
+            let mut compressed = Vec::with_capacity(4);
+            compressed.extend_from_slice(magic);
+            file.read_to_end(&mut compressed)?;
+            Ok(ByteSource::Buf(inflate_owned(compressed)?))
         }
         Compression::Gzip | Compression::Zstd => {
             drop(file);
@@ -158,8 +247,19 @@ pub fn read_bytes_owned(path: &Path) -> Result<ByteSource, Box<dyn std::error::E
 /// four-byte probe and the UTF-8 `String` allocation.
 pub fn read_file_bytes(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let bytes = std::fs::read(path)?;
-    let magic = &bytes[..bytes.len().min(4)];
-    match detect_compression(magic) {
+    inflate_owned(bytes)
+}
+
+/// Inflate a buffer already in memory.
+///
+/// Plain bytes are returned as they are. Gzip and zstd use the same
+/// decoders as [`read_file_bytes`], so a pipe and a regular file report
+/// the same error for the same bytes.
+pub(crate) fn inflate_owned(bytes: Vec<u8>) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let n = bytes.len().min(4);
+    let mut magic = [0u8; 4];
+    magic[..n].copy_from_slice(&bytes[..n]);
+    match detect_compression(&magic[..n]) {
         Compression::None => Ok(bytes),
         Compression::Gzip => gunzip_all(&bytes).map_err(Into::into),
         Compression::Zstd => {
@@ -171,6 +271,61 @@ pub fn read_file_bytes(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error
             {
                 let _ = bytes;
                 Err(zstd_unsupported().into())
+            }
+        }
+    }
+}
+
+/// Plain bytes that were not valid UTF-8.
+///
+/// A pipe cannot be opened again, so the bytes stay on this error.
+/// A regular file does not use this type: its error is the same
+/// `InvalidData` string as before, and the caller opens the path again.
+#[derive(Debug)]
+pub(crate) struct RejectedBytes {
+    message: String,
+    // Read by `read_all_frames_indexed`, which is built with `parallel`.
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    pub(crate) bytes: Vec<u8>,
+}
+
+impl std::fmt::Display for RejectedBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RejectedBytes {}
+
+/// `bytes` as UTF-8 text.
+///
+/// `fixed` is the message a short plain stream already returns. Gzip and
+/// zstd pass `None` and keep the UTF-8 decoder's own message. A regular
+/// file still returns that message as `InvalidData`. Anything else keeps
+/// the bytes on the error.
+fn owned_utf8(
+    bytes: Vec<u8>,
+    is_file: bool,
+    fixed: Option<&str>,
+) -> Result<FileContents, Box<dyn std::error::Error>> {
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(FileContents::Owned(text)),
+        Err(err) => {
+            let message = fixed
+                .map(str::to_string)
+                .unwrap_or_else(|| err.utf8_error().to_string());
+            let raw = err.into_bytes();
+            if is_file {
+                Err(io::Error::new(io::ErrorKind::InvalidData, message).into())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    RejectedBytes {
+                        message,
+                        bytes: raw,
+                    },
+                )
+                .into())
             }
         }
     }
@@ -200,10 +355,7 @@ fn read_contents(
             let mut bytes = Vec::new();
             stream.read_to_end(&mut bytes)?;
             let plain = gunzip_all(&bytes)?;
-            let contents = String::from_utf8(plain).map_err(|err| {
-                io::Error::new(io::ErrorKind::InvalidData, err.utf8_error().to_string())
-            })?;
-            FileContents::Owned(contents)
+            owned_utf8(plain, metadata.is_file(), None)?
         }
         Compression::Zstd => {
             #[cfg(feature = "zstd")]
@@ -211,10 +363,7 @@ fn read_contents(
                 let mut bytes = Vec::new();
                 stream.read_to_end(&mut bytes)?;
                 let plain = zstd_decode_all(&bytes)?;
-                let contents = String::from_utf8(plain).map_err(|err| {
-                    io::Error::new(io::ErrorKind::InvalidData, err.utf8_error().to_string())
-                })?;
-                FileContents::Owned(contents)
+                owned_utf8(plain, metadata.is_file(), None)?
             }
             #[cfg(not(feature = "zstd"))]
             {
@@ -224,13 +373,11 @@ fn read_contents(
         Compression::None if metadata.len() < MMAP_THRESHOLD => {
             let mut bytes = Vec::with_capacity(metadata.len() as usize);
             stream.read_to_end(&mut bytes)?;
-            let contents = String::from_utf8(bytes).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "stream did not contain valid UTF-8",
-                )
-            })?;
-            FileContents::Owned(contents)
+            owned_utf8(
+                bytes,
+                metadata.is_file(),
+                Some("stream did not contain valid UTF-8"),
+            )?
         }
         Compression::None if map_large => {
             let mmap = unsafe { memmap2::Mmap::map(&file)? };

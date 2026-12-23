@@ -3860,8 +3860,13 @@ impl SharedColumn {
 /// into the same NumPy arrays during a call, each output float is one
 /// untorn value from that array, but different elements can come from
 /// different stores.
+///
+/// `spec_patch`, when set, is written as `con_spec_patch`. The builder
+/// stamps the current patch when the argument is omitted. A major 3
+/// header has no patch, so `spec_version=3` with `spec_patch` set raises
+/// `ValueError`.
 #[pyfunction]
-#[pyo3(signature = (path, columns, symbol="Cu", n_threads=None, spec_version=None))]
+#[pyo3(signature = (path, columns, symbol="Cu", n_threads=None, spec_version=None, spec_patch=None))]
 fn write_columns(
     py: Python<'_>,
     path: &str,
@@ -3869,6 +3874,7 @@ fn write_columns(
     symbol: &str,
     n_threads: Option<usize>,
     spec_version: Option<u32>,
+    spec_patch: Option<u32>,
 ) -> PyResult<()> {
     let written_spec = match spec_version {
         None => crate::CON_SPEC_VERSION,
@@ -3880,6 +3886,12 @@ fn write_columns(
             )));
         }
     };
+    if written_spec < 4 && spec_patch.is_some() {
+        return Err(PyValueError::new_err(format!(
+            "spec_patch needs spec_version {}, not {written_spec}",
+            crate::CON_SPEC_VERSION
+        )));
+    }
     let positions = columns
         .get_item("positions")?
         .ok_or_else(|| PyValueError::new_err("positions"))?;
@@ -4000,6 +4012,7 @@ fn write_columns(
                 symbol,
                 workers,
                 written_spec,
+                spec_patch,
             )
         })
         .map_err(|err| PyIOError::new_err(err.to_string()))?;
@@ -6006,14 +6019,7 @@ fn con_frame_list_stored(
 fn frame_is_one_coord_block(frame: &crate::types::ConFrame) -> bool {
     frame.header.natm_types == 1
         && frame.header.sections.is_empty()
-        && !frame.has_velocities()
-        && !frame.has_forces()
-        && !frame.has_energies()
-        && !frame.has_charges()
-        && !frame.has_spins()
-        && !frame.has_magmoms()
-        && !frame.has_displacements()
-        && !frame.has_spreads()
+        && frame.section_flags().iter().all(|present| !*present)
 }
 
 /// Run `f` on every stored frame under the list's read lock.
@@ -7382,8 +7388,7 @@ fn ase_columns_from_frame(
     let mut masses = Vec::with_capacity(n);
     let mut fixed_indices = Vec::new();
     let mut partial_fixed = Vec::new();
-    let want_vel = frame.has_velocities();
-    let want_force = frame.has_forces();
+    let [want_vel, want_force, ..] = frame.section_flags();
     let mut velocities = want_vel.then(|| Vec::with_capacity(n));
     let mut forces = want_force.then(|| Vec::with_capacity(n));
     for (index, atom) in frame.atom_data.iter().enumerate() {
@@ -10024,42 +10029,8 @@ fn read_extxyz<'py>(
     let path_owned = path.to_string();
     let workers = n_threads.unwrap_or(1);
     let mut tables = py
-        .detach(move || -> Result<_, crate::error::ConvertError> {
-            use std::io::Read;
-            let mut file = std::fs::File::open(&path_owned)
-                .map_err(|_| crate::error::ConvertError::from("read"))?;
-            let mut magic = [0u8; 4];
-            let nmagic = file
-                .read(&mut magic)
-                .map_err(|_| crate::error::ConvertError::from("read"))?;
-            if !matches!(
-                crate::compression::detect_compression(&magic[..nmagic]),
-                crate::compression::Compression::None
-            ) {
-                drop(file);
-                let bytes = crate::compression::read_file_bytes(std::path::Path::new(&path_owned))
-                    .map_err(|err| crate::error::ConvertError::from(err.to_string()))?;
-                return crate::extxyz_scan::scan_extxyz_bytes(&bytes, workers);
-            }
-            let meta = file
-                .metadata()
-                .map_err(|_| crate::error::ConvertError::from("read"))?;
-            // A pipe has no map. A proc file can report size 0 and still
-            // return bytes from read; mapping it fails or yields an empty
-            // slice. A regular file with a size is mapped. Truncating that
-            // file while the map is alive is still a SIGBUS.
-            if meta.is_file() && meta.len() > 0 {
-                // SAFETY: `file` is a regular file of nonzero length. The
-                // slice is the parse input and is dropped before return.
-                if let Ok(bytes) = unsafe { memmap2::Mmap::map(&file) } {
-                    return crate::extxyz_scan::scan_extxyz_bytes(&bytes, workers);
-                }
-            }
-            let mut bytes = Vec::new();
-            bytes.extend_from_slice(&magic[..nmagic]);
-            file.read_to_end(&mut bytes)
-                .map_err(|_| crate::error::ConvertError::from("read"))?;
-            crate::extxyz_scan::scan_extxyz_bytes(&bytes, workers)
+        .detach(move || {
+            crate::extxyz_scan::scan_extxyz_path(std::path::Path::new(&path_owned), workers)
         })
         .map_err(convert_err_to_py)?;
     let n_frames = tables.n_frames;

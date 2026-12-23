@@ -784,16 +784,6 @@ impl<W: Write> ConFrameWriter<W> {
     /// is not cloned before its rows are formatted.
     pub fn write_frame_bound(&mut self, frame: &ConFrame) -> Result<(), WriteError> {
         let spec = binding_spec(frame);
-        let flags = [
-            frame.has_velocities(),
-            frame.has_forces(),
-            frame.has_energies(),
-            frame.has_charges(),
-            frame.has_spins(),
-            frame.has_magmoms(),
-            frame.has_displacements(),
-            frame.has_spreads(),
-        ];
         let line = frame.header.prebox_header.metadata_line();
         // Energy, neb_bead, and every other metadata key live in the header.
         // A matching atom skeleton is not the same header.
@@ -804,9 +794,12 @@ impl<W: Write> ConFrameWriter<W> {
         let meta_same = self.bound.as_ref().is_some_and(|item| {
             item.spec == spec && item.meta == incoming && item.minor_raw == minor_raw
         });
+        // One pass, and only when the bound header will keep the result.
+        // The direct write below does its own pass when this is not reused.
+        let flags = self.exact_scratch.then(|| frame.section_flags());
         let reuse = self.exact_scratch
             && meta_same
-            && self.bound_flags == Some(flags)
+            && self.bound_flags == flags
             && self.bound_line.as_deref() == Some(line);
         if !reuse {
             self.bound = Some(BoundHeader {
@@ -817,11 +810,11 @@ impl<W: Write> ConFrameWriter<W> {
             if self.exact_scratch {
                 // The cached JSON also lists the sections. Drop it whenever
                 // this frame is not the one that filled the cache.
-                if !meta_same || self.bound_flags != Some(flags) {
+                if !meta_same || self.bound_flags != flags {
                     self.metadata_cache = None;
                 }
-                self.bound_flags = Some(flags);
-                self.bound_vel = Some(flags[0]);
+                self.bound_flags = flags;
+                self.bound_vel = flags.map(|item| item[0]);
                 self.bound_line = Some(line.to_string());
                 self.bound_no_lattice = None;
             }
@@ -901,6 +894,11 @@ impl<W: Write> ConFrameWriter<W> {
         // A frame read from a file keeps the ids it had, including repeats
         // (CON-id.13). A frame built in memory must still emit unique ids
         // (CON-id.3).
+        // A coordinate frame's ids are `0..n`. That walk already touches
+        // every atom, so it also reads the tail word and records any
+        // private section. The write does not load those words again.
+        // When every tail is plain the section decision is the columns alone.
+        let mut scanned_flags = None;
         if !self.exact_scratch && !frame.header.ids_from_file {
             if parallel_rows {
                 // Ids are unique across the whole frame. A per-component pass
@@ -909,7 +907,16 @@ impl<W: Write> ConFrameWriter<W> {
                     ensure_unique_ids(&frame.atom_data, self.atom_workers)?;
                 }
             } else {
-                ensure_unique_ids(&frame.atom_data, 1)?;
+                let covered = frame.covered_sections();
+                match crate::types::serial_id_tails(&frame.atom_data, covered) {
+                    crate::types::SerialIdTails::Dense(flags) => {
+                        scanned_flags = Some(flags);
+                    }
+                    crate::types::SerialIdTails::Gap(flags) => {
+                        ensure_unique_ids(&frame.atom_data, 1)?;
+                        scanned_flags = Some(flags);
+                    }
+                }
             }
         }
         let prec = self.float_format;
@@ -920,6 +927,16 @@ impl<W: Write> ConFrameWriter<W> {
             .as_ref()
             .map(|item| item.spec)
             .unwrap_or(frame.header.spec_version);
+        // Columns, or the private sections recorded by the id walk above.
+        // A plain coordinate frame's flags are the columns alone.
+        let section_flags = if keep_bound {
+            self.bound_flags.unwrap_or_else(|| frame.section_flags())
+        } else if let Some(flags) = scanned_flags {
+            debug_assert_eq!(flags, frame.section_flags());
+            flags
+        } else {
+            frame.section_flags()
+        };
         // The direct writer keeps one header for a uniform trajectory.
         // Rebuilding the map on every frame showed up in the 8-thread wall.
         let skip_refresh = keep_bound && self.metadata_cache.is_some();
@@ -932,21 +949,7 @@ impl<W: Write> ConFrameWriter<W> {
                 (&owned_meta, frame.header.metadata.huge_minor_raw())
             };
             if spec_version >= 2 {
-                self.refresh_metadata_cache(
-                    spec_version,
-                    metadata,
-                    minor_raw,
-                    [
-                        frame.has_velocities(),
-                        frame.has_forces(),
-                        frame.has_energies(),
-                        frame.has_charges(),
-                        frame.has_spins(),
-                        frame.has_magmoms(),
-                        frame.has_displacements(),
-                        frame.has_spreads(),
-                    ],
-                )?;
+                self.refresh_metadata_cache(spec_version, metadata, minor_raw, section_flags)?;
             }
         }
         if keep_bound {
@@ -962,29 +965,7 @@ impl<W: Write> ConFrameWriter<W> {
             has_mm,
             has_dsp,
             has_spr,
-        ] = if self.keep_bound {
-            self.bound_flags.unwrap_or([
-                frame.has_velocities(),
-                frame.has_forces(),
-                frame.has_energies(),
-                frame.has_charges(),
-                frame.has_spins(),
-                frame.has_magmoms(),
-                frame.has_displacements(),
-                frame.has_spreads(),
-            ])
-        } else {
-            [
-                frame.has_velocities(),
-                frame.has_forces(),
-                frame.has_energies(),
-                frame.has_charges(),
-                frame.has_spins(),
-                frame.has_magmoms(),
-                frame.has_displacements(),
-                frame.has_spreads(),
-            ]
-        };
+        ] = section_flags;
         let mut blocks = 1usize;
         if has_vel {
             blocks += 1;
@@ -2203,21 +2184,7 @@ fn binding_header_bytes_at(frame: &ConFrame, spec: u32) -> Result<Vec<u8>, Write
         meta.remove(meta::CON_SPEC_PATCH);
     }
     let mut writer = ConFrameWriter::new(Vec::<u8>::new());
-    writer.refresh_metadata_cache(
-        spec,
-        &meta,
-        minor_raw.as_deref(),
-        [
-            frame.has_velocities(),
-            frame.has_forces(),
-            frame.has_energies(),
-            frame.has_charges(),
-            frame.has_spins(),
-            frame.has_magmoms(),
-            frame.has_displacements(),
-            frame.has_spreads(),
-        ],
-    )?;
+    writer.refresh_metadata_cache(spec, &meta, minor_raw.as_deref(), frame.section_flags())?;
     let (boxl, angles) = written_box(frame);
     crate::types::check_cell_finite(&boxl, "boxl", &angles, "angles")
         .map_err(WriteError::Format)?;
@@ -4303,6 +4270,7 @@ fn format_column_parallel(
     (coord, side)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn column_header(
     cell: &[f64],
     counts: &[usize],
@@ -4311,6 +4279,7 @@ fn column_header(
     has_velocity: bool,
     has_force: bool,
     written_spec: u32,
+    written_patch: Option<u32>,
 ) -> Result<Vec<u8>, WriteError> {
     let mut builder =
         ConFrameBuilder::new([cell[0], cell[1], cell[2]], [cell[3], cell[4], cell[5]]);
@@ -4324,7 +4293,18 @@ fn column_header(
     if has_force {
         builder.with_force([0.0, 0.0, 0.0]);
     }
+    // The builder stamps the current patch unless `con_spec_patch` is set.
+    if let Some(patch) = written_patch {
+        let mut given = BTreeMap::new();
+        given.insert(
+            meta::CON_SPEC_PATCH.to_string(),
+            Value::from(u64::from(patch)),
+        );
+        builder.metadata(given);
+    }
     let mut frame = builder.build().map_err(WriteError::Format)?;
+    let kept_patch =
+        written_patch.and_then(|_| frame.header.metadata.to_map().remove(meta::CON_SPEC_PATCH));
     frame.header.natm_types = counts.len();
     frame.header.natms_per_type = counts.to_vec();
     frame.header.masses_per_type = mass_values.to_vec();
@@ -4337,6 +4317,9 @@ fn column_header(
     let mut metadata = BTreeMap::new();
     metadata.insert(meta::CON_SPEC_MINOR.to_string(), json!(1));
     metadata.insert(meta::CON_SPEC_VERSION.to_string(), json!(2));
+    if let Some(patch) = kept_patch {
+        metadata.insert(meta::CON_SPEC_PATCH.to_string(), patch);
+    }
     frame.header.metadata = crate::types::FrameMeta::from_map(metadata);
     binding_header_bytes_at(&frame, written_spec)
 }
@@ -4373,6 +4356,7 @@ pub fn write_binding_columns(
         symbol,
         workers,
         crate::CON_SPEC_VERSION,
+        None,
     )?;
     publish_new(path, WriteError::Io, |file| {
         file.write_all(&file_bytes).map_err(WriteError::Io)
@@ -4397,6 +4381,7 @@ pub(crate) fn format_binding_columns(
     symbol: &str,
     workers: usize,
     written_spec: u32,
+    written_patch: Option<u32>,
 ) -> Result<(), WriteError> {
     let workers = if workers == 0 {
         physical_cores()
@@ -4422,6 +4407,7 @@ pub(crate) fn format_binding_columns(
             vel.is_some(),
             force.is_some(),
             written_spec,
+            written_patch,
         )?;
         file_bytes.extend_from_slice(&header);
         let mut offset = 0usize;
@@ -5294,16 +5280,53 @@ fn packed_float_widths(frame: &ConFrame) -> Option<usize> {
     );
     sum += optional_column_width(frame.charges.is_present().then(|| &*frame.charges));
     sum += optional_column_width(frame.spins.is_present().then(|| &*frame.spins));
-    // A section stored only on the atom tail is still emitted.
-    if !frame.velocities.is_present() && frame.has_velocities() {
+    // A section stored only on the atom tail is still emitted. The column
+    // path above already counted a present column, so this adds only the
+    // private values. Missing atoms are written as zero, and those zeros
+    // have a width too.
+    let flags = frame.section_flags();
+    if !frame.velocities.is_present() && flags[0] {
         for atom in &frame.atom_data {
             let [x, y, z] = atom.velocity().unwrap_or([0.0; 3]);
             sum += round_trip_width(x) + round_trip_width(y) + round_trip_width(z);
         }
     }
-    if !frame.forces.is_present() && frame.has_forces() {
+    if !frame.forces.is_present() && flags[1] {
         for atom in &frame.atom_data {
             let [x, y, z] = atom.force().unwrap_or([0.0; 3]);
+            sum += round_trip_width(x) + round_trip_width(y) + round_trip_width(z);
+        }
+    }
+    if !frame.atom_energies.is_present() && flags[2] {
+        for atom in &frame.atom_data {
+            sum += round_trip_width(atom.energy().unwrap_or(0.0));
+        }
+    }
+    if !frame.charges.is_present() && flags[3] {
+        for atom in &frame.atom_data {
+            sum += round_trip_width(atom.charge().unwrap_or(0.0));
+        }
+    }
+    if !frame.spins.is_present() && flags[4] {
+        for atom in &frame.atom_data {
+            sum += round_trip_width(atom.spin().unwrap_or(0.0));
+        }
+    }
+    if !frame.magmoms.is_present() && flags[5] {
+        for atom in &frame.atom_data {
+            let [x, y, z] = atom.magmom().unwrap_or([0.0; 3]);
+            sum += round_trip_width(x) + round_trip_width(y) + round_trip_width(z);
+        }
+    }
+    if !frame.displacements.is_present() && flags[6] {
+        for atom in &frame.atom_data {
+            let [x, y, z] = atom.displacement().unwrap_or([0.0; 3]);
+            sum += round_trip_width(x) + round_trip_width(y) + round_trip_width(z);
+        }
+    }
+    if !frame.spreads.is_present() && flags[7] {
+        for atom in &frame.atom_data {
+            let [x, y, z] = atom.spread().unwrap_or([0.0; 3]);
             sum += round_trip_width(x) + round_trip_width(y) + round_trip_width(z);
         }
     }
@@ -5335,7 +5358,7 @@ fn optional_column_width(storage: Option<&crate::storage_dtype::Array1Storage>) 
 }
 
 /// Non-float text matches `reference`, so one formatted frame prices it.
-fn same_packed_shape(reference: &ConFrame, frame: &ConFrame) -> bool {
+fn same_packed_shape(reference: &ConFrame, reference_flags: [bool; 8], frame: &ConFrame) -> bool {
     if frame.atom_data.len() != reference.atom_data.len()
         || frame.atom_data.is_empty()
         || frame.header.spec_version != reference.header.spec_version
@@ -5346,14 +5369,7 @@ fn same_packed_shape(reference: &ConFrame, frame: &ConFrame) -> bool {
         || frame.header.prebox_header.metadata_line()
             != reference.header.prebox_header.metadata_line()
         || frame.header.postbox_header != reference.header.postbox_header
-        || frame.has_velocities() != reference.has_velocities()
-        || frame.has_forces() != reference.has_forces()
-        || frame.has_energies() != reference.has_energies()
-        || frame.has_charges() != reference.has_charges()
-        || frame.has_spins() != reference.has_spins()
-        || frame.has_magmoms() != reference.has_magmoms()
-        || frame.has_displacements() != reference.has_displacements()
-        || frame.has_spreads() != reference.has_spreads()
+        || frame.section_flags() != reference_flags
         || !ids_are_dense(&frame.atom_data, 1)
     {
         return false;
@@ -5389,6 +5405,7 @@ fn packed_frame_lengths(
     if reference.atom_data.is_empty() || !ids_are_dense(&reference.atom_data, 1) {
         return None;
     }
+    let reference_flags = reference.section_flags();
     let workers = workers.max(1).min(frames.len());
     let shape_ok = std::thread::scope(|scope| {
         let mut guards = Vec::with_capacity(workers);
@@ -5398,7 +5415,7 @@ fn packed_frame_lengths(
             guards.push(scope.spawn(move || {
                 frames[start..end]
                     .iter()
-                    .all(|frame| same_packed_shape(reference, frame))
+                    .all(|frame| same_packed_shape(reference, reference_flags, frame))
             }));
         }
         guards
@@ -6090,29 +6107,10 @@ fn write_group<W: Write>(
 
 fn loose_frame_bytes(frame: &ConFrame) -> usize {
     let mut blocks = 1usize;
-    if frame.has_velocities() {
-        blocks += 1;
-    }
-    if frame.has_forces() {
-        blocks += 1;
-    }
-    if frame.has_energies() {
-        blocks += 1;
-    }
-    if frame.has_charges() {
-        blocks += 1;
-    }
-    if frame.has_spins() {
-        blocks += 1;
-    }
-    if frame.has_magmoms() {
-        blocks += 1;
-    }
-    if frame.has_displacements() {
-        blocks += 1;
-    }
-    if frame.has_spreads() {
-        blocks += 1;
+    for present in frame.section_flags() {
+        if present {
+            blocks += 1;
+        }
     }
     256 + frame
         .atom_data

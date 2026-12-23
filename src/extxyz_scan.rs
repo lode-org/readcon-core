@@ -58,10 +58,22 @@ fn trim(bytes: &[u8]) -> &[u8] {
     &bytes[start..end]
 }
 
+/// A number may end only at the end of the slice or at whitespace.
+///
+/// `fast_float2::parse_partial` stops at the first byte that cannot
+/// continue a number, so `1e2.3` parses as `1e2` with `.3` left over.
+#[inline(always)]
+fn ends_at_boundary(bytes: &[u8], consumed: usize) -> bool {
+    consumed == bytes.len() || bytes[consumed].is_ascii_whitespace()
+}
+
 fn parse_f64(bytes: &[u8]) -> Result<f64, String> {
-    let (value, _consumed) =
+    let (value, consumed) =
         fast_float2::parse_partial::<f64, _>(bytes).map_err(|_| "float".to_string())?;
     // fast_float2 only returns Ok after consuming at least one digit.
+    if !ends_at_boundary(bytes, consumed) {
+        return Err("float".to_string());
+    }
     Ok(value)
 }
 
@@ -76,25 +88,68 @@ fn usize_count(value: f64) -> Option<usize> {
     Some(value as usize)
 }
 
+/// Index of the quote that closes the span opened just before `from`.
+///
+/// A backslash keeps the next byte out of the way, so `\"` stays inside the
+/// span. `None` when the line ends first.
+fn closing_quote(line: &[u8], from: usize) -> Option<usize> {
+    let mut index = from;
+    while index < line.len() {
+        match line[index] {
+            b'\\' => index += 2,
+            b'"' => return Some(index),
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+/// The value that follows `key` at `mark`: the bytes inside a quoted
+/// span, or the rest of a bare token.
+fn value_after(line: &[u8], mark: usize) -> &[u8] {
+    if line.get(mark) == Some(&b'"') {
+        let start = mark + 1;
+        let end = closing_quote(line, start).unwrap_or(line.len());
+        return &line[start..end];
+    }
+    let end = line[mark..]
+        .iter()
+        .position(|byte| byte.is_ascii_whitespace())
+        .map_or(line.len(), |offset| mark + offset);
+    &line[mark..end]
+}
+
+/// The value of `key` on a comment line.
+///
+/// A key counts only at the start of a token, or right after a closing
+/// quote, and outside a quoted span, so a quoted value such as
+/// `comment="Properties=..."` cannot hide the real key. A backslash escapes
+/// a quote inside a span. A quote that never closes is searched as plain
+/// text after its opening, wherever the key sits, as it always was.
 fn quoted_after<'a>(line: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
     let mut index = 0;
-    while index + key.len() <= line.len() {
-        if &line[index..index + key.len()] == key {
-            let mut mark = index + key.len();
-            if mark < line.len() && line[mark] == b'"' {
-                mark += 1;
-                let start = mark;
-                while mark < line.len() && line[mark] != b'"' {
-                    mark += 1;
-                }
-                return Some(&line[start..mark]);
-            }
-            let start = mark;
-            while mark < line.len() && !line[mark].is_ascii_whitespace() {
-                mark += 1;
-            }
-            return Some(&line[start..mark]);
+    let mut token_start = true;
+    while index < line.len() {
+        if token_start && line[index..].starts_with(key) {
+            return Some(value_after(line, index + key.len()));
         }
+        if line[index] == b'"' {
+            match closing_quote(line, index + 1) {
+                Some(end) => {
+                    index = end + 1;
+                    token_start = true;
+                    continue;
+                }
+                None => {
+                    let rest = &line[index + 1..];
+                    return rest
+                        .windows(key.len())
+                        .position(|window| window == key)
+                        .map(|at| value_after(line, index + 1 + at + key.len()));
+                }
+            }
+        }
+        token_start = line[index].is_ascii_whitespace();
         index += 1;
     }
     None
@@ -191,6 +246,9 @@ fn lattice_cell(lattice: &[u8], frame: usize) -> Result<[f64; 6], ConvertError> 
         rest = trim(rest);
         let (value, consumed) =
             fast_float2::parse_partial::<f64, _>(rest).map_err(|_| "lattice".to_string())?;
+        if !ends_at_boundary(rest, consumed) {
+            return Err("lattice".to_string().into());
+        }
         *slot = value;
         rest = rest.get(consumed..).unwrap_or(b"");
     }
@@ -268,8 +326,11 @@ fn intern_symbol(pool: &mut Vec<String>, token: &[u8]) -> u32 {
 }
 
 fn parse_token_f64(token: &[u8]) -> Result<f64, String> {
-    let (value, _) =
+    let (value, consumed) =
         fast_float2::parse_partial::<f64, _>(token).map_err(|_| "float".to_string())?;
+    if !ends_at_boundary(token, consumed) {
+        return Err("float".to_string());
+    }
     Ok(value)
 }
 
@@ -331,6 +392,57 @@ pub struct SpeciesBatch {
 /// and the frame. [`ConvertError::Message`] for any other malformed input.
 pub fn scan_extxyz_bytes(bytes: &[u8], workers: usize) -> Result<XyzTables, ConvertError> {
     tables_from_extxyz_bytes_reporting(bytes, workers, None)
+}
+
+/// Scan the extended-XYZ file at `path` on `workers` workers.
+///
+/// This is the body of the Python `read_extxyz` reader. Gzip and zstd input
+/// is decoded first, and a regular file of nonzero length is mapped.
+///
+/// A regular file is probed with one `read`, and gzip or zstd input is
+/// opened again for the decoder. Anything else, such as a named pipe, is
+/// opened once. The second open of a pipe waits for a new writer, and the
+/// bytes already queued are lost. A pipe is not probed: it is read to the
+/// end and the magic bytes are checked on that buffer, since one `read`
+/// can return a single magic byte.
+pub fn scan_extxyz_path(path: &Path, workers: usize) -> Result<XyzTables, ConvertError> {
+    use std::io::Read;
+    let read_failed = |_: std::io::Error| ConvertError::from("read");
+    let mut file = std::fs::File::open(path).map_err(read_failed)?;
+    let meta = file.metadata().map_err(read_failed)?;
+    if !meta.is_file() {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(read_failed)?;
+        let bytes = crate::compression::inflate_owned(bytes)
+            .map_err(|err| ConvertError::from(err.to_string()))?;
+        return scan_extxyz_bytes(&bytes, workers);
+    }
+    let probe = crate::compression::probe_magic(&mut file, Some(true)).map_err(read_failed)?;
+    let magic = probe.bytes();
+    if !matches!(
+        crate::compression::detect_compression(magic),
+        crate::compression::Compression::None
+    ) {
+        drop(file);
+        let bytes = crate::compression::read_file_bytes(path)
+            .map_err(|err| ConvertError::from(err.to_string()))?;
+        return scan_extxyz_bytes(&bytes, workers);
+    }
+    // A proc file can report size 0 and still return bytes from read;
+    // mapping it fails or yields an empty slice. A regular file with a
+    // size is mapped. Truncating that file while the map is alive is
+    // still a SIGBUS.
+    if meta.len() > 0 {
+        // SAFETY: `file` is a regular file of nonzero length. The
+        // slice is the parse input and is dropped before return.
+        if let Ok(bytes) = unsafe { memmap2::Mmap::map(&file) } {
+            return scan_extxyz_bytes(&bytes, workers);
+        }
+    }
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(magic);
+    file.read_to_end(&mut bytes).map_err(read_failed)?;
+    scan_extxyz_bytes(&bytes, workers)
 }
 
 /// [`scan_extxyz_bytes`] with the error as its text.
@@ -1725,7 +1837,7 @@ fn write_stream_line(
     ids.push(intern_packed(pool, keys, &line[start..index]));
     for slot in slots {
         for k in 0..slot.width {
-            let Some(value) = next_number(line, &mut index) else {
+            let Some(value) = next_number_fast(line, &mut index) else {
                 return false;
             };
             if slot.base == 0 {
@@ -1980,7 +2092,7 @@ fn push_stream_atom(
     ids.push(intern_symbol(pool, &line[start..index]));
     for (slot, spec) in specs.iter().enumerate().skip(1) {
         for _ in 0..spec.width {
-            let Some(value) = next_number(line, &mut index) else {
+            let Some(value) = next_number_fast(line, &mut index) else {
                 return false;
             };
             if spec.name == "pos" {
@@ -1998,8 +2110,11 @@ fn push_stream_atom(
     index == line.len()
 }
 
+/// The stream parser. Eighteen digits still fit in the significand; the
+/// nineteenth returns [`None`] so the general scanner reads that line.
+/// A long fraction is rounded from the decimal digits after the loop.
 #[inline(always)]
-fn next_number(line: &[u8], index: &mut usize) -> Option<f64> {
+fn next_number_fast(line: &[u8], index: &mut usize) -> Option<f64> {
     let bytes = line;
     let mut i = *index;
     while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
@@ -2047,13 +2162,27 @@ fn next_number(line: &[u8], index: &mut usize) -> Option<f64> {
                 scale += 1;
                 i += 1;
             }
+            if !ends_at_boundary(bytes, i) {
+                return None;
+            }
+            // A significand that fits in 53 bits casts exactly, and the
+            // power of ten is exact, so one division matches `str::parse`.
+            // A long fraction (15 or more digits after the point) is the
+            // shape of the slow files, so that test is uniform there and
+            // never fires on a short fraction. A huge integer part with a
+            // short fraction is caught by the significand instead.
+            if scale >= 15 || magnitude > (1u64 << 53) {
+                return finish_long_fraction(
+                    bytes, number_at, index, negative, magnitude, scale, i,
+                );
+            }
             let value = magnitude as f64 / POW10[scale as usize];
             *index = i;
             return Some(if negative { -value } else { value });
         } else if byte == b'e' || byte == b'E' {
             let (value, consumed) =
                 fast_float2::parse_partial::<f64, _>(&bytes[number_at..]).ok()?;
-            if !value.is_finite() {
+            if !value.is_finite() || !ends_at_boundary(&bytes[number_at..], consumed) {
                 return None;
             }
             *index = number_at + consumed;
@@ -2062,9 +2191,85 @@ fn next_number(line: &[u8], index: &mut usize) -> Option<f64> {
             break;
         }
     }
+    if !ends_at_boundary(bytes, i) {
+        return None;
+    }
     *index = i;
     let value = magnitude as f64;
     Some(if negative { -value } else { value })
+}
+
+/// Same bits as [`next_number_fast`] for a short token. A token of 19 or
+/// more digits, which the fast scanner refuses, is read here instead.
+#[cfg(test)]
+fn next_number(line: &[u8], index: &mut usize) -> Option<f64> {
+    let saved = *index;
+    if let Some(value) = next_number_fast(line, index) {
+        return Some(value);
+    }
+    *index = saved;
+    let mut start = saved;
+    while start < line.len() && (line[start] == b' ' || line[start] == b'\t') {
+        start += 1;
+    }
+    if !has_at_least_n_digits(&line[start..], 19) {
+        return None;
+    }
+    next_number_slow(line, start, index)
+}
+
+#[cfg(test)]
+fn has_at_least_n_digits(bytes: &[u8], n: u32) -> bool {
+    let mut digits = 0u32;
+    for &byte in bytes {
+        if byte == b' ' || byte == b'\t' || byte == b'\n' || byte == b'\r' {
+            break;
+        }
+        if byte.is_ascii_digit() {
+            digits += 1;
+            if digits >= n {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Fraction whose cast would round before the division.
+///
+/// Out of line and cold, so the digit loop of a short fraction does not
+/// carry this body. A long file pays one call per value.
+#[cold]
+#[inline(never)]
+fn finish_long_fraction(
+    bytes: &[u8],
+    number_at: usize,
+    index: &mut usize,
+    negative: bool,
+    magnitude: u64,
+    scale: u32,
+    end: usize,
+) -> Option<f64> {
+    let exp = -(scale as i32);
+    if let Some(value) = crate::fast_dec::f64_from_parts(negative, magnitude, exp) {
+        *index = end;
+        return Some(value);
+    }
+    next_number_slow(bytes, number_at, index)
+}
+
+/// A token the product step cannot round, or one with 19 or more digits.
+/// `fast_float2` matches `str::parse`, and a token that does not end at the
+/// end of the field or at whitespace is refused.
+#[inline(never)]
+#[cold]
+fn next_number_slow(bytes: &[u8], number_at: usize, index: &mut usize) -> Option<f64> {
+    let (value, consumed) = fast_float2::parse_partial::<f64, _>(&bytes[number_at..]).ok()?;
+    if !value.is_finite() || !ends_at_boundary(&bytes[number_at..], consumed) {
+        return None;
+    }
+    *index = number_at + consumed;
+    Some(value)
 }
 
 fn line_span(bytes: &[u8], start: usize) -> Option<(usize, &[u8])> {
@@ -2080,8 +2285,10 @@ fn line_span(bytes: &[u8], start: usize) -> Option<(usize, &[u8])> {
     Some((next, &bytes[start..line_end]))
 }
 
-/// Symbol, xyz, and the optional mass. `None` means the general scanner
-/// must see this line: the float spelling is not a clean token.
+/// Symbol, xyz, and the optional mass. A NaN or infinite number is kept and
+/// a field after the last column is ignored, as in the one-worker reader.
+/// `None` means the line is malformed: a number is missing or is not a
+/// whole token.
 fn species_pos_fields(line: &[u8], nfloat: usize) -> Option<(&[u8], [f64; 3], Option<f64>)> {
     let mut i = 0usize;
     while i < line.len() && line[i].is_ascii_whitespace() {
@@ -2104,12 +2311,6 @@ fn species_pos_fields(line: &[u8], nfloat: usize) -> Option<(&[u8], [f64; 3], Op
     } else {
         None
     };
-    while i < line.len() && line[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if i != line.len() {
-        return None;
-    }
     Some((sym, xyz, mass))
 }
 
@@ -2121,7 +2322,7 @@ fn next_float(line: &[u8], i: &mut usize) -> Option<f64> {
         return None;
     }
     let (value, consumed) = fast_float2::parse_partial::<f64, _>(&line[*i..]).ok()?;
-    if consumed == 0 || !value.is_finite() {
+    if consumed == 0 {
         return None;
     }
     let boundary = *i + consumed == line.len() || line[*i + consumed].is_ascii_whitespace();
@@ -3097,6 +3298,558 @@ H 1.0 0.0 0.0
         )
         .unwrap();
         assert_eq!(parallel_bytes, serial_bytes);
+    }
+
+    const BOUNDARY_FRAME: &str = "Lattice=\"1 0 0 0 1 0 0 0 1\" Properties=species:S:1:pos:R:3";
+
+    fn assert_rejected_on_both_worker_counts(bytes: &[u8]) {
+        for workers in [1, 2] {
+            assert!(
+                scan_extxyz_bytes(bytes, workers).is_err(),
+                "workers={workers} accepted {:?}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+    }
+
+    const HIDDEN_KEY_PLAIN: &[u8] = b"1\nLattice=\"1 0 0 0 1 0 0 0 1\" comment=\"Properties=species:S:1:pos:R:3\" Properties=species:S:1:pos:R:3:forces:R:3\nH 0 0 0 0.1 0.2 0.3\n";
+    const HIDDEN_KEY_ESCAPED: &[u8] = b"1\nLattice=\"1 0 0 0 1 0 0 0 1\" comment=\"say \\\"Properties=species:S:1:pos:R:3\\\" more\" Properties=species:S:1:pos:R:3:forces:R:3\nH 0 0 0 0.1 0.2 0.3\n";
+
+    fn assert_forces_survive(bytes: &[u8]) {
+        for workers in [1, 2] {
+            let tables = scan_extxyz_bytes(bytes, workers).unwrap();
+            assert_eq!(tables.positions, vec![0.0, 0.0, 0.0], "workers={workers}");
+            let forces = tables
+                .columns
+                .iter()
+                .find(|column| column.name == "forces")
+                .expect("forces column");
+            assert_eq!(forces.real, vec![0.1, 0.2, 0.3], "workers={workers}");
+        }
+    }
+
+    #[test]
+    fn an_exponent_followed_by_a_second_dot_is_rejected() {
+        // Reproducer A: `1e2` then `.3`.
+        let species_pos = format!("1\n{BOUNDARY_FRAME}\nH 1e2.3 0 0\n");
+        assert_rejected_on_both_worker_counts(species_pos.as_bytes());
+        let with_forces = format!("1\n{BOUNDARY_FRAME}:forces:R:3\nH 1e2.3 0 0 0 0 0\n");
+        assert_rejected_on_both_worker_counts(with_forces.as_bytes());
+    }
+
+    #[test]
+    fn a_lattice_entry_with_trailing_text_is_rejected() {
+        // Reproducer B: `1foo` is not a finished lattice entry.
+        let text = b"1\nLattice=\"1 0 0 0 1 0 0 0 1foo\" Properties=species:S:1:pos:R:3\nH 0 0 0\n";
+        assert_rejected_on_both_worker_counts(text);
+        assert!(lattice_cell(b"1 0 0 0 1 0 0 0 1foo", 0).is_err());
+        assert!(lattice_cell(b"1 0 0 0 1 0 0 0 1", 0).is_ok());
+    }
+
+    #[test]
+    fn an_atom_count_with_trailing_text_is_rejected() {
+        // Reproducer C: `2abc` is not a finished count.
+        let text = format!("2abc\n{BOUNDARY_FRAME}\nH 0 0 0\nHe 1 0 0\n");
+        assert_rejected_on_both_worker_counts(text.as_bytes());
+        assert!(parse_f64(b"2abc").is_err());
+        assert!(parse_f64(b"2").is_ok());
+        assert!(parse_token_f64(b"1.5x").is_err());
+        assert!(parse_token_f64(b"1.5e3").is_ok());
+    }
+
+    #[test]
+    fn one_and_two_workers_agree_on_clean_and_unclean_numbers() {
+        let unclean = [
+            "H 1e2.3 0 0",
+            "H 1e2e3 0 0",
+            "H 1d0 0 0",
+            "H 1.5-2 3",
+            "H 1-2 3",
+            "H 1.5+2 3",
+            "H 1e2-3 0",
+            "H 1e2x 0 0",
+            "H 1.5x 0 0",
+            "H 1x 0 0",
+            "H 0 0",
+        ];
+        for line in unclean {
+            let text = format!("1\n{BOUNDARY_FRAME}\n{line}\n");
+            for workers in [1, 2] {
+                let got = scan_extxyz_bytes(text.as_bytes(), workers);
+                assert!(got.is_err(), "{workers} workers took {line}");
+            }
+        }
+        for token in ["1e2", "1.5E-3", "-2", "+3", "-4.5E1", "0.1", "1e-320"] {
+            let text = format!("1\n{BOUNDARY_FRAME}\nH {token} 0 0\n");
+            let want = token.parse::<f64>().unwrap().to_bits();
+            for workers in [1, 2] {
+                let tables = scan_extxyz_bytes(text.as_bytes(), workers).unwrap();
+                assert_eq!(tables.positions[0].to_bits(), want, "{workers} {token}");
+            }
+        }
+    }
+
+    /// The one-worker reader keeps a finished NaN or infinite coordinate and
+    /// ignores a field after the last column. Two workers must do the same,
+    /// on one frame, on several frames, and on one frame split by atoms.
+    #[test]
+    fn two_workers_keep_non_finite_coordinates_and_skip_extra_fields() {
+        let lines = [
+            "H nan 0 0",
+            "H -inf 0 0",
+            "H 1e999 0 0",
+            "H 0 0 0 5",
+            "H 0 0 0 xyz",
+            "H 0 0 0 nan",
+        ];
+        // A uniform file keeps one symbol instead of an id per atom.
+        let symbols = |tables: &XyzTables| -> Vec<String> {
+            match &tables.uniform_species {
+                Some(symbol) => vec![symbol.clone(); tables.positions.len() / 3],
+                None => tables
+                    .species_ids
+                    .iter()
+                    .map(|id| tables.species_pool[*id as usize].clone())
+                    .collect(),
+            }
+        };
+        for line in lines {
+            let small = format!("2\n{BOUNDARY_FRAME}\n{line}\nH 1 2 3\n");
+            let wide = format!(
+                "4096\n{BOUNDARY_FRAME}\n{line}\n{}",
+                "H 1 2 3\n".repeat(4095)
+            );
+            for text in [small.clone(), small.repeat(2), wide] {
+                let one = scan_extxyz_bytes(text.as_bytes(), 1).unwrap();
+                let two = scan_extxyz_bytes(text.as_bytes(), 2).unwrap();
+                let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&one.positions), bits(&two.positions), "{line}");
+                assert_eq!(symbols(&one), symbols(&two), "{line}");
+            }
+        }
+    }
+
+    const ULP_FRAME: &str = "Lattice=\"1 0 0 0 1 0 0 0 1\" Properties=species:S:1:pos:R:3";
+
+    /// A fixed-seed generator, so a failure repeats.
+    fn next_random(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *state >> 33
+    }
+
+    /// A decimal with 15 to 14 + spread digits, an optional minus sign, and
+    /// one to three digits before the point. A file with a token of 18 or
+    /// more digits leaves the fast scanner, so scans use a spread of 3.
+    fn random_decimal(state: &mut u64, spread: u64) -> String {
+        let digits = 15 + (next_random(state) % spread) as usize;
+        let int_digits = 1 + (next_random(state) % 3) as usize;
+        let mut text = String::new();
+        if next_random(state) % 2 == 0 {
+            text.push('-');
+        }
+        for index in 0..digits {
+            if index == int_digits {
+                text.push('.');
+            }
+            let digit = if index == 0 {
+                1 + next_random(state) % 9
+            } else {
+                next_random(state) % 10
+            };
+            text.push(char::from(b'0' + digit as u8));
+        }
+        text
+    }
+
+    fn assert_positions_are_the_bits_of_str_parse(text: &str, tokens: &[String]) {
+        for workers in [2, 1] {
+            let tables = scan_extxyz_bytes(text.as_bytes(), workers).unwrap();
+            assert_eq!(tables.positions.len(), tokens.len(), "workers={workers}");
+            for (value, token) in tables.positions.iter().zip(tokens) {
+                let expected: f64 = token.parse().unwrap();
+                assert_eq!(
+                    value.to_bits(),
+                    expected.to_bits(),
+                    "workers={workers} token={token}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_decimals_from_the_audit_store_the_bits_of_str_parse() {
+        let tokens: Vec<String> = [
+            "9.354977936954821",
+            "0.5",
+            "-2",
+            "-9.969400671117887",
+            "1",
+            "0",
+        ]
+        .iter()
+        .map(|token| token.to_string())
+        .collect();
+        let text = format!(
+            "2\n{ULP_FRAME}\nH {} {} {}\nHe {} {} {}\n",
+            tokens[0], tokens[1], tokens[2], tokens[3], tokens[4], tokens[5]
+        );
+        assert_positions_are_the_bits_of_str_parse(&text, &tokens);
+    }
+
+    #[test]
+    fn next_number_matches_str_parse_on_random_long_decimals() {
+        let mut state = 0x5eed_u64;
+        for _ in 0..4000 {
+            let token = random_decimal(&mut state, 5);
+            let expected: f64 = token.parse().unwrap();
+            let mut index = 0;
+            let value = next_number(token.as_bytes(), &mut index).expect(&token);
+            assert_eq!(value.to_bits(), expected.to_bits(), "token={token}");
+            assert_eq!(index, token.len(), "token={token}");
+        }
+    }
+
+    #[test]
+    fn random_long_decimals_read_the_same_on_one_and_two_workers() {
+        let mut state = 0xdec1_u64;
+        for spread in [3, 5] {
+            let tokens: Vec<String> = (0..4500)
+                .map(|_| random_decimal(&mut state, spread))
+                .collect();
+            let mut text = format!("1500\n{ULP_FRAME}\n");
+            for atom in tokens.chunks(3) {
+                text.push_str(&format!("C {} {} {}\n", atom[0], atom[1], atom[2]));
+            }
+            assert_positions_are_the_bits_of_str_parse(&text, &tokens);
+        }
+    }
+
+    #[test]
+    fn a_file_over_one_mebibyte_of_long_decimals_matches_str_parse() {
+        let mut state = 0xb16_u64;
+        let mut tokens = Vec::new();
+        let mut text = String::new();
+        while text.len() < (1 << 20) + (1 << 16) {
+            let frame: Vec<String> = (0..3).map(|_| random_decimal(&mut state, 3)).collect();
+            text.push_str(&format!(
+                "1\n{ULP_FRAME}\nN {} {} {}\n",
+                frame[0], frame[1], frame[2]
+            ));
+            tokens.extend(frame);
+        }
+        assert_positions_are_the_bits_of_str_parse(&text, &tokens);
+        #[cfg(feature = "parallel")]
+        {
+            let tables = scan_extxyz_bytes(text.as_bytes(), 4).unwrap();
+            for (value, token) in tables.positions.iter().zip(&tokens) {
+                let expected: f64 = token.parse().unwrap();
+                assert_eq!(
+                    value.to_bits(),
+                    expected.to_bits(),
+                    "workers=4 token={token}"
+                );
+            }
+        }
+    }
+
+    /// `shortest` to `shortest + spread - 1` digits with the point anywhere after
+    /// the first digit. A token with no point gets an exponent about half
+    /// the time.
+    fn random_token(state: &mut u64, shortest: usize, spread: u64) -> String {
+        let digits = shortest + (next_random(state) % spread) as usize;
+        let point = 1 + (next_random(state) % digits as u64) as usize;
+        let mut text = String::new();
+        if next_random(state) % 2 == 0 {
+            text.push('-');
+        }
+        for index in 0..digits {
+            if index == point {
+                text.push('.');
+            }
+            text.push(char::from(b'0' + (next_random(state) % 10) as u8));
+        }
+        // The fast scanner reads an exponent only straight after the integer
+        // digits. After a fraction it leaves the token to the general scanner.
+        if point == digits && next_random(state) % 2 == 0 {
+            let exponent = next_random(state) as i64 % 61 - 30;
+            text.push_str(&format!("e{exponent}"));
+        }
+        text
+    }
+
+    fn assert_next_number_is_the_bits_of_str_parse(token: &str) {
+        let expected: f64 = token.parse().unwrap();
+        // Another number follows on the line, as in an atom row.
+        let line = format!("{token} 1.5");
+        let mut index = 0;
+        let value = next_number(line.as_bytes(), &mut index).expect(token);
+        assert_eq!(value.to_bits(), expected.to_bits(), "token={token}");
+        assert_eq!(index, token.len(), "token={token}");
+    }
+
+    #[test]
+    fn a_hundred_thousand_seeded_tokens_match_str_parse() {
+        let mut state = 0x1ee7_u64;
+        for _ in 0..100_000 {
+            assert_next_number_is_the_bits_of_str_parse(&random_token(&mut state, 15, 5));
+        }
+    }
+
+    #[test]
+    fn a_hundred_thousand_seeded_tokens_of_any_length_match_str_parse() {
+        let mut state = 0xa11_u64;
+        for _ in 0..100_000 {
+            assert_next_number_is_the_bits_of_str_parse(&random_token(&mut state, 1, 19));
+        }
+    }
+
+    #[test]
+    fn exact_halfway_decimals_round_to_even_like_str_parse() {
+        // Above 2^52 the spacing is 1, so k.5 is a tie. Between 2^51 and
+        // 2^52 the spacing is 0.5, so k.25 and k.75 are ties.
+        let mut state = 0xca75_u64;
+        for _ in 0..5_000 {
+            let high = (1u64 << 52) + next_random(&mut state) % ((1u64 << 53) - (1u64 << 52));
+            assert_next_number_is_the_bits_of_str_parse(&format!("{high}.5"));
+            assert_next_number_is_the_bits_of_str_parse(&format!("-{high}.5"));
+            let low = (1u64 << 51) + next_random(&mut state) % (1u64 << 51);
+            assert_next_number_is_the_bits_of_str_parse(&format!("{low}.25"));
+            assert_next_number_is_the_bits_of_str_parse(&format!("{low}.75"));
+        }
+    }
+
+    #[test]
+    fn eisel_lemire_edge_decimals_match_str_parse() {
+        for token in [
+            "9007199254740992.0",
+            "9007199254740993.0",
+            "9007199254740994.0",
+            "9007199254740995.0",
+            "900719925474099.3",
+            "900719925474099.25",
+            "9007199254740992.5",
+            "9007199254740993.5",
+            "4503599627370496.5",
+            "4503599627370497.5",
+            "2251799813685248.25",
+            "2251799813685248.75",
+            "1125899906842624.125",
+            "0.9007199254740993",
+            "0.09007199254740993",
+            "0.90071992547409925",
+            "90071992547409.93",
+            "9007199254740993",
+            "18014398509481985",
+            "36028797018963969",
+            "123456789012345678",
+            "0.123456789012345678",
+            "999999999999999999",
+            "99999999999999999.9",
+            "0.99999999999999999",
+            "1.00000000000000011102230246251565",
+            "1.0000000000000002220446049250313",
+            "1.00000000000000011",
+            "1.00000000000000022",
+            "4.35",
+            "0.1000000000000000055511151231257827",
+        ] {
+            assert_next_number_is_the_bits_of_str_parse(token);
+            assert_next_number_is_the_bits_of_str_parse(&format!("-{token}"));
+        }
+    }
+
+    #[test]
+    fn short_decimals_still_match_str_parse() {
+        for token in [
+            "0.1",
+            "123.456",
+            "-0.0",
+            "9007199254740992.0",
+            "0.000000000000001",
+        ] {
+            let expected: f64 = token.parse().unwrap();
+            let mut index = 0;
+            let value = next_number(token.as_bytes(), &mut index).unwrap();
+            assert_eq!(value.to_bits(), expected.to_bits(), "token={token}");
+        }
+    }
+
+    #[test]
+    fn long_decimals_that_stop_inside_a_token_are_refused() {
+        let prefixes = [
+            "0.1234567890123456",
+            "-0.12345678901234567",
+            "123.45678901234567",
+            "9007199254740993.5",
+            "1234567890123456789",
+            "0.12345678901234567890123",
+            "1.2345678901234567e5",
+        ];
+        for prefix in prefixes {
+            for tail in ["x", "-2", "+2", "..3", "e", "e+", "abc"] {
+                let token = format!("{prefix}{tail}");
+                let mut index = 0;
+                assert!(
+                    next_number(token.as_bytes(), &mut index).is_none(),
+                    "token={token}"
+                );
+                let text = format!("1\n{ULP_FRAME}\nH {token} 0 0\n");
+                assert!(
+                    scan_extxyz_bytes(text.as_bytes(), 1).is_err(),
+                    "1 worker accepted {token}"
+                );
+                assert!(
+                    scan_extxyz_bytes(text.as_bytes(), 2).is_err(),
+                    "2 workers accepted {token}"
+                );
+            }
+            let expected: f64 = prefix.parse().unwrap();
+            let text = format!("1\n{ULP_FRAME}\nH {prefix} 0 0\n");
+            for workers in [1, 2] {
+                let tables = scan_extxyz_bytes(text.as_bytes(), workers).unwrap();
+                assert_eq!(
+                    tables.positions[0].to_bits(),
+                    expected.to_bits(),
+                    "prefix={prefix} workers={workers}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_quoted_properties_value_does_not_hide_the_real_key() {
+        assert_forces_survive(HIDDEN_KEY_PLAIN);
+    }
+
+    #[test]
+    fn an_escaped_quote_does_not_end_a_quoted_value_early() {
+        assert_forces_survive(HIDDEN_KEY_ESCAPED);
+    }
+
+    #[test]
+    fn a_key_glued_to_a_closing_quote_is_read_end_to_end() {
+        let glued_lattice = b"1\nLattice=\"1 0 0 0 1 0 0 0 1\"Properties=species:S:1:pos:R:3:forces:R:3\nH 0 0 0 0.1 0.2 0.3\n";
+        let hidden_then_glued = b"1\nLattice=\"1 0 0 0 1 0 0 0 1\" comment=\"Properties=species:S:1:pos:R:3\"Properties=species:S:1:pos:R:3:forces:R:3\nH 0 0 0 0.1 0.2 0.3\n";
+        assert_forces_survive(glued_lattice);
+        assert_forces_survive(hidden_then_glued);
+    }
+
+    /// A frame whose comment line is `comment_line` and whose one atom row
+    /// carries the three forces.
+    fn frame_with_comment(comment_line: &str) -> Vec<u8> {
+        format!("1\n{comment_line}\nH 0 0 0 0.1 0.2 0.3\n").into_bytes()
+    }
+
+    const UNCLOSED_LATTICE: &str = "Lattice=\"1 0 0 0 1 0 0 0 1\"";
+    const UNCLOSED_FULL: &str = "Properties=species:S:1:pos:R:3:forces:R:3";
+    const UNCLOSED_SHORT: &str = "Properties=species:S:1:pos:R:3";
+
+    #[test]
+    fn a_key_glued_to_an_unclosed_quote_is_read() {
+        assert_forces_survive(&frame_with_comment(&format!(
+            "{UNCLOSED_LATTICE} comment=\"{UNCLOSED_FULL}"
+        )));
+    }
+
+    #[test]
+    fn a_key_in_the_middle_of_a_word_after_an_unclosed_quote_is_read() {
+        assert_forces_survive(&frame_with_comment(&format!(
+            "{UNCLOSED_LATTICE} comment=\"xxProperties=species:S:1:pos:R:3:forces:R:3"
+        )));
+    }
+
+    #[test]
+    fn an_escaped_closer_at_the_end_of_the_lattice_leaves_the_key_readable() {
+        // The lattice entry `1\` is unfinished, so the frame is refused, but
+        // the key after the escaped closer must still be found.
+        let comment = format!("Lattice=\"1 0 0 0 1 0 0 0 1\\\"{UNCLOSED_FULL}");
+        assert_eq!(
+            quoted_after(comment.as_bytes(), b"Properties="),
+            Some(&b"species:S:1:pos:R:3:forces:R:3"[..])
+        );
+        let text = frame_with_comment(&comment);
+        for workers in [1, 2] {
+            assert!(
+                scan_extxyz_bytes(&text, workers).is_err(),
+                "workers={workers}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_first_key_wins_after_an_unclosed_quote_as_it_did_before() {
+        // Full key first: the forces survive on both worker counts.
+        assert_forces_survive(&frame_with_comment(&format!(
+            "{UNCLOSED_LATTICE} comment=\"{UNCLOSED_FULL} {UNCLOSED_SHORT}"
+        )));
+        // Short key first, atom row without forces: both counts read it
+        // and agree.
+        let text = format!(
+            "1\n{UNCLOSED_LATTICE} comment=\"x\\\"{UNCLOSED_SHORT} {UNCLOSED_FULL}\nH 0 0 0\n"
+        );
+        let one = scan_extxyz_bytes(text.as_bytes(), 1).unwrap();
+        let two = scan_extxyz_bytes(text.as_bytes(), 2).unwrap();
+        assert_eq!(one.positions, vec![0.0, 0.0, 0.0]);
+        assert_eq!(one.positions, two.positions);
+        assert_eq!(one.columns.len(), two.columns.len());
+    }
+
+    #[test]
+    fn an_unclosed_quote_keeps_the_key_search_of_the_plain_substring() {
+        assert_eq!(
+            quoted_after(b"c=\"Properties=1", b"Properties="),
+            Some(&b"1"[..])
+        );
+        assert_eq!(
+            quoted_after(b"c=\"xxProperties=1 Properties=2", b"Properties="),
+            Some(&b"1"[..])
+        );
+        assert_eq!(
+            quoted_after(b"Lattice=\"1 0 0\\\"Properties=1", b"Properties="),
+            Some(&b"1"[..])
+        );
+        assert_eq!(quoted_after(b"c=\"Prop", b"Properties="), None);
+    }
+
+    #[test]
+    fn a_key_counts_only_at_the_start_of_a_token_outside_quotes() {
+        assert_eq!(
+            quoted_after(b"c=\"Lattice=1\" Lattice=\"2 0\"", b"Lattice="),
+            Some(&b"2 0"[..])
+        );
+        assert_eq!(
+            quoted_after(b"c=\"a \\\"b\\\" Lattice=1\" Lattice=3", b"Lattice="),
+            Some(&b"3"[..])
+        );
+        assert_eq!(
+            quoted_after(b"XLattice=1 Lattice=2", b"Lattice="),
+            Some(&b"2"[..])
+        );
+        assert_eq!(
+            quoted_after(b"Lattice=\"a \\\" b\" t", b"Lattice="),
+            Some(&b"a \\\" b"[..])
+        );
+        assert_eq!(quoted_after(b"c=\"Lattice=1\"", b"Lattice="), None);
+        // A key glued to a closing quote still counts, as it did before.
+        assert_eq!(
+            quoted_after(b"a=\"x\"Properties=1 b=2", b"Properties="),
+            Some(&b"1"[..])
+        );
+        assert_eq!(
+            quoted_after(b"c=\"Properties=0\"Properties=1", b"Properties="),
+            Some(&b"1"[..])
+        );
+        // An unclosed quote is still searched, as it was before.
+        assert_eq!(
+            quoted_after(b"c=\"x Lattice=1", b"Lattice="),
+            Some(&b"1"[..])
+        );
+        assert_eq!(
+            quoted_after(b"c=\"x \\\" Lattice=1", b"Lattice="),
+            Some(&b"1"[..])
+        );
     }
 
     #[test]

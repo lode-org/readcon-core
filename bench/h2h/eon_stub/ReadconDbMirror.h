@@ -6,17 +6,26 @@
 // not make. The functions are empty on purpose.
 
 #include <cstddef>
-#include <cstdint>
+#include <functional>
 #include <string>
-#include <string_view>
+#include <vector>
 
 namespace eonc::io {
 
-inline std::uint64_t corpus_path_id(std::string_view) { return 1; }
+using CorpusDiskFrames = std::function<std::vector<std::string>()>;
 
 inline void mirror_con_corpus(const std::string &) {}
 
-inline void note_corpus_append(const std::string &, const std::string &) {}
+inline bool readcon_db_mirror_ok() { return false; }
+
+inline bool corpus_extend_ok() { return false; }
+
+inline void note_corpus_append(const std::string &, const std::string &,
+                               const CorpusDiskFrames &) {}
+
+inline void start_corpus_generation(const std::string &, const std::string &) {}
+
+inline void forget_corpus_generation(const std::string &) {}
 
 inline void flush_corpus_appends() {}
 

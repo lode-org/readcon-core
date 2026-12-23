@@ -1251,16 +1251,20 @@ pub struct AtomDatum {
     /// When column 5 is absent from the input, defaults to the sequential
     /// position within the frame (0, 1, 2, ...).
     pub atom_id: u64,
-    /// Bits 0-2 are fixed flags. Bit 4 marks a tail that lives in the frame
-    /// arena, not a `Box`. The rest is a `HeapTail` pointer or null.
-    /// `HeapTail` is 32-byte aligned.
+    /// Bits 0-2 are fixed flags. Bit 3 marks a full private tail (any
+    /// section besides a lone velocity). Bit 4 marks a tail that lives in
+    /// the frame arena, not a `Box`. The rest is a `HeapTail` pointer or
+    /// null. `HeapTail` is 32-byte aligned.
     tail: usize,
 }
 
+/// `HeapTail::Full`: energy, charge, force, or any section other than a
+/// lone velocity. The bit moves with the atom, so a scan can skip the box.
+const TAIL_FULL: usize = 0b1000;
 const TAIL_EXTERNAL: usize = 0b1_0000;
 /// Low bits that are not part of the tail pointer. Bits 0-2 are fixed
-/// flags. Bit 3 is unused. Bit 4 marks an arena tail. `HeapTail` is
-/// 32-byte aligned, so these bits are free.
+/// flags. Bit 3 marks a full private tail. Bit 4 marks an arena tail.
+/// `HeapTail` is 32-byte aligned, so these bits are free.
 const TAIL_MASK: usize = 0b1_1111;
 
 impl AtomDatum {
@@ -1328,7 +1332,11 @@ impl Clone for AtomDatum {
         let ptr = self.tail_ptr();
         if !external && !ptr.is_null() {
             let tail = unsafe { (*ptr).clone() };
+            let full = matches!(&tail, HeapTail::Full(_));
             cloned.set_tail_ptr(Box::into_raw(Box::new(tail)));
+            if full {
+                cloned.tail |= TAIL_FULL;
+            }
         }
         // An arena tail belongs to the source frame. The clone owns a copy.
         if external {
@@ -1538,6 +1546,279 @@ pub(crate) fn bump_arc_str<T: ?Sized>(symbol: &std::sync::Arc<T>, extra: usize) 
 /// One strong reference already counted by [`bump_arc_str`].
 pub(crate) fn share_arc_str<T: ?Sized>(symbol: &std::sync::Arc<T>) -> std::sync::Arc<T> {
     unsafe { std::sync::Arc::from_raw(std::sync::Arc::as_ptr(symbol)) }
+}
+
+/// Pointer bits of a private tail that can still change `flags`.
+///
+/// An arena tail is skipped: its velocity and force are the columns, which
+/// were already recorded. A lone velocity is skipped once velocity is known,
+/// so a column of velocity boxes does not turn into a pointer chase.
+#[inline]
+fn novel_tail(word: usize, need_velocity: bool) -> usize {
+    let pointer = word & !TAIL_MASK;
+    let external = ((word >> 4) & 1).wrapping_neg();
+    let private = pointer & !external;
+    let full = ((word >> 3) & 1).wrapping_neg();
+    let lone = usize::from(need_velocity).wrapping_neg();
+    private & (full | lone)
+}
+
+/// What a single serial walk of atom ids and tail words found.
+///
+/// The writer already reads every id to reject duplicates. That walk also
+/// records which private sections are present, so a later pass does not
+/// load the same tail words again. The array is the column sections the
+/// caller already knew, with any private section from this walk OR-ed in.
+/// Order is velocity, force, energy, charge, spin, magmom, displacement,
+/// spread.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SerialIdTails {
+    /// Ids are `0..len`.
+    Dense([bool; 8]),
+    /// An id is not its index. Uniqueness is still unchecked.
+    Gap([bool; 8]),
+}
+
+/// Ids and section flags in one pass.
+///
+/// `covered` is the column sections (one row per atom). A private tail
+/// sets a bit above the three fixed flags. The loop ORs each group's tail
+/// words and, only when those bits can still change `covered`, decodes
+/// the group. A coordinate frame never takes that branch. Once velocity
+/// is known, only a full tail (bit 3) can add a section, so a column of
+/// velocity boxes is not decoded.
+#[inline(never)]
+pub(crate) fn serial_id_tails(atoms: &[AtomDatum], covered: [bool; 8]) -> SerialIdTails {
+    let n = atoms.len();
+    let ptr = atoms.as_ptr();
+    let mut index = 0usize;
+    let mut gap = false;
+    let mut flags = covered;
+    let mut watch = watch_mask(&flags);
+    while index + 4 <= n {
+        // SAFETY: `index + 4 <= n`, so these four atoms are in `atoms`.
+        let (bad, tails) = unsafe {
+            let p = ptr.add(index);
+            let bad = (*p).atom_id ^ (index as u64)
+                | (*p.add(1)).atom_id ^ ((index + 1) as u64)
+                | (*p.add(2)).atom_id ^ ((index + 2) as u64)
+                | (*p.add(3)).atom_id ^ ((index + 3) as u64);
+            let tails = (*p).tail | (*p.add(1)).tail | (*p.add(2)).tail | (*p.add(3)).tail;
+            (bad, tails)
+        };
+        if bad != 0 {
+            gap = true;
+        }
+        if tails & watch != 0 {
+            watch = consider_group(ptr, index, &mut flags);
+        }
+        index += 4;
+    }
+    while index < n {
+        if atoms[index].atom_id != index as u64 {
+            gap = true;
+        }
+        if atoms[index].tail & watch != 0 {
+            watch = consider_one(&atoms[index], &mut flags);
+        }
+        index += 1;
+    }
+    if gap {
+        SerialIdTails::Gap(flags)
+    } else {
+        SerialIdTails::Dense(flags)
+    }
+}
+
+/// Tail bits that can still add a section.
+///
+/// Bits 0-2 are fixed flags. After velocity is known, bit 3 (a full
+/// private tail) is the only bit that can still matter. Arena tails and
+/// lone velocities do not set it.
+fn watch_mask(flags: &[bool; 8]) -> usize {
+    if flags_complete(flags) {
+        0
+    } else if flags[0] {
+        TAIL_FULL
+    } else {
+        !0b111
+    }
+}
+
+/// Decode four tail words that can still change `flags`.
+///
+/// A group whose atoms are all arena tails has nothing private to add.
+/// The hot id walk stays on the or of the tail words and calls this only
+/// for a group that is not plain.
+#[cold]
+#[inline(never)]
+fn consider_group(ptr: *const AtomDatum, index: usize, flags: &mut [bool; 8]) -> usize {
+    // SAFETY: the caller checked `index + 4 <= len`, so these four atoms
+    // are inside the same slice `ptr` came from.
+    unsafe {
+        let p = ptr.add(index);
+        let t0 = (*p).tail;
+        let t1 = (*p.add(1)).tail;
+        let t2 = (*p.add(2)).tail;
+        let t3 = (*p.add(3)).tail;
+        let all_arena = t0 & t1 & t2 & t3 & TAIL_EXTERNAL;
+        if all_arena == 0 || (t0 | t1 | t2 | t3) & TAIL_FULL != 0 {
+            note_private_tail(&*p, flags);
+            note_private_tail(&*p.add(1), flags);
+            note_private_tail(&*p.add(2), flags);
+            note_private_tail(&*p.add(3), flags);
+        }
+    }
+    watch_mask(flags)
+}
+
+/// Decode one tail word that can still change `flags`.
+#[cold]
+#[inline(never)]
+fn consider_one(atom: &AtomDatum, flags: &mut [bool; 8]) -> usize {
+    let word = atom.tail;
+    if word & TAIL_EXTERNAL == 0 || word & TAIL_FULL != 0 {
+        note_private_tail(atom, flags);
+    }
+    watch_mask(flags)
+}
+
+/// Index of the first atom that may hold a private tail, or the end of
+/// the groups of 16 that do not.
+///
+/// Bits 0-2 are fixed flags. A group whose tails have only those bits has
+/// no section. The coordinate write is this loop and nothing else.
+#[inline(never)]
+fn skip_groups_without_tail(atoms: &[AtomDatum]) -> usize {
+    let n = atoms.len();
+    let mut index = 0usize;
+    let ptr = atoms.as_ptr();
+    while index + 16 <= n {
+        // SAFETY: `index + 16 <= n`, so these atoms are inside `atoms`.
+        let mixed = unsafe {
+            let p = ptr.add(index);
+            let a = (*p.add(0)).tail | (*p.add(1)).tail | (*p.add(2)).tail | (*p.add(3)).tail;
+            let b = (*p.add(4)).tail | (*p.add(5)).tail | (*p.add(6)).tail | (*p.add(7)).tail;
+            let c = (*p.add(8)).tail | (*p.add(9)).tail | (*p.add(10)).tail | (*p.add(11)).tail;
+            let d = (*p.add(12)).tail | (*p.add(13)).tail | (*p.add(14)).tail | (*p.add(15)).tail;
+            a | b | c | d
+        };
+        if (mixed & !0b111) != 0 {
+            return index;
+        }
+        index += 16;
+    }
+    index
+}
+
+/// Like [`skip_groups_without_tail`], once velocity is already known.
+///
+/// Only a full tail can still add a section, and that tail sets bit 3.
+/// Arena tails and lone velocities do not.
+#[inline(never)]
+fn skip_groups_without_full(atoms: &[AtomDatum]) -> usize {
+    let n = atoms.len();
+    let mut index = 0usize;
+    let ptr = atoms.as_ptr();
+    while index + 16 <= n {
+        // SAFETY: `index + 16 <= n`, so these atoms are inside `atoms`.
+        let mixed = unsafe {
+            let p = ptr.add(index);
+            let a = (*p.add(0)).tail | (*p.add(1)).tail | (*p.add(2)).tail | (*p.add(3)).tail;
+            let b = (*p.add(4)).tail | (*p.add(5)).tail | (*p.add(6)).tail | (*p.add(7)).tail;
+            let c = (*p.add(8)).tail | (*p.add(9)).tail | (*p.add(10)).tail | (*p.add(11)).tail;
+            let d = (*p.add(12)).tail | (*p.add(13)).tail | (*p.add(14)).tail | (*p.add(15)).tail;
+            a | b | c | d
+        };
+        if (mixed & TAIL_FULL) != 0 {
+            return index;
+        }
+        index += 16;
+    }
+    index
+}
+
+/// Record every private section in `atoms` into `flags`.
+///
+/// Groups of sixteen tail words that cannot add a section are skipped.
+/// The walk stops when every section is present.
+#[inline(never)]
+fn accumulate_private_sections(atoms: &[AtomDatum], flags: &mut [bool; 8]) {
+    let n = atoms.len();
+    let mut index = if flags[0] {
+        skip_groups_without_full(atoms)
+    } else {
+        skip_groups_without_tail(atoms)
+    };
+    while index < n {
+        if index + 16 <= n {
+            let end = index + 16;
+            while index < end {
+                note_private_tail(&atoms[index], flags);
+                index += 1;
+                if flags_complete(flags) {
+                    return;
+                }
+            }
+            let next = if flags[0] {
+                skip_groups_without_full(&atoms[index..])
+            } else {
+                skip_groups_without_tail(&atoms[index..])
+            };
+            index += next;
+            continue;
+        }
+        note_private_tail(&atoms[index], flags);
+        index += 1;
+        if flags_complete(flags) {
+            return;
+        }
+    }
+}
+
+fn flags_complete(flags: &[bool; 8]) -> bool {
+    flags[0] && flags[1] && flags[2] && flags[3] && flags[4] && flags[5] && flags[6] && flags[7]
+}
+
+fn note_private_tail(atom: &AtomDatum, flags: &mut [bool; 8]) {
+    let word = atom.tail;
+    if novel_tail(word, !flags[0]) == 0 {
+        return;
+    }
+    if word & TAIL_FULL == 0 {
+        flags[0] = true;
+        return;
+    }
+    note_full_tail(atom, flags);
+}
+
+#[cold]
+#[inline(never)]
+fn note_full_tail(atom: &AtomDatum, flags: &mut [bool; 8]) {
+    if !flags[0] && atom.has_velocity() {
+        flags[0] = true;
+    }
+    if !flags[1] && atom.has_forces() {
+        flags[1] = true;
+    }
+    if !flags[2] && atom.has_energy() {
+        flags[2] = true;
+    }
+    if !flags[3] && atom.has_charge() {
+        flags[3] = true;
+    }
+    if !flags[4] && atom.has_spin() {
+        flags[4] = true;
+    }
+    if !flags[5] && atom.has_magmom() {
+        flags[5] = true;
+    }
+    if !flags[6] && atom.has_displacement() {
+        flags[6] = true;
+    }
+    if !flags[7] && atom.has_spread() {
+        flags[7] = true;
+    }
 }
 
 impl Drop for ConFrame {
@@ -2064,11 +2345,19 @@ impl AtomDatum {
             unsafe { drop(Box::from_raw(old)) };
         }
         self.tail &= !TAIL_EXTERNAL;
-        let ptr = match section {
-            AtomSections::Empty => std::ptr::null_mut(),
-            AtomSections::Present(boxed) => Box::into_raw(boxed),
+        let (ptr, full) = match section {
+            AtomSections::Empty => (std::ptr::null_mut(), false),
+            AtomSections::Present(boxed) => {
+                let full = matches!(boxed.as_ref(), HeapTail::Full(_));
+                (Box::into_raw(boxed), full)
+            }
         };
         self.set_tail_ptr(ptr);
+        if full {
+            self.tail |= TAIL_FULL;
+        } else {
+            self.tail &= !TAIL_FULL;
+        }
     }
 
     /// `slot` is an arena element. The frame owns it. This atom does not free it.
@@ -2080,7 +2369,8 @@ impl AtomDatum {
             }
         }
         debug_assert!(slot as usize & TAIL_MASK == 0);
-        self.tail = (slot as usize) | (self.tail & 0b1111) | TAIL_EXTERNAL;
+        // Keep the fixed flags only. An arena tail is not a full private tail.
+        self.tail = (slot as usize) | (self.tail & 0b111) | TAIL_EXTERNAL;
     }
 
     fn detach_external_tail(&mut self) {
@@ -3601,46 +3891,83 @@ impl ConFrame {
     }
 
     /// Returns `true` if any atom in this frame has velocity data.
+    ///
+    /// A velocity column with one row per atom answers on its own. A value
+    /// stored on an atom after the first counts as well.
     pub fn has_velocities(&self) -> bool {
-        self.velocities.nrows() == self.positions.nrows() && self.positions.nrows() > 0
-            || self.atom_data.first().is_some_and(|a| a.has_velocity())
+        let n = self.positions.nrows();
+        self.velocities.nrows() == n && n > 0 || self.section_flags()[0]
     }
 
     /// Returns `true` if any atom in this frame has force data.
     pub fn has_forces(&self) -> bool {
-        self.forces.nrows() == self.positions.nrows() && self.positions.nrows() > 0
-            || self.atom_data.first().is_some_and(|a| a.has_forces())
+        let n = self.positions.nrows();
+        self.forces.nrows() == n && n > 0 || self.section_flags()[1]
     }
 
-    /// Returns `true` if any atom in this frame carries a per-atom energy.
+    /// Returns `true` if any atom in this frame carries a per-atom charge.
     pub fn has_charges(&self) -> bool {
-        self.charges.len() == self.positions.nrows() && self.positions.nrows() > 0
-            || self.atom_data.first().is_some_and(|a| a.has_charge())
+        let n = self.positions.nrows();
+        self.charges.len() == n && n > 0 || self.section_flags()[3]
     }
 
     pub fn has_spins(&self) -> bool {
-        self.spins.len() == self.positions.nrows() && self.positions.nrows() > 0
-            || self.atom_data.first().is_some_and(|a| a.has_spin())
+        let n = self.positions.nrows();
+        self.spins.len() == n && n > 0 || self.section_flags()[4]
     }
 
     pub fn has_magmoms(&self) -> bool {
-        self.magmoms.nrows() == self.positions.nrows() && self.positions.nrows() > 0
-            || self.atom_data.first().is_some_and(|a| a.has_magmom())
+        let n = self.positions.nrows();
+        self.magmoms.nrows() == n && n > 0 || self.section_flags()[5]
     }
 
     pub fn has_displacements(&self) -> bool {
-        self.displacements.nrows() == self.positions.nrows() && self.positions.nrows() > 0
-            || self.atom_data.first().is_some_and(|a| a.has_displacement())
+        let n = self.positions.nrows();
+        self.displacements.nrows() == n && n > 0 || self.section_flags()[6]
     }
 
     pub fn has_spreads(&self) -> bool {
-        self.spreads.nrows() == self.positions.nrows() && self.positions.nrows() > 0
-            || self.atom_data.first().is_some_and(|a| a.has_spread())
+        let n = self.positions.nrows();
+        self.spreads.nrows() == n && n > 0 || self.section_flags()[7]
     }
 
     pub fn has_energies(&self) -> bool {
-        self.atom_energies.len() == self.positions.nrows() && self.positions.nrows() > 0
-            || self.atom_data.first().is_some_and(|a| a.has_energy())
+        let n = self.positions.nrows();
+        self.atom_energies.len() == n && n > 0 || self.section_flags()[2]
+    }
+
+    /// Column sections with one row per atom. No atom is read.
+    pub(crate) fn covered_sections(&self) -> [bool; 8] {
+        let n = self.positions.nrows();
+        let covers = |rows: usize| rows == n && n > 0;
+        [
+            covers(self.velocities.nrows()),
+            covers(self.forces.nrows()),
+            covers(self.atom_energies.len()),
+            covers(self.charges.len()),
+            covers(self.spins.len()),
+            covers(self.magmoms.nrows()),
+            covers(self.displacements.nrows()),
+            covers(self.spreads.nrows()),
+        ]
+    }
+
+    /// Which optional sections a write of this frame emits.
+    ///
+    /// The order is velocity, force, energy, charge, spin, magmom,
+    /// displacement, spread. A column with one row per atom answers that
+    /// section without looking at atoms. Anything stored only on an atom
+    /// is decided by one pass over the tail words, stopping once every
+    /// section is present. The pass reads the atoms held at the call, so
+    /// a moved buffer, a clone, or a cleared value cannot disagree with it.
+    #[inline]
+    pub(crate) fn section_flags(&self) -> [bool; 8] {
+        let mut flags = self.covered_sections();
+        if flags.iter().all(|present| *present) || self.atom_data.is_empty() {
+            return flags;
+        }
+        accumulate_private_sections(&self.atom_data, &mut flags);
+        flags
     }
 
     /// Builds an O(1) reverse index from `atom_id` to the position of
@@ -7562,5 +7889,42 @@ mod tests {
             assert_eq!(atom.velocity(), Some(vel), "atom v {i}");
             assert_eq!(atom.force(), Some(frc), "atom f {i}");
         }
+    }
+
+    /// A coordinate snapshot is a view. Dropping it must not take the source
+    /// frame's atoms with it, and a velocity set afterwards is still written.
+    /// This build keeps no section ledger, so the drop has nothing to leak.
+    #[cfg(feature = "python")]
+    #[test]
+    fn dropping_coordinate_snapshots_leaves_a_later_velocity_writable() {
+        let mut builder = ConFrameBuilder::new([10.0, 10.0, 10.0], [90.0, 90.0, 90.0]);
+        builder
+            .set_metadata_json(&format!(
+                r#"{{"units":{{"length":"angstrom","energy":"eV","mass":"amu","time":"{}"}}}}"#,
+                crate::units::NATURAL_TIME_UNIT
+            ))
+            .unwrap();
+        for id in 0..4u64 {
+            builder.add_atom("H", id as f64, 0.0, 0.0, [false; 3], id, 1.0);
+        }
+        let mut frame = builder.build().unwrap();
+        for _ in 0..64 {
+            drop(CoordSnapshot::copy_of(&[Some(&frame)]));
+        }
+        frame.atom_data[3].set_velocity(Some([0.5, 0.25, 0.125]));
+        let mut buffer = Vec::new();
+        crate::writer::ConFrameWriter::with_float_format(
+            &mut buffer,
+            crate::writer::FloatFormat::RoundTrip,
+        )
+        .write_frame(&frame)
+        .unwrap();
+        let text = String::from_utf8(buffer).unwrap();
+        let back = crate::iterators::ConFrameIterator::new(&text)
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(back.atom_data[3].velocity(), Some([0.5, 0.25, 0.125]));
+        assert_eq!(back.atom_data[0].velocity(), Some([0.0, 0.0, 0.0]));
     }
 }

@@ -67,6 +67,31 @@ fn patch_identity_and_major3_time() {
     assert!(parse(&with_velocity(bare)).is_ok());
 }
 
+/// CON-status.1. A reader of major 4 accepts every patch below
+/// [`readcon_core::CON_SPEC_PATCH`]. Each earlier stamp stays valid.
+#[test]
+fn reader_accepts_every_earlier_con_spec_patch() {
+    let units = r#""units":{"length":"angstrom","energy":"eV"},"sections":[]"#;
+    for patch in 0..readcon_core::CON_SPEC_PATCH {
+        let meta = format!(
+            r#"{{"con_spec_version":4,"con_spec_minor":0,"con_spec_patch":{patch},{units}}}"#
+        );
+        let frames = parse(&text(&meta, "90 90 90", atoms())).unwrap_or_else(|err| {
+            panic!("patch {patch} rejected: {err}");
+        });
+        assert_eq!(frames.len(), 1, "patch {patch}");
+        assert_eq!(
+            frames[0]
+                .header
+                .metadata
+                .get("con_spec_patch")
+                .and_then(|value| value.as_u64()),
+            Some(u64::from(patch)),
+            "patch {patch}"
+        );
+    }
+}
+
 #[test]
 fn major3_keeps_exact_legacy_aliases() {
     let legacy = r#"{"con_spec_version":3,"units":{"length":"Angstrom","energy":"Ha","mass":"AMU"},"sections":[]}"#;

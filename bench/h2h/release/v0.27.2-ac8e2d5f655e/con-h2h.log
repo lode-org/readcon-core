@@ -1,0 +1,133 @@
+versions {"eon": "64774a7bc7d3b6d4c4b19fd64cb14052abe89e58", "eon_flags": "eon 64774a7bc7d3b6d4c4b19fd64cb14052abe89e58\ntimer -O3\nlibrary build/bench/eon-build/client/libeonclib.so\nconfile -O3\nmirror bench/h2h/eon_stub/ReadconDbMirror.h\nbuildtype release", "numpy": "2.5.4", "readcon": "0.27.2"}
+startup excluded
+warmup 1 samples 6 percentile type7 serial 1
+fresh process per sample, taskset -c 0,1,2,3,4,5,6,7, rotate order each sample
+writes unlink then create
+eon corpus mirror is not in the timed read or write
+readers eon
+loadavg 0.08 0.19 0.57 8/311 11280
+governor {"0": "absent", "1": "absent", "2": "absent", "3": "absent", "4": "absent", "5": "absent", "6": "absent", "7": "absent"}
+cpu_mhz 2400.0
+order read con-1e6 warm eon
+order read con-1e6 warm eon
+order read con-1e6 warm eon
+order read con-1e6 warm eon
+order read con-1e6 warm eon
+order read con-1e6 warm eon
+compare {"pairs": [{"left": "eon", "right": "readcon", "n_atoms": [1000000, 1000000], "n_frames": [1, 1], "positions": 2.1316282072803006e-14, "masses": 0.0, "cell": 0.0, "species": true, "ok": true, "wrapped_coordinates": 14981, "fixed": 0.0}], "ok": true}
+read con-1e6 eon warm median 0.429161500 iqr 0.033818250 atoms 1000000
+sample 0.417245000
+sample 0.411428000
+sample 0.460331000
+sample 0.432169000
+sample 0.497644000
+sample 0.426154000
+order read con-1e6 cold eon
+order read con-1e6 cold eon
+order read con-1e6 cold eon
+order read con-1e6 cold eon
+order read con-1e6 cold eon
+order read con-1e6 cold eon
+compare {"pairs": [{"left": "eon", "right": "readcon", "n_atoms": [1000000, 1000000], "n_frames": [1, 1], "positions": 2.1316282072803006e-14, "masses": 0.0, "cell": 0.0, "species": true, "ok": true, "wrapped_coordinates": 14981, "fixed": 0.0}], "ok": true}
+read con-1e6 eon cold median 0.441658500 iqr 0.021591750 atoms 1000000
+sample 0.430973000
+sample 0.454183000
+sample 0.433290000
+sample 0.429904000
+sample 0.450027000
+sample 0.475283000
+order write con-1e6 eon
+order write con-1e6 eon
+order write con-1e6 eon
+order write con-1e6 eon
+order write con-1e6 eon
+order write con-1e6 eon
+write con-1e6 eon median 0.647094500 iqr 0.032726000 correct 1
+sample 0.661563000
+sample 0.629687000
+sample 0.692702000
+sample 0.629489000
+sample 0.632626000
+sample 0.663676000
+order read con-h2h-mask warm eon
+order read con-h2h-mask warm eon
+order read con-h2h-mask warm eon
+order read con-h2h-mask warm eon
+order read con-h2h-mask warm eon
+order read con-h2h-mask warm eon
+compare {"pairs": [{"left": "eon", "right": "readcon", "n_atoms": [1000000, 1000000], "n_frames": [1, 1], "positions": 1.4210854715202004e-14, "masses": 0.0, "cell": 0.0, "species": true, "ok": true, "wrapped_coordinates": 0, "fixed": 0.0}], "ok": true}
+read con-h2h-mask eon warm median 0.433202500 iqr 0.021375750 atoms 1000000
+sample 0.496250000
+sample 0.432115000
+sample 0.453862000
+sample 0.426086000
+sample 0.434290000
+sample 0.416905000
+order read con-h2h-mask cold eon
+order read con-h2h-mask cold eon
+order read con-h2h-mask cold eon
+order read con-h2h-mask cold eon
+order read con-h2h-mask cold eon
+order read con-h2h-mask cold eon
+compare {"pairs": [{"left": "eon", "right": "readcon", "n_atoms": [1000000, 1000000], "n_frames": [1, 1], "positions": 1.4210854715202004e-14, "masses": 0.0, "cell": 0.0, "species": true, "ok": true, "wrapped_coordinates": 0, "fixed": 0.0}], "ok": true}
+read con-h2h-mask eon cold median 0.464163000 iqr 0.031333000 atoms 1000000
+sample 0.442397000
+sample 0.458680000
+sample 0.469646000
+sample 0.483344000
+sample 0.480519000
+sample 0.437292000
+order write con-h2h-mask eon
+order write con-h2h-mask eon
+order write con-h2h-mask eon
+order write con-h2h-mask eon
+order write con-h2h-mask eon
+order write con-h2h-mask eon
+write con-h2h-mask eon median 0.565486000 iqr 0.017068250 correct 1
+sample 0.605141000
+sample 0.557201000
+sample 0.561132000
+sample 0.577056000
+sample 0.569840000
+sample 0.553906000
+order read con-h2h warm eon
+order read con-h2h warm eon
+order read con-h2h warm eon
+order read con-h2h warm eon
+order read con-h2h warm eon
+order read con-h2h warm eon
+compare {"pairs": [{"left": "eon", "right": "readcon", "n_atoms": [1000000, 1000000], "n_frames": [1, 1], "positions": 1.4210854715202004e-14, "masses": 0.0, "cell": 0.0, "species": true, "velocities": 0.0, "ok": true, "wrapped_coordinates": 0, "fixed": 0.0}], "ok": true}
+read con-h2h eon warm median 0.518945500 iqr 0.005543000 atoms 1000000
+sample 0.540021000
+sample 0.512160000
+sample 0.515145000
+sample 0.520103000
+sample 0.517788000
+sample 0.521764000
+order read con-h2h cold eon
+order read con-h2h cold eon
+order read con-h2h cold eon
+order read con-h2h cold eon
+order read con-h2h cold eon
+order read con-h2h cold eon
+compare {"pairs": [{"left": "eon", "right": "readcon", "n_atoms": [1000000, 1000000], "n_frames": [1, 1], "positions": 1.4210854715202004e-14, "masses": 0.0, "cell": 0.0, "species": true, "velocities": 0.0, "ok": true, "wrapped_coordinates": 0, "fixed": 0.0}], "ok": true}
+read con-h2h eon cold median 0.570146000 iqr 0.029683750 atoms 1000000
+sample 0.540412000
+sample 0.567879000
+sample 0.601617000
+sample 0.608742000
+sample 0.572413000
+sample 0.563550000
+order write con-h2h eon
+order write con-h2h eon
+order write con-h2h eon
+order write con-h2h eon
+order write con-h2h eon
+order write con-h2h eon
+write con-h2h eon median 0.757264500 iqr 0.027066500 correct 1
+sample 0.749089000
+sample 0.753200000
+sample 0.753851000
+sample 0.760678000
+sample 0.787013000
+sample 0.814730000
