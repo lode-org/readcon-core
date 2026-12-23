@@ -323,17 +323,18 @@ fn open_trajectory(
     Ok(traj)
 }
 
+/// The cell vectors a, b and c, one per row (CON-cell.1).
+///
+/// `UnitCell::matrix` holds them as columns: its first row is
+/// `a_x b_x c_x`.
 fn lattice_vectors_json(cell: &UnitCell) -> Option<Value> {
     match cell.shape() {
         CellShape::Infinite => None,
         CellShape::Orthorhombic | CellShape::Triclinic => {
-            let m = cell.matrix();
-            // chemfiles matrix is column-major style in docs; store as 3 row vectors.
-            Some(json!([
-                [m[0][0], m[0][1], m[0][2]],
-                [m[1][0], m[1][1], m[1][2]],
-                [m[2][0], m[2][1], m[2][2]],
-            ]))
+            let columns = cell.matrix();
+            let rows: [[f64; 3]; 3] =
+                std::array::from_fn(|vector| std::array::from_fn(|axis| columns[axis][vector]));
+            Some(json!(rows))
         }
     }
 }
@@ -2238,6 +2239,74 @@ Cu 0.00000000 0.00000000 0.00000000
         for angle in frames[0].header.angles {
             assert!((angle - 90.0).abs() < 1e-6, "{angle}");
         }
+    }
+
+    /// A triclinic cell that is open along `c`. `Lattice` holds the vectors
+    /// a, b and c one after the other, and no number of it repeats at the
+    /// mirrored place. Every number is exact in binary.
+    const TRICLINIC_XYZ: &str = "\
+3
+Lattice=\"8.0 0.0 0.0 1.5 7.0 0.0 -0.75 2.25 9.0\" Properties=species:S:1:pos:R:3:forces:R:3 pbc=\"T T F\" energy=-12.625 time=0.5
+O 0.25 0.5 0.75 0.125 -0.25 0.5
+H 1.25 0.5 0.75 -1.0 0.0625 2.0
+O 3.0 2.0 1.0 0.875 0.1875 -2.5
+";
+    const TRICLINIC_ROWS: [[f64; 3]; 3] = [[8.0, 0.0, 0.0], [1.5, 7.0, 0.0], [-0.75, 2.25, 9.0]];
+
+    /// The same atoms without a cell.
+    const MOLECULE_XYZ: &str = "\
+3
+Properties=species:S:1:pos:R:3:forces:R:3 pbc=\"F F F\" energy=-12.625 time=0.5
+O 0.25 0.5 0.75 0.125 -0.25 0.5
+H 1.25 0.5 0.75 -1.0 0.0625 2.0
+O 3.0 2.0 1.0 0.875 0.1875 -2.5
+";
+
+    fn one_frame(text: &str) -> ConFrame {
+        let mut frames = con_frames_from_memory(text, "XYZ").expect("extended XYZ");
+        assert_eq!(frames.len(), 1);
+        frames.remove(0)
+    }
+
+    /// One atom under the extended-XYZ comment line `keys`.
+    fn one_atom(keys: &str) -> ConFrame {
+        one_frame(&format!(
+            "1\n{keys} Properties=species:S:1:pos:R:3\nCu 0.5 0.25 0.125\n"
+        ))
+    }
+
+    /// The frame after one write and read as CON text.
+    fn through_con_text(con: &ConFrame) -> ConFrame {
+        let bytes = crate::writer::write_frames_to_vec(std::slice::from_ref(con)).expect("write");
+        let text = String::from_utf8(bytes).expect("utf8");
+        let mut frames = crate::iterators::frames_from_text(&text, None).expect("read back");
+        assert_eq!(frames.len(), 1);
+        frames.remove(0)
+    }
+
+    #[test]
+    fn a_triclinic_cell_keeps_its_vectors_as_rows() {
+        let turned_rows = [[6.0, 2.0, 0.5], [-1.5, 7.0, 0.25], [0.75, -2.25, 9.0]];
+        let turned = one_atom("Lattice=\"6.0 2.0 0.5 -1.5 7.0 0.25 0.75 -2.25 9.0\"");
+        for (con, rows) in [
+            (one_frame(TRICLINIC_XYZ), TRICLINIC_ROWS),
+            (turned, turned_rows),
+        ] {
+            assert_eq!(con.header.lattice_vectors(), Some(rows));
+            assert_eq!(con.header.cell_matrix(), rows);
+            // CON-cell.2: lines 3-4 describe the same cell.
+            let (lengths, angles) = crate::types::lengths_and_angles(rows);
+            for axis in 0..3 {
+                assert!((con.header.boxl[axis] - lengths[axis]).abs() < 1e-12);
+                assert!((con.header.angles[axis] - angles[axis]).abs() < 1e-12);
+            }
+            assert_eq!(
+                through_con_text(&con).header.lattice_vectors(),
+                Some(rows),
+                "through CON text"
+            );
+        }
+        assert_eq!(one_frame(MOLECULE_XYZ).header.lattice_vectors(), None);
     }
 
     /// Identical atoms must share one symbol and must not allocate a heap
