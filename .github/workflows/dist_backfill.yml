@@ -223,6 +223,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           path: packager
+      - name: Install Rust 1.91.1
+        uses: dtolnay/rust-toolchain@fb7dfc7c8b9dca345b1e79d24cccb47b5bbd5de6 # 1.91.1
       - name: Install cached dist
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:

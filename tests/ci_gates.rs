@@ -309,27 +309,60 @@ fn manylinux_clib_packages_only_with_the_library_toolchain() {
     );
 }
 
+/// The lines of `job` in a workflow, up to the next job.
+fn workflow_job<'a>(text: &'a str, rel: &str, job: &str) -> &'a str {
+    let header = format!("\n  {job}:\n");
+    let start = text
+        .find(&header)
+        .unwrap_or_else(|| panic!("{rel} has no job {job}"))
+        + header.len();
+    let rest = &text[start..];
+    let end = rest
+        .match_indices("\n  ")
+        .map(|(at, _)| at)
+        .find(|&at| !rest[at + 3..].starts_with([' ', '\n']))
+        .unwrap_or(rest.len());
+    &rest[..end]
+}
+
 #[test]
 fn release_jobs_that_run_cargo_pin_1_91_1() {
-    for rel in [
-        ".github/workflows/release.yml",
-        ".github/workflows/dist_backfill.yml",
+    for (rel, jobs) in [
+        (
+            ".github/workflows/release.yml",
+            [
+                "plan",
+                "build-local-artifacts",
+                "build-global-artifacts",
+                "host",
+            ],
+        ),
+        (
+            ".github/workflows/dist_backfill.yml",
+            [
+                "plan",
+                "build-local-artifacts",
+                "build-global-artifacts",
+                "upload",
+            ],
+        ),
     ] {
         let text = read(rel);
-        for (job, end) in [
-            ("\n  plan:\n", "\n  build-local-artifacts:"),
-            ("\n  build-global-artifacts:\n", "\n  host:"),
-        ] {
-            let end = if rel.ends_with("dist_backfill.yml") && job.contains("build-global") {
-                "\n  upload:"
-            } else {
-                end
-            };
-            let body = between(&text, job, end);
-            assert!(
-                body.contains(LIBRARY_ACTION),
-                "{rel} job {job} does not install Rust 1.91.1"
-            );
+        for job in jobs {
+            let lines: Vec<&str> = workflow_job(&text, rel, job).lines().collect();
+            let install = lines
+                .iter()
+                .position(|line| line.contains(LIBRARY_ACTION))
+                .unwrap_or_else(|| panic!("{rel} job {job} does not install Rust 1.91.1"));
+            if let Some(dist) = lines
+                .iter()
+                .position(|line| line.trim_start().starts_with("dist "))
+            {
+                assert!(
+                    install < dist,
+                    "{rel} job {job} runs dist before it installs Rust 1.91.1"
+                );
+            }
         }
         assert!(
             !text.contains("if command -v cargo > /dev/null 2>&1; then\n            exit 0\n"),

@@ -9,8 +9,8 @@
 # (sha256-pinned dist 0.28.0) on every install-dist step, sha256-checked
 # rustup-init 1.28.2 with toolchain 1.91.1 when matrix.container is set,
 # rustup default 1.91.1 when that container already has rustup, and
-# dtolnay/rust-toolchain 1.91.1 on plan, build-local-artifacts and
-# build-global-artifacts, and
+# dtolnay/rust-toolchain 1.91.1 on plan, build-local-artifacts,
+# build-global-artifacts and host, and
 # actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 (v6.3.0) with
 # Python 3.12 before the host artifact check. ubuntu-22.04's python3 is 3.10
 # and has no tomllib. `dist-workspace.toml` sets `allow-dirty = ["ci"]`, so
@@ -266,6 +266,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           submodules: recursive
+      - name: Install Rust 1.91.1
+        uses: dtolnay/rust-toolchain@fb7dfc7c8b9dca345b1e79d24cccb47b5bbd5de6 # 1.91.1
       - name: Install cached dist
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
