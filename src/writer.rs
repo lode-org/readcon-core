@@ -1002,14 +1002,14 @@ impl<W: Write> ConFrameWriter<W> {
             }
             None => None,
         };
+        if !self.keep_scratch {
+            self.scratch.clear();
+        }
         // An exact output slice is already the size of the frame text.
         // Reserving the loose upper bound would reallocate that slice.
         if !self.exact_scratch {
             self.scratch
                 .reserve(256 + atoms.saturating_mul(64).saturating_mul(blocks));
-        }
-        if !self.keep_scratch {
-            self.scratch.clear();
         }
         push_str_line(&mut self.scratch, &frame.header.prebox_header.user);
         if spec_version < 2 {
@@ -1072,17 +1072,7 @@ impl<W: Write> ConFrameWriter<W> {
             // still emitted after every coordinate block, so the bytes
             // match a second scan.
             let save_velocity = has_vel;
-            // A short frame writes velocity lines straight into `buf`
-            // after the coordinates. Buffering them and copying the
-            // bytes was a second pass over about half a convel file.
-            let direct_velocity = save_velocity
-                && self.atom_workers < 2
-                && !self.force_map
-                && frame
-                    .header
-                    .natms_per_type
-                    .iter()
-                    .all(|count| *count < WIDE_ATOM_GRAIN);
+            let direct_velocity = save_velocity && self.atom_workers < 2 && !self.force_map;
             // One buffer per component, kept on this thread. A fresh Vec
             // for every frame was an allocation on the velocity write.
             std::thread_local! {
@@ -1456,6 +1446,7 @@ fn ensure_unique_ids(atoms: &[crate::types::AtomDatum], workers: usize) -> Resul
     Ok(())
 }
 
+#[inline]
 fn written_fixed_flag(fixed: [bool; 3], spec_version: u32) -> u8 {
     if spec_version < 2 {
         if fixed.iter().any(|axis| *axis) { 1 } else { 0 }
@@ -1467,6 +1458,7 @@ fn written_fixed_flag(fixed: [bool; 3], spec_version: u32) -> u8 {
 /// Two ASCII digits for `0..100`, indexed by `n * 2`.
 const DIGIT_PAIRS: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 
+#[inline]
 fn push_u64(buf: &mut Vec<u8>, n: u64) {
     // Spell straight into the spare tail. A stack buffer plus
     // `extend_from_slice` called memcpy for every atom id.
@@ -1494,6 +1486,7 @@ fn push_component_line(buf: &mut Vec<u8>, label: &str, index: usize) {
     buf.push(b'\n');
 }
 
+#[inline]
 fn push_f64(buf: &mut Vec<u8>, ryu: &mut ryu::Buffer, value: f64, format: FloatFormat) {
     match format {
         FloatFormat::DecimalPlaces(precision) => push_f64_prec(buf, value, precision),
@@ -1504,6 +1497,7 @@ fn push_f64(buf: &mut Vec<u8>, ryu: &mut ryu::Buffer, value: f64, format: FloatF
 /// Shortest round-trip spelling. Finite values are written with `ryu::raw`
 /// straight into `buf`. `slot` remembers a column so a repeated lattice
 /// value is copied instead of formatted again.
+#[inline]
 fn push_round_trip(
     buf: &mut Vec<u8>,
     ryu: &mut ryu::Buffer,
@@ -1539,6 +1533,7 @@ fn push_round_trip(
     write_finite(buf, value);
 }
 
+#[inline]
 fn write_finite(buf: &mut Vec<u8>, value: f64) {
     // Thirty-two bytes covers the longest fixed decimal this path emits.
     // An exact frame slice often has less room left than that, and growing
@@ -1611,17 +1606,26 @@ fn encode_fixed_decimal_into(value: f64) -> Option<([u8; 32], usize)> {
 ///
 /// `mag * scale` rounded to f64 can land on the farther of two decimals
 /// that parse back to `mag`. ryu prints the closer one.
+#[inline]
 fn closest_decimal(mag: f64, scaled: f64, scale: u64) -> Option<u64> {
     if !scaled.is_finite() || scaled > 1e16 {
         return None;
     }
-    let center = round_half_away(scaled);
-    let center = unsafe { center.to_int_unchecked::<u64>() };
+    let center_f64 = round_half_away(scaled);
+    let limit = (scale as u128) / 2;
+    if scale == 1_000_000 && mag < 1_048_576.0 {
+        if (scaled - center_f64).abs() > 0.001 {
+            return None;
+        }
+        let center = unsafe { center_f64.to_int_unchecked::<u64>() };
+        let metric = DecimalMetric::new(mag, scale);
+        return (metric.distance(center) < limit).then_some(center);
+    }
+    let center = unsafe { center_f64.to_int_unchecked::<u64>() };
     // Dividing the integer back in f64 is not the parse of the decimal.
     // A spelling round-trips when it is closer than half an ulp, which is
     // `scale / 2` in these units. The f64 product can sit two integers off
     // the closer spelling.
-    let limit = (scale as u128) / 2;
     let metric = DecimalMetric::new(mag, scale);
     // Parsed short decimals very often become an integer again at their
     // original scale. Below 2^52 the rounded product is less than half an
@@ -1667,6 +1671,7 @@ struct DecimalMetric {
 }
 
 impl DecimalMetric {
+    #[inline]
     fn new(mag: f64, scale: u64) -> Self {
         let bits = mag.to_bits();
         let field = ((bits >> 52) & 0x7ff) as i32;
@@ -1705,6 +1710,7 @@ impl DecimalMetric {
 ///
 /// Values up to 2^53 use integer truncation, which matches `f64::round`
 /// there. Larger values, still at most 1e16, use the libm rounding.
+#[inline]
 fn round_half_away(scaled: f64) -> f64 {
     const EXACT_INT: f64 = 9007199254740992.0;
     if scaled <= EXACT_INT {
@@ -1724,6 +1730,7 @@ fn round_half_away(scaled: f64) -> f64 {
 /// `Some(n)` when `mag` is an integer in `1 .. 1e16`.
 ///
 /// The exponent bits reject fractions without a saturating float-to-int.
+#[inline]
 fn exact_small_integer(mag: f64) -> Option<u64> {
     let bits = mag.to_bits();
     let exp = ((bits >> 52) & 0x7ff) as i32 - 1023;
@@ -1748,6 +1755,7 @@ fn exact_small_integer(mag: f64) -> Option<u64> {
 
 /// `(digits, decimal places)` of the shortest exact decimal of at most
 /// six places, or `None` when [`encode_fixed_decimal`] must refuse.
+#[inline]
 fn fixed_decimal_parts(mag: f64) -> Option<(u64, u32)> {
     if let Some(n) = exact_small_integer(mag) {
         return Some((n, 0));
@@ -1765,6 +1773,7 @@ fn fixed_decimal_parts(mag: f64) -> Option<(u64, u32)> {
 }
 
 /// Six-place probe for `scaled = mag * 1e6` at most 2^53.
+#[inline]
 fn accept_million(mag: f64, scaled: f64) -> Option<(u64, u32)> {
     let n = closest_decimal(mag, scaled, 1_000_000)?;
     let (n, places) = shorten(mag, n, 6);
@@ -1781,14 +1790,15 @@ fn accept_million(mag: f64, scaled: f64) -> Option<(u64, u32)> {
 
 /// Drop trailing zeros, then a decimal place when a shorter spelling
 /// still round-trips. ryu keeps the shortest of those.
+#[inline]
 fn shorten(mag: f64, mut n: u64, mut places: u32) -> (u64, u32) {
     loop {
         while places > 0 && n.is_multiple_of(10) {
             n /= 10;
             places -= 1;
         }
-        if places == 0 {
-            return (n, 0);
+        if places == 0 || mag < 8_589_934_592.0 {
+            return (n, places);
         }
         let scale = 10u64.pow(places - 1);
         let base = n / 10;
@@ -1858,6 +1868,7 @@ fn accept_scaled(mag: f64, scaled: f64, scale: f64, places: u32) -> Option<(u64,
     Some((n, places))
 }
 
+#[inline]
 fn encode_fixed_decimal(value: f64, out: &mut [u8]) -> Option<usize> {
     let bits = value.to_bits();
     let sign = bits >> 63 != 0;
@@ -1871,6 +1882,7 @@ fn encode_fixed_decimal(value: f64, out: &mut [u8]) -> Option<usize> {
     Some(write_fixed_digits(out, sign, n, places))
 }
 
+#[inline]
 fn fixed_digits_len(n: u64, places: u32) -> usize {
     let digits = count_digits(n) as usize;
     if places == 0 {
@@ -1884,11 +1896,13 @@ fn fixed_digits_len(n: u64, places: u32) -> usize {
     }
 }
 
+#[inline]
 fn count_digits(n: u64) -> u32 {
     if n == 0 { 1 } else { n.ilog10() + 1 }
 }
 
 /// Write exactly `dst.len()` digits of `n`, with leading zeros.
+#[inline]
 fn write_digit_width(dst: &mut [u8], mut n: u64) {
     let mut i = dst.len();
     while i >= 2 {
@@ -1904,6 +1918,7 @@ fn write_digit_width(dst: &mut [u8], mut n: u64) {
     }
 }
 
+#[inline]
 fn write_fixed_digits(out: &mut [u8], sign: bool, n: u64, places: u32) -> usize {
     const POW10: [u64; 7] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000];
     let digits = count_digits(n) as usize;
@@ -1979,6 +1994,7 @@ fn format_bufs() -> &'static std::sync::Mutex<Vec<Vec<u8>>> {
     CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
+#[inline]
 fn xyz_from(coords: &[f64], index: usize) -> [f64; 3] {
     let at = index * 3;
     [coords[at], coords[at + 1], coords[at + 2]]
@@ -2126,6 +2142,7 @@ struct MotionFmt<'a> {
     vel_slots: &'a mut [FmtSlot; 3],
 }
 
+#[inline]
 fn push_atom_motion(
     coord: &mut Vec<u8>,
     vel: Option<&mut Vec<u8>>,
@@ -2349,6 +2366,7 @@ pub fn recycle_format_buffer(buf: Vec<u8>) {
     give_format_buf(buf);
 }
 
+#[inline]
 fn append_velocity_lines(
     buf: &mut Vec<u8>,
     ryu: &mut ryu::Buffer,
@@ -2401,36 +2419,36 @@ fn append_coord_rows(
         mapped,
         force_map,
         stream,
-        mut vel,
+        vel,
     } = out;
-    let want_vel = vel.is_some();
     if let Some(file) = stream
         && mapped
         && !atoms.is_empty()
     {
-        file.write_all(buf).map_err(WriteError::Io)?;
-        buf.clear();
-        let vel_bytes = stream_coord_rows(
+        return append_coord_rows_mapped(
+            buf,
             file,
             atoms,
             coords,
             workers,
             prec,
             spec_version,
-            want_vel,
             force_map,
-        )?;
-        if let Some(dest) = vel.as_mut() {
-            dest.extend_from_slice(&vel_bytes);
-        }
-        return Ok(());
+            vel,
+        );
     }
-    if workers < 2 || atoms.len() < WIDE_ATOM_GRAIN {
+    #[cfg(feature = "parallel")]
+    if workers >= 2 && atoms.len() >= WIDE_ATOM_GRAIN {
+        return append_coord_rows_parallel(buf, atoms, coords, prec, spec_version, workers, vel);
+    }
+    #[cfg(not(feature = "parallel"))]
+    let _ = workers;
+    if let Some(vel) = vel {
         let mut vel_slots = [FmtSlot::new(); 3];
         for (index, atom) in atoms.iter().enumerate() {
             push_atom_motion(
                 buf,
-                vel.as_deref_mut(),
+                Some(vel),
                 MotionFmt {
                     ryu,
                     slots,
@@ -2442,147 +2460,183 @@ fn append_coord_rows(
                 spec_version,
             );
         }
-        return Ok(());
+    } else {
+        for (index, atom) in atoms.iter().enumerate() {
+            push_xyz_line(
+                buf,
+                ryu,
+                slots,
+                xyz_from(coords, index),
+                prec,
+                written_fixed_flag(atom.fixed(), spec_version),
+                atom.atom_id,
+            );
+        }
     }
-    #[cfg(feature = "parallel")]
-    {
-        // Four ranges per worker, pulled with one atomic. A static range
-        // made the preempted core own the whole eighth of the frame, and
-        // rayon's own steal left a millisecond idle between pieces. The
-        // atomic handoff is the balance; the pool threads stay pinned.
-        let groups = workers.saturating_mul(4).max(workers);
-        let chunk = atoms.len().div_ceil(groups).max(1);
-        let nparts = atoms.len().div_ceil(chunk);
-        let bad_ids = std::sync::atomic::AtomicBool::new(false);
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let parts: Vec<MotionSlot> = (0..nparts).map(|_| std::sync::Mutex::new(None)).collect();
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn append_coord_rows_mapped(
+    buf: &mut Vec<u8>,
+    file: &mut File,
+    atoms: &[crate::types::AtomDatum],
+    coords: &[f64],
+    workers: usize,
+    prec: FloatFormat,
+    spec_version: u32,
+    force_map: bool,
+    mut vel: Option<&mut Vec<u8>>,
+) -> Result<(), WriteError> {
+    let want_vel = vel.is_some();
+    file.write_all(buf).map_err(WriteError::Io)?;
+    buf.clear();
+    let vel_bytes = stream_coord_rows(
+        file,
+        atoms,
+        coords,
+        workers,
+        prec,
+        spec_version,
+        want_vel,
+        force_map,
+    )?;
+    if let Some(dest) = vel.as_mut() {
+        dest.extend_from_slice(&vel_bytes);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "parallel")]
+#[cold]
+#[inline(never)]
+fn append_coord_rows_parallel(
+    buf: &mut Vec<u8>,
+    atoms: &[crate::types::AtomDatum],
+    coords: &[f64],
+    prec: FloatFormat,
+    spec_version: u32,
+    workers: usize,
+    mut vel: Option<&mut Vec<u8>>,
+) -> Result<(), WriteError> {
+    let want_vel = vel.is_some();
+    // Four ranges per worker, pulled with one atomic. A static range
+    // made the preempted core own the whole eighth of the frame, and
+    // rayon's own steal left a millisecond idle between pieces. The
+    // atomic handoff is the balance; the pool threads stay pinned.
+    let groups = workers.saturating_mul(4).max(workers);
+    let chunk = atoms.len().div_ceil(groups).max(1);
+    let nparts = atoms.len().div_ceil(chunk);
+    let bad_ids = std::sync::atomic::AtomicBool::new(false);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let parts: Vec<MotionSlot> = (0..nparts).map(|_| std::sync::Mutex::new(None)).collect();
+    crate::parser::on_pool(workers, || {
+        use rayon::prelude::*;
+        (0..workers).into_par_iter().for_each(|_| {
+            let mut ryu = ryu::Buffer::new();
+            let mut slots = [FmtSlot::new(); 3];
+            let mut vel_slots = [FmtSlot::new(); 3];
+            loop {
+                let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if index >= nparts {
+                    break;
+                }
+                let start = index * chunk;
+                let end = (start + chunk).min(atoms.len());
+                let group = &atoms[start..end];
+                let mut local = Vec::with_capacity(group.len().saturating_mul(48));
+                let mut local_vel = if want_vel {
+                    Vec::with_capacity(group.len().saturating_mul(48))
+                } else {
+                    Vec::new()
+                };
+                for (offset, atom) in group.iter().enumerate() {
+                    if atom.atom_id != (start + offset) as u64 {
+                        bad_ids.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    push_atom_motion(
+                        &mut local,
+                        if want_vel { Some(&mut local_vel) } else { None },
+                        MotionFmt {
+                            ryu: &mut ryu,
+                            slots: &mut slots,
+                            vel_slots: &mut vel_slots,
+                        },
+                        xyz_from(coords, start + offset),
+                        atom,
+                        prec,
+                        spec_version,
+                    );
+                }
+                *parts[index].lock().expect("format part") = Some((local, local_vel));
+            }
+        });
+    });
+    if bad_ids.load(std::sync::atomic::Ordering::Relaxed) {
+        ensure_unique_ids(atoms, 1)?;
+    }
+    let mut coord_len = 0usize;
+    let mut vel_len = 0usize;
+    for part in &parts {
+        let guard = part.lock().expect("format part");
+        if let Some((coord, rows)) = guard.as_ref() {
+            coord_len += coord.len();
+            vel_len += rows.len();
+        }
+    }
+    let coord_at = buf.len();
+    buf.reserve(coord_len);
+    if let Some(dest) = vel.as_deref_mut() {
+        dest.reserve(vel_len);
+    }
+    if coord_len > 0 {
+        let coord_ptr = buf.as_mut_ptr() as usize;
+        let mut jobs = Vec::with_capacity(nparts);
+        let mut at = coord_at;
+        for part in &parts {
+            let guard = part.lock().expect("format part");
+            let Some((coord, _)) = guard.as_ref() else {
+                continue;
+            };
+            let n = coord.len();
+            if n == 0 {
+                continue;
+            };
+            jobs.push((coord.as_ptr() as usize, coord_ptr + at, n));
+            at += n;
+        }
+        let next_copy = std::sync::atomic::AtomicUsize::new(0);
         crate::parser::on_pool(workers, || {
             use rayon::prelude::*;
             (0..workers).into_par_iter().for_each(|_| {
-                let mut ryu = ryu::Buffer::new();
-                let mut slots = [FmtSlot::new(); 3];
-                let mut vel_slots = [FmtSlot::new(); 3];
                 loop {
-                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if index >= nparts {
+                    let index = next_copy.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if index >= jobs.len() {
                         break;
                     }
-                    let start = index * chunk;
-                    let end = (start + chunk).min(atoms.len());
-                    let group = &atoms[start..end];
-                    let mut local = Vec::with_capacity(group.len().saturating_mul(48));
-                    let mut local_vel = if want_vel {
-                        Vec::with_capacity(group.len().saturating_mul(48))
-                    } else {
-                        Vec::new()
-                    };
-                    for (offset, atom) in group.iter().enumerate() {
-                        if atom.atom_id != (start + offset) as u64 {
-                            bad_ids.store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        push_atom_motion(
-                            &mut local,
-                            if want_vel { Some(&mut local_vel) } else { None },
-                            MotionFmt {
-                                ryu: &mut ryu,
-                                slots: &mut slots,
-                                vel_slots: &mut vel_slots,
-                            },
-                            xyz_from(coords, start + offset),
-                            atom,
-                            prec,
-                            spec_version,
-                        );
+                    let (src, dest, n) = jobs[index];
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(src as *const u8, dest as *mut u8, n);
                     }
-                    *parts[index].lock().expect("format part") = Some((local, local_vel));
                 }
             });
         });
-        if bad_ids.load(std::sync::atomic::Ordering::Relaxed) {
-            ensure_unique_ids(atoms, 1)?;
-        }
-        let mut coord_len = 0usize;
-        let mut vel_len = 0usize;
+        // SAFETY: the copies covered coord_len bytes past coord_at.
+        // The length stays put until then, so a panic drops only the
+        // bytes that were already initialised.
+        unsafe { buf.set_len(coord_at + coord_len) };
+    }
+    if let Some(dest) = vel.as_mut() {
         for part in &parts {
             let guard = part.lock().expect("format part");
-            if let Some((coord, rows)) = guard.as_ref() {
-                coord_len += coord.len();
-                vel_len += rows.len();
+            if let Some((_, rows)) = guard.as_ref() {
+                dest.extend_from_slice(rows);
             }
         }
-        let coord_at = buf.len();
-        buf.reserve(coord_len);
-        if let Some(dest) = vel.as_deref_mut() {
-            dest.reserve(vel_len);
-        }
-        if coord_len > 0 {
-            let coord_ptr = buf.as_mut_ptr() as usize;
-            let mut jobs = Vec::with_capacity(nparts);
-            let mut at = coord_at;
-            for part in &parts {
-                let guard = part.lock().expect("format part");
-                let Some((coord, _)) = guard.as_ref() else {
-                    continue;
-                };
-                let n = coord.len();
-                if n == 0 {
-                    continue;
-                }
-                jobs.push((coord.as_ptr() as usize, coord_ptr + at, n));
-                at += n;
-            }
-            let next_copy = std::sync::atomic::AtomicUsize::new(0);
-            crate::parser::on_pool(workers, || {
-                use rayon::prelude::*;
-                (0..workers).into_par_iter().for_each(|_| {
-                    loop {
-                        let index = next_copy.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if index >= jobs.len() {
-                            break;
-                        }
-                        let (src, dest, n) = jobs[index];
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(src as *const u8, dest as *mut u8, n);
-                        }
-                    }
-                });
-            });
-            // SAFETY: the copies covered coord_len bytes past coord_at.
-            // The length stays put until then, so a panic drops only the
-            // bytes that were already initialised.
-            unsafe { buf.set_len(coord_at + coord_len) };
-        }
-        if let Some(dest) = vel.as_mut() {
-            for part in &parts {
-                let guard = part.lock().expect("format part");
-                if let Some((_, rows)) = guard.as_ref() {
-                    dest.extend_from_slice(rows);
-                }
-            }
-        }
-        Ok(())
     }
-    #[cfg(not(feature = "parallel"))]
-    {
-        let _ = workers;
-        let mut vel_slots = [FmtSlot::new(); 3];
-        for (index, atom) in atoms.iter().enumerate() {
-            push_atom_motion(
-                buf,
-                vel.as_deref_mut(),
-                MotionFmt {
-                    ryu,
-                    slots,
-                    vel_slots: &mut vel_slots,
-                },
-                xyz_from(coords, index),
-                atom,
-                prec,
-                spec_version,
-            );
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 /// Logical CPUs divided by SMT siblings.
@@ -3109,6 +3163,7 @@ fn stream_coord_rows(
     Ok(vel_bytes)
 }
 
+#[inline]
 fn push_xyz_line(
     buf: &mut Vec<u8>,
     ryu: &mut ryu::Buffer,
@@ -3120,6 +3175,32 @@ fn push_xyz_line(
 ) {
     let [x, y, z] = xyz;
     match prec {
+        FloatFormat::RoundTrip if buf.capacity() - buf.len() >= 128 => {
+            let start = buf.len();
+            unsafe {
+                let base = buf.as_mut_ptr().add(start);
+                let mut at = write_column_f64_raw(base, ryu, &mut slots[0], x);
+                *base.add(at) = b' ';
+                at += 1;
+                at += write_column_f64_raw(base.add(at), ryu, &mut slots[1], y);
+                *base.add(at) = b' ';
+                at += 1;
+                at += write_column_f64_raw(base.add(at), ryu, &mut slots[2], z);
+                *base.add(at) = b' ';
+                *base.add(at + 1) = b'0' + fixed;
+                *base.add(at + 2) = b' ';
+                at += 3;
+                let id_width = count_digits(atom_id) as usize;
+                write_digit_width(
+                    std::slice::from_raw_parts_mut(base.add(at), id_width),
+                    atom_id,
+                );
+                at += id_width;
+                *base.add(at) = b'\n';
+                buf.set_len(start + at + 1);
+            }
+            return;
+        }
         FloatFormat::RoundTrip => {
             // Lattice coordinates are exact `N.0`. The column table spells
             // those without the general float search. Other values still
@@ -3144,6 +3225,73 @@ fn push_xyz_line(
     buf.push(b' ');
     push_u64(buf, atom_id);
     buf.push(b'\n');
+}
+
+#[inline]
+unsafe fn write_column_f64_raw(
+    dst: *mut u8,
+    ryu: &mut ryu::Buffer,
+    slot: &mut FmtSlot,
+    value: f64,
+) -> usize {
+    if value == 0.0 {
+        if value.is_sign_negative() {
+            unsafe { std::ptr::copy_nonoverlapping(b"-0.0".as_ptr(), dst, 4) };
+            return 4;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(b"0.0".as_ptr(), dst, 3) };
+        return 3;
+    }
+    if (0.0..10_000.0).contains(&value) {
+        let n = value as u32;
+        if n as f64 == value {
+            let s = small_int_text(n);
+            unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), dst, s.len()) };
+            return s.len();
+        }
+    }
+    unsafe { write_round_trip_raw(dst, ryu, slot, value) }
+}
+
+#[inline]
+unsafe fn write_round_trip_raw(
+    dst: *mut u8,
+    ryu: &mut ryu::Buffer,
+    slot: &mut FmtSlot,
+    value: f64,
+) -> usize {
+    if !value.is_finite() {
+        let text = ryu.format(value).as_bytes();
+        unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), dst, text.len()) };
+        return text.len();
+    }
+    let bits = value.to_bits();
+    if slot.bits == bits {
+        if slot.state == 2 {
+            let n = slot.len as usize;
+            unsafe { std::ptr::copy_nonoverlapping(slot.text.as_ptr(), dst, n) };
+            return n;
+        }
+        if slot.state == 1 {
+            let n = unsafe { ryu::raw::format64(value, slot.text.as_mut_ptr()) };
+            debug_assert!(n <= 24);
+            slot.len = n as u8;
+            slot.state = 2;
+            unsafe { std::ptr::copy_nonoverlapping(slot.text.as_ptr(), dst, n) };
+            return n;
+        }
+    }
+    let n = unsafe {
+        let slice = std::slice::from_raw_parts_mut(dst, 32);
+        match encode_fixed_decimal(value, slice) {
+            Some(n) => n,
+            None => ryu::raw::format64(value, dst),
+        }
+    };
+    debug_assert!(n <= 24);
+    slot.bits = bits;
+    slot.state = 1;
+    n
 }
 
 fn push_scalar_line(
@@ -4052,6 +4200,7 @@ fn column_fixed(fixed: Option<&[f64]>, index: usize) -> u8 {
 /// Spellings of `0.0` ..= `9999.0`, the form `encode_fixed_decimal` emits
 /// for those integers. A lattice coordinate hits this table instead of the
 /// general float formatter.
+#[inline]
 fn small_int_text(n: u32) -> &'static [u8] {
     use std::sync::OnceLock;
     const LIMIT: u32 = 10_000;
@@ -4089,6 +4238,7 @@ fn small_int_text(n: u32) -> &'static [u8] {
     &text[off[n] as usize..off[n + 1] as usize]
 }
 
+#[inline]
 fn push_column_f64(buf: &mut Vec<u8>, ryu: &mut ryu::Buffer, slot: &mut FmtSlot, value: f64) {
     // `-0.0` compares equal to `0.0`, and ryu keeps the sign.
     if value == 0.0 {
@@ -8136,5 +8286,163 @@ Velocities of Component 1
             again[0].atom_data[0].velocity(),
             read[0].atom_data[0].velocity()
         );
+    }
+
+    #[test]
+    fn multi_frame_stream_writer_reuses_scratch_capacity() {
+        let mut builder =
+            crate::types::ConFrameBuilder::new([25.0, 25.0, 25.0], [90.0, 90.0, 90.0]);
+        for i in 0..2_000usize {
+            builder.add_atom(
+                "Cu",
+                (i % 20) as f64 * 1.125,
+                ((i / 20) % 20) as f64 * 1.25,
+                (i / 400) as f64 * 1.5,
+                [i % 5 == 0, false, false],
+                i as u64,
+                63.546,
+            );
+        }
+        let mut frame = builder.build().unwrap();
+        frame.header.spec_version = 2;
+        for (i, atom) in frame.atom_data.iter_mut().enumerate() {
+            atom.set_velocity(Some([0.29, -0.14, (i % 100) as f64 * 0.000125]));
+        }
+        let mut sink = Vec::new();
+        let mut writer = super::ConFrameWriter::new(&mut sink);
+        writer.write_frame(&frame).unwrap();
+        let cap_after_first = writer.scratch.capacity();
+        writer.write_frame(&frame).unwrap();
+        writer.write_frame(&frame).unwrap();
+        assert_eq!(writer.scratch.capacity(), cap_after_first);
+        writer.flush().unwrap();
+        drop(writer);
+        let parsed = frames_from_text(&String::from_utf8(sink).unwrap(), Some(1)).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[2].atom_data[0].velocity(), Some([0.29, -0.14, 0.0]));
+    }
+
+    #[test]
+    fn serial_wide_convel_write_matches_exact_tail_and_round_trips() {
+        let mut builder =
+            crate::types::ConFrameBuilder::new([60.0, 60.0, 60.0], [90.0, 90.0, 90.0]);
+        for i in 0..5_000usize {
+            let x = if i % 7 == 0 {
+                -0.0
+            } else if i % 3 == 0 {
+                (i % 50) as f64
+            } else {
+                i as f64 * 0.123456 - 50.29
+            };
+            let y = (i % 97) as f64 * 0.14 - 3.12345678;
+            let z = (i % 31) as f64 * 1.5;
+            builder.add_atom(
+                "Cu",
+                x,
+                y,
+                z,
+                [i % 2 == 0, i % 3 == 0, i % 5 == 0],
+                i as u64,
+                63.546,
+            );
+        }
+        let mut frame = builder.build().unwrap();
+        frame.header.spec_version = 2;
+        for (i, atom) in frame.atom_data.iter_mut().enumerate() {
+            atom.set_velocity(Some([
+                (i % 41) as f64 * 0.29 - 2.0,
+                if i % 11 == 0 {
+                    -0.0
+                } else {
+                    -(i as f64) * 0.000125
+                },
+                (i % 19) as f64 * 0.12345678,
+            ]));
+        }
+        let serial = super::write_frames_to_vec(std::slice::from_ref(&frame)).unwrap();
+        let threaded =
+            super::write_frames_to_vec_with_threads(std::slice::from_ref(&frame), 2, None, false)
+                .unwrap();
+        assert_eq!(serial, threaded);
+
+        let mut ryu = ryu::Buffer::new();
+        let mut slots_fast = [super::FmtSlot::new(); 3];
+        let mut slots_tail = [super::FmtSlot::new(); 3];
+        let mut fast_buf = Vec::with_capacity(256);
+        super::push_xyz_line(
+            &mut fast_buf,
+            &mut ryu,
+            &mut slots_fast,
+            [-0.29, 0.12345678, -0.0],
+            super::FloatFormat::RoundTrip,
+            5,
+            u64::MAX,
+        );
+        let mut tail_buf = Vec::with_capacity(fast_buf.len());
+        let cap_exact = tail_buf.capacity();
+        assert!(cap_exact < 128);
+        super::push_xyz_line(
+            &mut tail_buf,
+            &mut ryu,
+            &mut slots_tail,
+            [-0.29, 0.12345678, -0.0],
+            super::FloatFormat::RoundTrip,
+            5,
+            u64::MAX,
+        );
+        assert_eq!(tail_buf, fast_buf);
+        assert_eq!(tail_buf.capacity(), cap_exact);
+    }
+
+    #[test]
+    fn encode_fixed_decimal_agrees_with_ryu_across_scales() {
+        let mut cases = vec![
+            0.0,
+            -0.0,
+            f64::MIN_POSITIVE,
+            1e-6,
+            1e-5,
+            1e-4,
+            0.1,
+            0.14,
+            0.29,
+            0.125,
+            0.123456,
+            0.1234567,
+            0.12345678,
+            -0.29,
+            1_048_575.999999,
+            1_048_576.0,
+            1_048_576.000001,
+            8_589_934_591.999998,
+            8_589_934_592.0,
+            8_589_934_592.125,
+            4_503_599_627_370_496.0,
+            9_007_199_254_740_992.0,
+            1e15,
+            9_999_999_999_999_998.0,
+        ];
+        for k in 0..2000u64 {
+            cases.push(k as f64 * 0.000001);
+            cases.push(k as f64 * 0.01);
+            cases.push(1_048_575.0 + k as f64 * 0.000001);
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..20_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let v = f64::from_bits(state);
+            if v.is_finite() {
+                cases.push(v);
+            }
+        }
+        let mut out = [0u8; 32];
+        let mut ryu = ryu::Buffer::new();
+        for v in cases {
+            if let Some(n) = super::encode_fixed_decimal(v, &mut out) {
+                assert_eq!(&out[..n], ryu.format_finite(v).as_bytes(), "v={v:?}");
+            }
+        }
     }
 }

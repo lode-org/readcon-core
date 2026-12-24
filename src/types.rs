@@ -2464,10 +2464,12 @@ impl AtomDatum {
         atom
     }
 
+    #[inline]
     fn read3(ptr: *const f64) -> [f64; 3] {
         unsafe { [*ptr, *ptr.add(1), *ptr.add(2)] }
     }
 
+    #[inline]
     fn write3(ptr: *mut f64, value: [f64; 3]) {
         unsafe {
             *ptr = value[0];
@@ -3074,6 +3076,7 @@ pub(crate) fn decode_fixed_bitmask_for_spec(val: u8, spec_version: u32) -> [bool
 /// Encode per-direction fixed flags to a column-4 bitmask value.
 ///
 /// Always emits 7 for all-fixed (never legacy value 1).
+#[inline]
 pub fn encode_fixed_bitmask(fixed: [bool; 3]) -> u8 {
     let mut val: u8 = 0;
     if fixed[0] {
