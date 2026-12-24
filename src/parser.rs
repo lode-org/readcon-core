@@ -34,6 +34,7 @@ pub struct CoordRows {
 ///
 /// One means the calling thread parses the block. The frame iterator sets
 /// this only for a single wide frame, then puts it back.
+#[cfg(feature = "parallel")]
 pub(crate) fn wide_workers() -> usize {
     WIDE_WORKERS.with(|slot| slot.get())
 }
@@ -43,6 +44,7 @@ pub(crate) fn set_wide_workers(n: usize) {
     WIDE_WORKERS.with(|slot| slot.set(n.max(1)));
 }
 
+#[cfg(feature = "parallel")]
 std::thread_local! {
     static WIDE_WORKERS: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
 }
@@ -824,6 +826,7 @@ pub trait LineStream<'a> {
     }
 }
 
+#[inline]
 fn take_vector_row<'a>(
     lines: &mut impl LineStream<'a>,
     spec_version: u32,
@@ -940,6 +943,7 @@ pub(crate) fn legacy_velocity_lines<'a>(lines: &mut impl LineStream<'a>, counts:
 }
 
 /// Same rule as [`legacy_velocity_lines`], on the bytes after the blank.
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LegacyVelocity {
     Opens,
     /// A line was seen, and it is not a velocity block.
@@ -980,10 +984,7 @@ pub(crate) fn legacy_velocity_block(after_blank: &[u8], counts: &[usize]) -> Leg
             let Some((raw, next)) = split_con_line(rest) else {
                 return LegacyVelocity::Truncated;
             };
-            let Ok(row) = std::str::from_utf8(strip_line_cr(raw)) else {
-                return LegacyVelocity::Closed;
-            };
-            if token_count(row) != 5 {
+            if !has_five_utf8_tokens(raw) {
                 return LegacyVelocity::Closed;
             }
             rest = next;
@@ -992,22 +993,49 @@ pub(crate) fn legacy_velocity_block(after_blank: &[u8], counts: &[usize]) -> Leg
     LegacyVelocity::Opens
 }
 
+#[inline]
 fn split_con_line(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     if bytes.is_empty() {
         return None;
     }
-    match bytes.iter().position(|b| *b == b'\n') {
+    match memchr::memchr(b'\n', bytes) {
         Some(i) => Some((&bytes[..i], &bytes[i + 1..])),
         None => Some((bytes, &[])),
     }
 }
 
+#[inline]
 fn strip_line_cr(line: &[u8]) -> &[u8] {
     if line.last() == Some(&b'\r') {
         &line[..line.len() - 1]
     } else {
         line
     }
+}
+
+#[inline]
+fn has_five_utf8_tokens(raw: &[u8]) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let mut out_of_printable = 0u8;
+    for &b in raw {
+        out_of_printable |= u8::from(b < b' ') | (b & 0x80);
+    }
+    if out_of_printable != 0 {
+        return has_five_utf8_tokens_slow(raw);
+    }
+    let mut tokens = usize::from(raw[0] != b' ');
+    for i in 0..raw.len() - 1 {
+        tokens += usize::from((raw[i] == b' ') & (raw[i + 1] != b' '));
+    }
+    tokens == 5
+}
+
+#[cold]
+#[inline(never)]
+fn has_five_utf8_tokens_slow(raw: &[u8]) -> bool {
+    std::str::from_utf8(strip_line_cr(raw)).is_ok_and(|row| token_count(row) == 5)
 }
 
 /// Length of the stack buffer of [`parse_line_of_range_f64_stack`]: the most
@@ -1662,6 +1690,7 @@ fn parse_coord_fields_detailed(
 ///
 /// The returned index is the start of the next line. ASCII rows are valid
 /// UTF-8 without a separate scan; a non-ASCII byte is checked only then.
+#[inline]
 pub(crate) fn parse_coord_row_at(
     bytes: &[u8],
     i: usize,
@@ -1675,6 +1704,7 @@ pub(crate) fn parse_coord_row_at(
 }
 
 /// Vector-section row at `i`. The id column is required.
+#[inline]
 pub(crate) fn parse_vector_row_at(
     bytes: &[u8],
     i: usize,
@@ -4176,30 +4206,24 @@ fn ingest_coord_rows_f64<'a, L>(
 where
     L: LineStream<'a>,
 {
-    let workers = wide_workers();
-    if workers >= 2
-        && n >= 4096
-        && let Some(block) =
-            lines.try_take_coord_block(n, spec_version, global_atom_idx, symbol, workers)
-    {
-        // Keep a reservation that covers the whole frame so the next
-        // species group does not allocate a second positions buffer.
-        if pos_flat.is_empty() && block.xyz.capacity() >= pos_flat.capacity() {
-            *pos_flat = block.xyz;
-        } else {
-            pos_flat.extend_from_slice(&block.xyz);
+    #[cfg(feature = "parallel")]
+    if n >= 4096 {
+        let workers = wide_workers();
+        if workers >= 2
+            && try_ingest_coord_rows_parallel(
+                lines,
+                n,
+                spec_version,
+                global_atom_idx,
+                symbol,
+                workers,
+                pos_flat,
+                ids,
+                atom_data,
+            )
+        {
+            return Ok(global_atom_idx + n as u64);
         }
-        if ids.is_empty() {
-            *ids = block.ids;
-        } else {
-            ids.extend_from_slice(&block.ids);
-        }
-        if atom_data.is_empty() {
-            *atom_data = block.atoms;
-        } else {
-            atom_data.extend(block.atoms);
-        }
-        return Ok(global_atom_idx + n as u64);
     }
     let mut shares = symbol_shares(symbol, n);
     for _ in 0..n {
@@ -4216,6 +4240,48 @@ where
         global_atom_idx += 1;
     }
     Ok(global_atom_idx)
+}
+
+#[cfg(feature = "parallel")]
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn try_ingest_coord_rows_parallel<'a, L>(
+    lines: &mut L,
+    n: usize,
+    spec_version: u32,
+    global_atom_idx: u64,
+    symbol: &Arc<str>,
+    workers: usize,
+    pos_flat: &mut Vec<f64>,
+    ids: &mut Vec<u64>,
+    atom_data: &mut Vec<AtomDatum>,
+) -> bool
+where
+    L: LineStream<'a>,
+{
+    let Some(block) = lines.try_take_coord_block(n, spec_version, global_atom_idx, symbol, workers)
+    else {
+        return false;
+    };
+    // Keep a reservation that covers the whole frame so the next
+    // species group does not allocate a second positions buffer.
+    if pos_flat.is_empty() && block.xyz.capacity() >= pos_flat.capacity() {
+        *pos_flat = block.xyz;
+    } else {
+        pos_flat.extend_from_slice(&block.xyz);
+    }
+    if ids.is_empty() {
+        *ids = block.ids;
+    } else {
+        ids.extend_from_slice(&block.ids);
+    }
+    if atom_data.is_empty() {
+        *atom_data = block.atoms;
+    } else {
+        atom_data.extend(block.atoms);
+    }
+    true
 }
 
 struct ClonedRows<'a> {
@@ -4749,6 +4815,7 @@ pub fn parse_velocity_section<'a>(
             )?;
         }
 
+        let out = column.as_mut_ptr();
         for _ in 0..num_atoms {
             let (vals, fixed, atom_id) =
                 take_vector_row(lines, header.spec_version, SECTION_VELOCITIES)?;
@@ -4756,11 +4823,12 @@ pub fn parse_velocity_section<'a>(
                 validate_section_atom_identity("velocities", atom_idx, fixed, atom_id, atom_data)?;
             }
             if atom_idx < n {
-                column.extend_from_slice(&vals);
+                unsafe { out.add(atom_idx * 3).cast::<[f64; 3]>().write(vals) };
             }
             atom_idx += 1;
         }
     }
+    unsafe { column.set_len(atom_idx.min(n) * 3) };
     if column.len() < target_len {
         column.resize(target_len, 0.0);
     }
@@ -4818,6 +4886,7 @@ pub fn parse_force_section<'a>(
             )?;
         }
 
+        let out = column.as_mut_ptr();
         for _ in 0..num_atoms {
             let (vals, fixed, atom_id) =
                 take_vector_row(lines, header.spec_version, SECTION_FORCES)?;
@@ -4825,11 +4894,12 @@ pub fn parse_force_section<'a>(
                 validate_section_atom_identity("forces", atom_idx, fixed, atom_id, atom_data)?;
             }
             if atom_idx < n {
-                column.extend_from_slice(&vals);
+                unsafe { out.add(atom_idx * 3).cast::<[f64; 3]>().write(vals) };
             }
             atom_idx += 1;
         }
     }
+    unsafe { column.set_len(atom_idx.min(n) * 3) };
     if column.len() < target_len {
         column.resize(target_len, 0.0);
     }
@@ -7479,6 +7549,57 @@ Forces of Component 1
                 }
             }
         }
+    }
+
+    #[test]
+    fn legacy_velocity_block_handles_ascii_control_and_utf8_rows() {
+        use super::{LegacyVelocity, legacy_velocity_block};
+
+        assert_eq!(
+            legacy_velocity_block(
+                b"Cu\nVelocities of Component 1\n0.125 0.25 0.5 0 0\n-1.0 2.0 3.0 0 1\n",
+                &[2]
+            ),
+            LegacyVelocity::Opens
+        );
+        assert_eq!(
+            legacy_velocity_block(
+                b"Cu\r\nVelocities of Component 1\r\n0.125\t0.25\t0.5\t0\t0\r\n",
+                &[1]
+            ),
+            LegacyVelocity::Opens
+        );
+        assert_eq!(
+            legacy_velocity_block(
+                "Cu\nVelocities of Component 1\n1 2 3 4 µ\n".as_bytes(),
+                &[1]
+            ),
+            LegacyVelocity::Opens
+        );
+        assert_eq!(
+            legacy_velocity_block(b"Cu\nVelocities of Component 1\n1 2 3 4 \xff\n", &[1]),
+            LegacyVelocity::Closed
+        );
+        assert_eq!(
+            legacy_velocity_block(b"Cu\nVelocities of Component 1\n1 2 3 4\x0b5\n", &[1]),
+            LegacyVelocity::Closed
+        );
+        assert_eq!(
+            legacy_velocity_block(b"Cu\nVelocities of Component 1\n1 2 3 4\n", &[1]),
+            LegacyVelocity::Closed
+        );
+        assert_eq!(
+            legacy_velocity_block(b"Cu\nVelocities of Component 1\n1 2 3 4 5 6\n", &[1]),
+            LegacyVelocity::Closed
+        );
+        assert_eq!(
+            legacy_velocity_block(b"{\"con_spec_version\":2}\n", &[1]),
+            LegacyVelocity::Closed
+        );
+        assert_eq!(
+            legacy_velocity_block(b"Cu\nVelocities of Component 1\n1 2 3 4 5\n", &[2]),
+            LegacyVelocity::Truncated
+        );
     }
 }
 

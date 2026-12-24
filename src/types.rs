@@ -1264,6 +1264,7 @@ impl AtomDatum {
         }
     }
 
+    #[inline]
     fn flags_bits(fixed: [bool; 3]) -> usize {
         usize::from(fixed[0]) | (usize::from(fixed[1]) << 1) | (usize::from(fixed[2]) << 2)
     }
@@ -2287,6 +2288,7 @@ impl Drop for CoordSnapshot<'_> {
 
 impl AtomDatum {
     /// Coordinate-only atom. Section accessors return `None` until one is set.
+    #[inline]
     pub fn coords(
         symbol: impl Into<Arc<str>>,
         x: f64,
@@ -2325,14 +2327,21 @@ impl AtomDatum {
     }
 
     /// `slot` is an arena element. The frame owns it. This atom does not free it.
+    #[inline]
     pub(crate) fn bind_external_tail(&mut self, slot: *mut ColumnTail) {
         let old = self.owned_ptr();
         if !old.is_null() {
-            unsafe { drop(Box::from_raw(old)) };
+            unsafe { Self::drop_owned_tail(old) };
         }
         debug_assert!(slot as usize & TAIL_MASK == 0);
         // Keep the fixed flags only. An arena tail clears `TAIL_OWNED`.
         self.tail = (slot as usize) | (self.tail & 0b111);
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn drop_owned_tail(ptr: *mut HeapTail) {
+        unsafe { drop(Box::from_raw(ptr)) };
     }
 
     fn detach_external_tail(&mut self) {
@@ -3437,32 +3446,41 @@ impl ConFrame {
             self.column_tails.clear();
             self.column_tails.reserve_exact(n);
             let tails = self.column_tails.as_mut_ptr();
-            for (i, atom) in self.atom_data.iter_mut().enumerate() {
-                let slot = unsafe { tails.add(i) };
-                let row = unsafe { base.add(i * 3) };
-                let entry = if force {
-                    ColumnTail {
-                        vel: std::ptr::null_mut(),
-                        force: row,
+            if force {
+                for (i, atom) in self.atom_data.iter_mut().enumerate() {
+                    let slot = unsafe { tails.add(i) };
+                    let row = unsafe { base.add(i * 3) };
+                    unsafe {
+                        slot.write(ColumnTail {
+                            vel: std::ptr::null_mut(),
+                            force: row,
+                        });
                     }
-                } else {
-                    ColumnTail {
-                        vel: row,
-                        force: std::ptr::null_mut(),
+                    atom.bind_external_tail(slot);
+                }
+            } else {
+                for (i, atom) in self.atom_data.iter_mut().enumerate() {
+                    let slot = unsafe { tails.add(i) };
+                    let row = unsafe { base.add(i * 3) };
+                    unsafe {
+                        slot.write(ColumnTail {
+                            vel: row,
+                            force: std::ptr::null_mut(),
+                        });
                     }
-                };
-                unsafe { slot.write(entry) };
-                atom.bind_external_tail(slot);
+                    atom.bind_external_tail(slot);
+                }
             }
             unsafe { self.column_tails.set_len(n) };
             return;
         }
-        for (i, tail) in self.column_tails.iter_mut().enumerate() {
-            let row = unsafe { base.add(i * 3) };
-            if force {
-                tail.force = row;
-            } else {
-                tail.vel = row;
+        if force {
+            for (i, tail) in self.column_tails.iter_mut().enumerate() {
+                tail.force = unsafe { base.add(i * 3) };
+            }
+        } else {
+            for (i, tail) in self.column_tails.iter_mut().enumerate() {
+                tail.vel = unsafe { base.add(i * 3) };
             }
         }
     }

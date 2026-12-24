@@ -253,16 +253,23 @@ pub(crate) fn parse_f64_hot(bytes: &[u8], i: usize) -> Option<(f64, usize)> {
             ndigits += 6;
             exp -= 6;
             p += 6;
-        } else {
-            let (nm, np) = accum_fraction_digits(bytes, p, mant, room);
-            let nfrac = (np - p) as u32;
-            if nfrac == room && np < bytes.len() && bytes[np].is_ascii_digit() {
-                return None;
+        } else if p < bytes.len() && bytes[p].is_ascii_digit() {
+            if room >= 1 && (p + 1 == bytes.len() || !bytes[p + 1].is_ascii_digit()) {
+                mant = mant * 10 + u64::from(bytes[p] - b'0');
+                ndigits += 1;
+                exp -= 1;
+                p += 1;
+            } else {
+                let (nm, np) = accum_fraction_digits(bytes, p, mant, room);
+                let nfrac = (np - p) as u32;
+                if nfrac == room && np < bytes.len() && bytes[np].is_ascii_digit() {
+                    return None;
+                }
+                p = np;
+                mant = nm;
+                ndigits += nfrac;
+                exp -= nfrac as i32;
             }
-            p = np;
-            mant = nm;
-            ndigits += nfrac;
-            exp -= nfrac as i32;
         }
     }
     if ndigits == 0 {
@@ -753,6 +760,11 @@ mod tests {
             "1.0000000000000002",
             "63.546000",
             "  -2.5",
+            "0.0 ",
+            "-90.5\n",
+            "12. ",
+            "0.12345678 ",
+            "-0.123456789 ",
         ] {
             let _ = agree(token.as_bytes(), 0);
         }

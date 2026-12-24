@@ -240,11 +240,14 @@ impl<'a> MemchrLines<'a> {
     }
 
     /// Keep `err` unless this cursor already rejected a line as UTF-8.
+    #[inline]
     fn prefer_utf8(&self, err: error::ParseError) -> error::ParseError {
         if self.utf8_bad { invalid_utf8() } else { err }
     }
 }
 
+#[cold]
+#[inline(never)]
 fn invalid_utf8() -> error::ParseError {
     error::ParseError::ValidationError("invalid UTF-8".into())
 }
@@ -1837,6 +1840,10 @@ fn stream_frames(path: &Path) -> Result<Vec<types::ConFrame>, LoadError> {
         // macOS reports the bytes queued in a pipe reached through
         // `/dev/fd` as its length, so a pipe never takes this reopen.
         if reopen_plain_file(file_len, pipe) {
+            if file_len >= crate::compression::MMAP_THRESHOLD {
+                let map = unsafe { memmap2::Mmap::map(&file).map_err(LoadError::Io)? };
+                return frames_from_bytes_located(&map, Some(1)).map_err(LoadError::Parse);
+            }
             drop(file);
             let source = crate::compression::read_bytes_owned(path).map_err(load_error_from_box)?;
             return frames_from_bytes_located(source.as_slice(), Some(1)).map_err(LoadError::Parse);
