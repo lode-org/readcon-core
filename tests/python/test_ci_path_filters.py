@@ -36,6 +36,8 @@ PYTHON_INPUTS = (
     ".github/workflows/ci_julia.yml",
     ".github/workflows/python_wheels.yml",
     "requirements-version.txt",
+    ".github/workflows/ci_cxx.yml",
+    ".github/workflows/build_test.yml",
 )
 
 # The Julia job links libreadcon_core and reads these trees.
@@ -218,6 +220,34 @@ def test_develop_pin_recorder_has_guard_and_one_retry():
     )
     positions = [retry.index(command) for command in commands]
     assert positions == sorted(positions)
+
+
+RUST_1_88_INSTALL = re.compile(
+    r"dtolnay/rust-toolchain@(?:1\.88\.0|[0-9a-f]{40} # 1\.88\.0)(?![0-9.])"
+    r"|rustup toolchain install 1\.88\.0(?![0-9.])"
+)
+
+
+def test_cxx_dist_jobs_install_rust_1_88_before_check_cxx_dist():
+    packager = (ROOT / "scripts" / "package-cxx.sh").read_text(encoding="utf-8")
+    assert "export RUSTUP_TOOLCHAIN=1.88.0" in packager
+    checked: list[str] = []
+    for workflow in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+        for name, body in _jobs(workflow.read_text(encoding="utf-8")).items():
+            before, separator, _after = body.partition("scripts/check-cxx-dist.sh")
+            if not separator:
+                continue
+            job = f"{workflow.name}:{name}"
+            checked.append(job)
+            assert RUST_1_88_INSTALL.search(before), f"{job} lacks Rust 1.88.0"
+            # 1.88.0 is an extra toolchain. The job's library-toolchain step
+            # stays the default, so no step may name a default of its own.
+            assert "rustup default" not in before, job
+            installs = [
+                line for line in before.splitlines() if "dtolnay/rust-toolchain@" in line
+            ]
+            assert not installs or not RUST_1_88_INSTALL.search(installs[-1]), job
+    assert {"ci_cxx.yml:cxx-dist", "build_test.yml:btest_rust"} <= set(checked)
 
 
 def test_release_branch_pushes_build_wheels_before_the_tag():

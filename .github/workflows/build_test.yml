@@ -32,6 +32,12 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
+      # scripts/package-cxx.sh packages with RUSTUP_TOOLCHAIN=1.88.0. This
+      # step also makes 1.88.0 the default, so the library toolchain step
+      # must run after it.
+      - name: Install Rust 1.88 for the cxx dist check
+        uses: dtolnay/rust-toolchain@5445741acf05630efa19e221cc588ebe0842b13d # 1.88.0
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
