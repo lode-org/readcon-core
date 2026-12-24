@@ -29,7 +29,7 @@ backed by a committed metadata file.
 The `cuda` Cargo feature compiled successfully with:
 
 ```console
-cargo +1.91.1 check --features cuda
+cargo +1.88.0 check --features cuda
 ```
 
 This is a compile result only. It is not evidence of a working CUDA device.

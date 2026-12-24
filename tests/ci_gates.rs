@@ -387,10 +387,17 @@ fn coverage_installs_the_sha_pinned_packager_before_1_91_1() {
 }
 
 #[test]
-fn ecosystem_readme_checks_cuda_with_the_library_toolchain() {
+fn ecosystem_readme_keeps_the_compiler_of_the_recorded_cuda_check() {
     let text = read("bench/ecosystem/README.md");
-    assert!(text.contains("cargo +1.91.1 check --features cuda"));
-    assert!(!text.contains("cargo +1.88.0"));
+    let rustc = text
+        .lines()
+        .find_map(|line| line.strip_prefix("- Rust: rustc "))
+        .and_then(|rest| rest.split(',').next())
+        .expect("bench/ecosystem/README.md records no rustc for the run");
+    assert!(
+        text.contains(&format!("cargo +{rustc} check --features cuda")),
+        "the recorded cuda compile result no longer names rustc {rustc} of the run"
+    );
 }
 
 #[test]
