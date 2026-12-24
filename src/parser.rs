@@ -4177,29 +4177,29 @@ where
     L: LineStream<'a>,
 {
     let workers = wide_workers();
-    if workers >= 2 && n >= 4096 {
-        if let Some(block) =
+    if workers >= 2
+        && n >= 4096
+        && let Some(block) =
             lines.try_take_coord_block(n, spec_version, global_atom_idx, symbol, workers)
-        {
-            // Keep a reservation that covers the whole frame so the next
-            // species group does not allocate a second positions buffer.
-            if pos_flat.is_empty() && block.xyz.capacity() >= pos_flat.capacity() {
-                *pos_flat = block.xyz;
-            } else {
-                pos_flat.extend_from_slice(&block.xyz);
-            }
-            if ids.is_empty() {
-                *ids = block.ids;
-            } else {
-                ids.extend_from_slice(&block.ids);
-            }
-            if atom_data.is_empty() {
-                *atom_data = block.atoms;
-            } else {
-                atom_data.extend(block.atoms);
-            }
-            return Ok(global_atom_idx + n as u64);
+    {
+        // Keep a reservation that covers the whole frame so the next
+        // species group does not allocate a second positions buffer.
+        if pos_flat.is_empty() && block.xyz.capacity() >= pos_flat.capacity() {
+            *pos_flat = block.xyz;
+        } else {
+            pos_flat.extend_from_slice(&block.xyz);
         }
+        if ids.is_empty() {
+            *ids = block.ids;
+        } else {
+            ids.extend_from_slice(&block.ids);
+        }
+        if atom_data.is_empty() {
+            *atom_data = block.atoms;
+        } else {
+            atom_data.extend(block.atoms);
+        }
+        return Ok(global_atom_idx + n as u64);
     }
     let mut shares = symbol_shares(symbol, n);
     for _ in 0..n {

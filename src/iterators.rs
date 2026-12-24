@@ -1921,14 +1921,12 @@ fn utf8_text(
 /// frame that already failed is the error to keep.
 fn earlier_parse_or_utf8(bytes: &[u8], err: std::str::Utf8Error) -> Result<&str, LoadError> {
     let valid = err.valid_up_to();
-    if valid > 0 {
-        if let Ok(prefix) = std::str::from_utf8(&bytes[..valid]) {
-            if let Err(located) = frames_from_text_located(prefix, Some(1)) {
-                if !error_needs_more_input(&located.error) {
-                    return Err(LoadError::Parse(located));
-                }
-            }
-        }
+    if valid > 0
+        && let Ok(prefix) = std::str::from_utf8(&bytes[..valid])
+        && let Err(located) = frames_from_text_located(prefix, Some(1))
+        && !error_needs_more_input(&located.error)
+    {
+        return Err(LoadError::Parse(located));
     }
     Err(LoadError::Utf8(err))
 }
@@ -5643,32 +5641,30 @@ static PARSE_GEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 pub fn release_parsed_frames(frames: Vec<types::ConFrame>, workers: usize) {
     #[cfg(feature = "parallel")]
     {
-        if workers >= 2 {
-            if let Some(pool) = shared_pool(workers) {
-                let mut slots: Vec<Option<types::ConFrame>> =
-                    frames.into_iter().map(Some).collect();
-                let ptr = slots.as_mut_ptr() as usize;
-                let len = slots.len();
-                let generation = PARSE_GEN.load(std::sync::atomic::Ordering::Relaxed);
-                pool.broadcast(|_| {
-                    let ranges =
-                        OWNED_RANGES.with(|ranges| std::mem::take(&mut *ranges.borrow_mut()));
-                    for (seen, start, end) in ranges {
-                        if seen != generation {
-                            continue;
-                        }
-                        let end = end.min(len);
-                        let start = start.min(end);
-                        for index in start..end {
-                            unsafe {
-                                drop((*((ptr as *mut Option<types::ConFrame>).add(index))).take());
-                            }
+        if workers >= 2
+            && let Some(pool) = shared_pool(workers)
+        {
+            let mut slots: Vec<Option<types::ConFrame>> = frames.into_iter().map(Some).collect();
+            let ptr = slots.as_mut_ptr() as usize;
+            let len = slots.len();
+            let generation = PARSE_GEN.load(std::sync::atomic::Ordering::Relaxed);
+            pool.broadcast(|_| {
+                let ranges = OWNED_RANGES.with(|ranges| std::mem::take(&mut *ranges.borrow_mut()));
+                for (seen, start, end) in ranges {
+                    if seen != generation {
+                        continue;
+                    }
+                    let end = end.min(len);
+                    let start = start.min(end);
+                    for index in start..end {
+                        unsafe {
+                            drop((*((ptr as *mut Option<types::ConFrame>).add(index))).take());
                         }
                     }
-                });
-                drop(slots);
-                return;
-            }
+                }
+            });
+            drop(slots);
+            return;
         }
     }
     let _ = workers;
@@ -7224,30 +7220,30 @@ fn compressed_bytes_phased(
         }
     };
     #[cfg(feature = "parallel")]
-    if piped_threads >= 2 {
-        if let Some((frames, alloc_s, scope_s)) = piped_stock_frames(file, piped_threads)? {
-            let elapsed = t_all.elapsed().as_secs_f64();
-            let n_frames = frames.len() as u64;
-            return Ok(PhasedFrames {
-                frames,
-                n_bytes: file.len(),
-                chunk_s: vec![scope_s],
-                scan_kind: SCAN_SERIAL,
-                worker_minflt: Vec::new(),
-                share_frames: vec![n_frames],
-                share_bytes: Vec::new(),
-                phases: ReadPhaseTimes {
-                    open_mmap_s: open_s,
-                    slot_alloc_s: alloc_s,
-                    worker_parse_s: scope_s,
-                    worker_sum_s: scope_s,
-                    worker_max_s: scope_s,
-                    finish_s: (elapsed - alloc_s - scope_s).max(0.0),
-                    ..ReadPhaseTimes::default()
-                },
-                pool: None,
-            });
-        }
+    if piped_threads >= 2
+        && let Some((frames, alloc_s, scope_s)) = piped_stock_frames(file, piped_threads)?
+    {
+        let elapsed = t_all.elapsed().as_secs_f64();
+        let n_frames = frames.len() as u64;
+        return Ok(PhasedFrames {
+            frames,
+            n_bytes: file.len(),
+            chunk_s: vec![scope_s],
+            scan_kind: SCAN_SERIAL,
+            worker_minflt: Vec::new(),
+            share_frames: vec![n_frames],
+            share_bytes: Vec::new(),
+            phases: ReadPhaseTimes {
+                open_mmap_s: open_s,
+                slot_alloc_s: alloc_s,
+                worker_parse_s: scope_s,
+                worker_sum_s: scope_s,
+                worker_max_s: scope_s,
+                finish_s: (elapsed - alloc_s - scope_s).max(0.0),
+                ..ReadPhaseTimes::default()
+            },
+            pool: None,
+        });
     }
     crate::compression::with_inflated_plain(file, |plain| {
         let open_mmap_s = open_s + t_all.elapsed().as_secs_f64();
@@ -7413,10 +7409,10 @@ pub fn read_all_frames_phased(
     // A named pipe or other non-file cannot be opened twice. Probing
     // for compression and then opening the path again drops the first
     // four bytes. Keep them on this handle.
-    if let Ok(meta) = std::fs::metadata(path) {
-        if !meta.is_file() {
-            return read_phased_nonfile(path, num_threads);
-        }
+    if let Ok(meta) = std::fs::metadata(path)
+        && !meta.is_file()
+    {
+        return read_phased_nonfile(path, num_threads);
     }
     if path_is_compressed(path) {
         return read_compressed_phased(path, num_threads);
@@ -10416,10 +10412,10 @@ mod nonfile_phased {
                 std::fs::write(&regular, bytes).unwrap();
                 let file = run_reader(&regular, which);
                 let mut diff = mismatch(&label, fifo, file, compare_bytes);
-                if diff.is_none() {
-                    if let Err(err) = wrote {
-                        diff = Some(format!("{label} writer {err}"));
-                    }
+                if diff.is_none()
+                    && let Err(err) = wrote
+                {
+                    diff = Some(format!("{label} writer {err}"));
                 }
                 if let Some(diff) = diff {
                     failures.push(diff);

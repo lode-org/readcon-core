@@ -2654,14 +2654,14 @@ impl AtomDatum {
             }
             return;
         }
-        if let Some(HeapTail::Column { force, .. }) = self.heap() {
-            if !force.is_null() {
-                if value.is_some() {
-                    self.ensure_tail().velocity = value;
-                    self.shrink_tail();
-                }
-                return;
+        if let Some(HeapTail::Column { force, .. }) = self.heap()
+            && !force.is_null()
+        {
+            if value.is_some() {
+                self.ensure_tail().velocity = value;
+                self.shrink_tail();
             }
+            return;
         }
         if matches!(self.heap(), Some(HeapTail::Full(_))) {
             self.ensure_tail().velocity = value;

@@ -3034,12 +3034,11 @@ pub fn tables_to_extxyz_bytes(tables: &XyzTables) -> Result<Vec<u8>, ConvertErro
         species_text = Some(vec![symbol.clone(); tables.n_frames * tables.n_atoms]);
     }
     let mut owned = tables.columns.clone();
-    if let Some(text) = species_text {
-        if let Some(column) = owned.iter_mut().find(|column| column.name == "species") {
-            if column.text.is_empty() {
-                column.text = text;
-            }
-        }
+    if let Some(text) = species_text
+        && let Some(column) = owned.iter_mut().find(|column| column.name == "species")
+        && column.text.is_empty()
+    {
+        column.text = text;
     }
     for column in &mut owned {
         if column.name == "pos" && column.real.is_empty() {
@@ -3446,7 +3445,7 @@ H 1.0 0.0 0.0
         let digits = 15 + (next_random(state) % spread) as usize;
         let int_digits = 1 + (next_random(state) % 3) as usize;
         let mut text = String::new();
-        if next_random(state) % 2 == 0 {
+        if next_random(state).is_multiple_of(2) {
             text.push('-');
         }
         for index in 0..digits {
@@ -3561,7 +3560,7 @@ H 1.0 0.0 0.0
         let digits = shortest + (next_random(state) % spread) as usize;
         let point = 1 + (next_random(state) % digits as u64) as usize;
         let mut text = String::new();
-        if next_random(state) % 2 == 0 {
+        if next_random(state).is_multiple_of(2) {
             text.push('-');
         }
         for index in 0..digits {
@@ -3572,7 +3571,7 @@ H 1.0 0.0 0.0
         }
         // The fast scanner reads an exponent only straight after the integer
         // digits. After a fraction it leaves the token to the general scanner.
-        if point == digits && next_random(state) % 2 == 0 {
+        if point == digits && next_random(state).is_multiple_of(2) {
             let exponent = next_random(state) as i64 % 61 - 30;
             text.push_str(&format!("e{exponent}"));
         }

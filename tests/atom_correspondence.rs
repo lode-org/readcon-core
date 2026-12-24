@@ -865,7 +865,7 @@ fn a_subframe_keeps_each_selected_atom_whole() {
     assert_eq!(part.header.natms_per_type, vec![1, 2]);
     assert_eq!(part.header.natm_types, 2);
 
-    let text = write_frames_to_string(&[part.clone()]).unwrap();
+    let text = write_frames_to_string(std::slice::from_ref(&part)).unwrap();
     let back = ConFrameIterator::from_bytes(text.as_bytes())
         .next()
         .unwrap()
@@ -893,7 +893,7 @@ fn a_subframe_of_everything_in_order_is_the_frame() {
     let part = subframe(&reference, &all).unwrap();
     assert_eq!(
         write_frames_to_string(&[part]).unwrap(),
-        write_frames_to_string(&[reference.clone()]).unwrap()
+        write_frames_to_string(std::slice::from_ref(&reference)).unwrap()
     );
     let none = subframe(&reference, &[]).unwrap();
     assert!(none.atom_data.is_empty());

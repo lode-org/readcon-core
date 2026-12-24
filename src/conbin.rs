@@ -2492,7 +2492,7 @@ fn equal_frame_span(text: &str) -> Option<usize> {
     let rest = text.get(marker.len()..)?;
     let rel = rest.find(marker)?;
     let span = marker.len() + rel;
-    if span < 32 || text.len() % span != 0 {
+    if span < 32 || !text.len().is_multiple_of(span) {
         return None;
     }
     let n = text.len() / span;
@@ -2787,10 +2787,10 @@ fn write_conbin_body(
     page: usize,
     threads: usize,
 ) -> Result<(), ParseError> {
-    if threads > 1 {
-        if let Some(parts) = equal_parts(text, threads)? {
-            return write_parts_at(file, &parts, binary32, page);
-        }
+    if threads > 1
+        && let Some(parts) = equal_parts(text, threads)?
+    {
+        return write_parts_at(file, &parts, binary32, page);
     }
     let built = accumulate_frames(text, 0)?;
     let header = ConBinHeader {

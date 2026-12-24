@@ -991,10 +991,10 @@ fn fill_tiled_frames(
             }));
         }
         for guard in guards {
-            if let Err(err) = guard.join().expect("tiled frame parser panicked") {
-                if failed.is_none() {
-                    failed = Some(err);
-                }
+            if let Err(err) = guard.join().expect("tiled frame parser panicked")
+                && failed.is_none()
+            {
+                failed = Some(err);
             }
         }
     });

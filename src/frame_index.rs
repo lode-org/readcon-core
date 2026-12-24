@@ -384,7 +384,7 @@ pub(crate) fn local_ready(start: u64, bytes: &[u8], total: u64) -> LocalReady {
     let block = HASH_BLOCK as u64;
     let end = start + bytes.len() as u64;
     let mut hashes = Vec::new();
-    let mut pos = if start % block == 0 {
+    let mut pos = if start.is_multiple_of(block) {
         start
     } else {
         (start / block + 1) * block

@@ -266,20 +266,19 @@ fn parse_header_function_decls(header_src: &str) -> BTreeSet<String> {
                     && !s.starts_with("static ")
                     && !s.starts_with("inline ")
                     && !s.contains('{')
+                    && let Some(paren_idx) = s.find('(')
                 {
-                    if let Some(paren_idx) = s.find('(') {
-                        let prefix = s[..paren_idx].trim_end();
-                        let ident: String = prefix
-                            .chars()
-                            .rev()
-                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                            .collect::<String>()
-                            .chars()
-                            .rev()
-                            .collect();
-                        if !ident.is_empty() {
-                            decls.insert(ident);
-                        }
+                    let prefix = s[..paren_idx].trim_end();
+                    let ident: String = prefix
+                        .chars()
+                        .rev()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                    if !ident.is_empty() {
+                        decls.insert(ident);
                     }
                 }
                 stmt.clear();

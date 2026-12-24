@@ -1646,7 +1646,11 @@ fn closest_decimal(mag: f64, scaled: f64, scale: u64) -> Option<u64> {
             None => true,
             Some((_, best_dist)) if dist < best_dist => true,
             // A tie is the even last digit, which is what ryu prints.
-            Some((best_k, best_dist)) if dist == best_dist && best_k % 2 == 1 && k % 2 == 0 => true,
+            Some((best_k, best_dist))
+                if dist == best_dist && best_k % 2 == 1 && k.is_multiple_of(2) =>
+            {
+                true
+            }
             _ => false,
         };
         if replace {
@@ -2400,25 +2404,26 @@ fn append_coord_rows(
         mut vel,
     } = out;
     let want_vel = vel.is_some();
-    if let Some(file) = stream {
-        if mapped && !atoms.is_empty() {
-            file.write_all(buf).map_err(WriteError::Io)?;
-            buf.clear();
-            let vel_bytes = stream_coord_rows(
-                file,
-                atoms,
-                coords,
-                workers,
-                prec,
-                spec_version,
-                want_vel,
-                force_map,
-            )?;
-            if let Some(dest) = vel.as_mut() {
-                dest.extend_from_slice(&vel_bytes);
-            }
-            return Ok(());
+    if let Some(file) = stream
+        && mapped
+        && !atoms.is_empty()
+    {
+        file.write_all(buf).map_err(WriteError::Io)?;
+        buf.clear();
+        let vel_bytes = stream_coord_rows(
+            file,
+            atoms,
+            coords,
+            workers,
+            prec,
+            spec_version,
+            want_vel,
+            force_map,
+        )?;
+        if let Some(dest) = vel.as_mut() {
+            dest.extend_from_slice(&vel_bytes);
         }
+        return Ok(());
     }
     if workers < 2 || atoms.len() < WIDE_ATOM_GRAIN {
         let mut vel_slots = [FmtSlot::new(); 3];
@@ -3596,10 +3601,10 @@ fn reserve_len(file: &File, total: u64) -> io::Result<()> {
         )
     ))]
     {
-        if let Err(err) = reserve_blocks(file, total) {
-            if !reserve_unsupported(&err) {
-                return Err(err);
-            }
+        if let Err(err) = reserve_blocks(file, total)
+            && !reserve_unsupported(&err)
+        {
+            return Err(err);
         }
     }
     #[cfg(any(

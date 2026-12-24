@@ -43,30 +43,29 @@ pub fn edges33_from_header(header: &FrameHeader) -> [f64; 9] {
         .metadata
         .get("lattice_vectors")
         .and_then(|v| v.as_array())
+        && arr.len() == 3
     {
-        if arr.len() == 3 {
-            let mut out = [0.0f64; 9];
-            let mut ok = true;
-            for (i, row) in arr.iter().enumerate() {
-                let Some(r) = row.as_array() else {
+        let mut out = [0.0f64; 9];
+        let mut ok = true;
+        for (i, row) in arr.iter().enumerate() {
+            let Some(r) = row.as_array() else {
+                ok = false;
+                break;
+            };
+            if r.len() != 3 {
+                ok = false;
+                break;
+            }
+            for (j, c) in r.iter().enumerate() {
+                let Some(x) = c.as_f64() else {
                     ok = false;
                     break;
                 };
-                if r.len() != 3 {
-                    ok = false;
-                    break;
-                }
-                for (j, c) in r.iter().enumerate() {
-                    let Some(x) = c.as_f64() else {
-                        ok = false;
-                        break;
-                    };
-                    out[i * 3 + j] = x;
-                }
+                out[i * 3 + j] = x;
             }
-            if ok {
-                return out;
-            }
+        }
+        if ok {
+            return out;
         }
     }
     boxl_angles_to_edges33(&header.boxl, &header.angles)
