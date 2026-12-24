@@ -167,15 +167,15 @@ jobs:
                 git config --global --add safe.directory /io/packager
               fi
               export PATH="/io/src/.ci-cargo/bin:$PATH"
+              # The manylinux_2_28 images ship no Rust. An image rustc may not
+              # be managed by rustup, so it is used only if it is already 1.91.1.
               if ! command -v rustc >/dev/null 2>&1; then
                 curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
                   | sh -s -- -y --profile minimal --default-toolchain 1.91.1 --no-modify-path
                 export PATH="/io/src/.ci-cargo/bin:$PATH"
-              else
-                rustup toolchain install 1.91.1 --profile minimal --no-self-update
-                rustup default 1.91.1
               fi
               rustc --version
+              rustc --version | grep -q "^rustc 1\.91\.1 "
               feat_args=()
               if [ -n "${CARGO_FEATURES:-}" ]; then
                 feat_args=(--features "${CARGO_FEATURES}")

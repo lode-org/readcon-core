@@ -202,21 +202,110 @@ fn pixi_locks_rust_1_91_1() {
     );
 }
 
-#[test]
-fn manylinux_clib_pins_1_91_1_when_rustc_is_already_present() {
+/// The Rust setup of the manylinux container script, with the `.ci-cargo`
+/// directory moved to `$CARGO_HOME`.
+#[cfg(unix)]
+fn clib_rust_setup() -> String {
     let text = read(".github/workflows/c_lib_tarball.yml");
-    let install = between(
+    let setup = between(
         &text,
-        "if ! command -v rustc >/dev/null 2>&1; then",
-        "feat_args=()",
+        "export PATH=\"/io/src/.ci-cargo/bin:$PATH\"",
+        "bash /io/packager/scripts/package-clib.sh",
     );
+    setup
+        .split("feat_args=()")
+        .next()
+        .unwrap()
+        .replace("/io/src/.ci-cargo", "$CARGO_HOME")
+}
+
+#[cfg(unix)]
+fn host_tool(name: &str) -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").expect("PATH is set"))
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| panic!("no {name} on PATH"))
+}
+
+#[cfg(unix)]
+fn write_exe(path: &std::path::Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, body).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// The rustup installer that the stub curl prints: it puts rustup proxies
+/// for the requested default toolchain in `$CARGO_HOME/bin`.
+const STUB_RUSTUP_INIT: &str = r#"#!/bin/sh
+cat <<'INIT'
+set -eu
+toolchain=
+while [ $# -gt 0 ]; do
+  if [ "$1" = --default-toolchain ]; then toolchain=$2; fi
+  shift
+done
+mkdir -p "$CARGO_HOME/bin"
+printf '#!/bin/sh\necho "rustc %s (rustup proxy)"\n' "$toolchain" > "$CARGO_HOME/bin/rustc"
+printf '#!/bin/sh\n' > "$CARGO_HOME/bin/rustup"
+chmod +x "$CARGO_HOME/bin/rustc" "$CARGO_HOME/bin/rustup"
+INIT
+"#;
+
+/// Runs the manylinux Rust setup with `image_rustc` as the only Rust of the
+/// image, if any.
+#[cfg(unix)]
+fn run_clib_rust_setup(index: usize, image_rustc: Option<&str>) -> std::process::Output {
+    let root = std::env::temp_dir().join(format!("clib-rust-setup-{}-{index}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let (image_bin, tools) = (root.join("image"), root.join("tools"));
+    fs::create_dir_all(&image_bin).unwrap();
+    fs::create_dir_all(&tools).unwrap();
+    if let Some(version) = image_rustc {
+        write_exe(
+            &image_bin.join("rustc"),
+            &format!("#!/bin/sh\necho \"rustc {version} (image)\"\n"),
+        );
+    }
+    write_exe(&tools.join("curl"), STUB_RUSTUP_INIT);
+    for name in ["sh", "cat", "mkdir", "chmod", "grep"] {
+        std::os::unix::fs::symlink(host_tool(name), tools.join(name)).unwrap();
+    }
+    let out = Command::new(host_tool("bash"))
+        .arg("-c")
+        .arg(format!("set -euo pipefail\n{}", clib_rust_setup()))
+        .env_clear()
+        .env("HOME", &root)
+        .env("CARGO_HOME", root.join("cargo"))
+        .env(
+            "PATH",
+            format!("{}:{}", image_bin.display(), tools.display()),
+        )
+        .output()
+        .expect("run the manylinux Rust setup");
+    let _ = fs::remove_dir_all(&root);
+    out
+}
+
+#[cfg(unix)]
+#[test]
+fn manylinux_clib_packages_only_with_the_library_toolchain() {
+    let library = cargo_field("rust-version");
+    for (index, image_rustc) in [None, Some(library.as_str())].into_iter().enumerate() {
+        let out = run_clib_rust_setup(index, image_rustc);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains(&format!("rustc {library} ")),
+            "with image rustc {image_rustc:?} and no rustup the manylinux job does not \
+             end on Rust {library}\nstatus: {:?}\nstdout:\n{stdout}\nstderr:\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let out = run_clib_rust_setup(2, Some("1.80.0"));
     assert!(
-        install.contains("else\n") && install.contains("rustup toolchain install 1.91.1"),
-        "the manylinux job keeps the image rustc when one is already installed:\n{install}"
-    );
-    assert!(
-        install.contains("rustup default 1.91.1"),
-        "the manylinux job does not default the existing rustc to 1.91.1"
+        !out.status.success(),
+        "the manylinux job packages with an image rustc 1.80.0:\n{}",
+        String::from_utf8_lossy(&out.stdout)
     );
 }
 
