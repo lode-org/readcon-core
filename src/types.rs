@@ -3140,10 +3140,10 @@ pub struct ConFrame {
 }
 
 impl Clone for ConFrame {
-    /// Cloned atoms own their section tails (`AtomDatum::clone` clears
-    /// `TAIL_EXTERNAL`). The clone therefore owns its velocity and force
-    /// columns when atoms address their rows, and its atoms are rebound to
-    /// the clone's copy.
+    /// Cloned atoms own their section tails (`AtomDatum::clone` sets
+    /// `TAIL_OWNED` on the heap copy). The clone therefore owns its
+    /// velocity and force columns when atoms address their rows, and its
+    /// atoms are rebound to the clone's copy.
     ///
     /// A block shared between the two frames would be copied by the first
     /// write through either frame's field, which leaves that frame's atoms
