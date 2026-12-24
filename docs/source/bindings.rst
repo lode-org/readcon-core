@@ -855,6 +855,13 @@ Builder metadata helpers:
                      {{0.1, 0.2, 0.3}},      // velocity
                      {{-0.1, -0.2, -0.3}});  // force
 
+A builder writes the current major of the format. A program whose readers
+still expect CON 3 asks for it before it sets the units:
+
+.. code:: cpp
+
+    builder.set_spec_version(3);
+
 Build system integration
 ~~~~~~~~~~~~~~~~~~~~~~~~
 

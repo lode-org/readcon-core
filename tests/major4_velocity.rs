@@ -1,5 +1,6 @@
 //! C and C++ bindings write a major-4 frame with velocities and read
-//! `units.time` and the velocity values back.
+//! `units.time` and the velocity values back. The C++ builder writes a CON 3
+//! frame when it is asked for one.
 
 #![cfg(feature = "capi")]
 
@@ -39,7 +40,7 @@ fn run_binding(compiler: &str, std_flag: &str, source_name: &str, binary_name: &
         status.success(),
         "{compiler} failed to compile {source_name}"
     );
-    let output = dir.path().join("major4.con");
+    let output = dir.path().join("frame.con");
     let run = Command::new(&binary)
         .arg(&output)
         .env("LD_LIBRARY_PATH", runtime_library_path(&dirs))
@@ -70,5 +71,15 @@ fn cpp_binding_round_trips_major4_velocity_and_units_time() {
         "-std=c++17",
         "test_major4_velocity.cpp",
         "test_major4_velocity_cpp",
+    );
+}
+
+#[test]
+fn cpp_builder_writes_the_major_it_is_asked_for() {
+    run_binding(
+        "g++",
+        "-std=c++17",
+        "test_spec_version.cpp",
+        "test_spec_version_cpp",
     );
 }

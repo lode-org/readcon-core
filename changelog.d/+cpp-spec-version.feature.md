@@ -1,0 +1,1 @@
+C++: `readcon::ConFrameBuilder::set_spec_version(major)` sets the CON major the built frame writes, as `rkr_frame_builder_set_spec_version` does in C. A program whose readers still expect CON 3 calls it with 3.

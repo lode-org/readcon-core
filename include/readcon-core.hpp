@@ -923,6 +923,15 @@ class ConFrameBuilder {
      */
     ConFrameBuilder &set_con_spec_minor(uint32_t minor);
 
+    /**
+     * @brief Sets the major version that the built frame writes on line 2.
+     *
+     * 0, the default, writes the current major. 3 writes a CON 3 frame.
+     * set_units() checks the units against this version, so call this
+     * first. build() throws when the version is above the current major.
+     */
+    ConFrameBuilder &set_spec_version(uint32_t version);
+
     /// Sets a numeric metadata key.
     ConFrameBuilder &set_scalar_metadata(const std::string &key, double value);
     /// Sets a string metadata key.
@@ -2526,6 +2535,12 @@ ConFrameBuilder::set_units(const std::string &units_json) {
 inline ConFrameBuilder &ConFrameBuilder::set_con_spec_minor(uint32_t minor) {
     throw_on_error(rkr_frame_builder_set_con_spec_minor(builder_handle_, minor),
                    "Failed to set con_spec_minor");
+    return *this;
+}
+
+inline ConFrameBuilder &ConFrameBuilder::set_spec_version(uint32_t version) {
+    throw_on_error(rkr_frame_builder_set_spec_version(builder_handle_, version),
+                   "Failed to set con_spec_version");
     return *this;
 }
 
