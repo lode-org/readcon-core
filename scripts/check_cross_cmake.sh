@@ -7,7 +7,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=scripts/scratch.sh
 source "$root/scripts/scratch.sh"
-export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
+export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.91.1}"
 command -v gcc >/dev/null
 command -v g++ >/dev/null
 command -v rustup >/dev/null

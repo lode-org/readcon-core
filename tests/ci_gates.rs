@@ -132,3 +132,206 @@ fn cxx_dist_jobs_add_the_packager_toolchain_before_the_dist_check() {
         );
     }
 }
+
+const LIBRARY_ACTION: &str =
+    "dtolnay/rust-toolchain@fb7dfc7c8b9dca345b1e79d24cccb47b5bbd5de6 # 1.91.1";
+const PACKAGER_ACTION: &str =
+    "dtolnay/rust-toolchain@5445741acf05630efa19e221cc588ebe0842b13d # 1.88.0";
+
+fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
+    let start_at = text
+        .find(start)
+        .unwrap_or_else(|| panic!("missing start marker {start:?}"));
+    let rest = &text[start_at..];
+    let end_at = rest
+        .find(end)
+        .unwrap_or_else(|| panic!("missing end marker {end:?} after {start:?}"));
+    &rest[..end_at]
+}
+
+fn workflow_files() -> Vec<(String, String)> {
+    let dir = repo_root().join(".github/workflows");
+    let mut names: Vec<_> = fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+        .map(|ent| ent.expect("workflow entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "yml"))
+        .collect();
+    names.sort();
+    names
+        .into_iter()
+        .map(|path| {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {name}: {e}"));
+            (name, text)
+        })
+        .collect()
+}
+
+#[test]
+fn feature_scripts_default_to_the_library_toolchain() {
+    for rel in ["scripts/check_meson_cc.sh", "scripts/check_cross_cmake.sh"] {
+        let line = read(rel)
+            .lines()
+            .find(|line| line.contains("RUSTUP_TOOLCHAIN="))
+            .unwrap_or_else(|| panic!("{rel} does not set RUSTUP_TOOLCHAIN"))
+            .to_owned();
+        assert!(
+            line.contains("${RUSTUP_TOOLCHAIN:-1.91.1}"),
+            "{rel} defaults away from Rust 1.91.1: {line}"
+        );
+    }
+}
+
+#[test]
+fn pixi_locks_rust_1_91_1() {
+    let spec = read("pixi.toml")
+        .lines()
+        .find(|line| line.trim_start().starts_with("rust = "))
+        .unwrap_or_else(|| panic!("pixi.toml has no rust dependency"))
+        .trim()
+        .to_owned();
+    assert_eq!(spec, "rust = \"1.91.1.*\"");
+    let lock = read("pixi.lock");
+    assert!(
+        lock.contains("rust-1.91.1-"),
+        "pixi.lock does not lock the rust 1.91.1 packages"
+    );
+    assert!(
+        !lock.contains("rust-1.96.0-"),
+        "pixi.lock still locks rust 1.96.0"
+    );
+}
+
+#[test]
+fn manylinux_clib_pins_1_91_1_when_rustc_is_already_present() {
+    let text = read(".github/workflows/c_lib_tarball.yml");
+    let install = between(
+        &text,
+        "if ! command -v rustc >/dev/null 2>&1; then",
+        "feat_args=()",
+    );
+    assert!(
+        install.contains("else\n") && install.contains("rustup toolchain install 1.91.1"),
+        "the manylinux job keeps the image rustc when one is already installed:\n{install}"
+    );
+    assert!(
+        install.contains("rustup default 1.91.1"),
+        "the manylinux job does not default the existing rustc to 1.91.1"
+    );
+}
+
+#[test]
+fn release_jobs_that_run_cargo_pin_1_91_1() {
+    for rel in [
+        ".github/workflows/release.yml",
+        ".github/workflows/dist_backfill.yml",
+    ] {
+        let text = read(rel);
+        for (job, end) in [
+            ("\n  plan:\n", "\n  build-local-artifacts:"),
+            ("\n  build-global-artifacts:\n", "\n  host:"),
+        ] {
+            let end = if rel.ends_with("dist_backfill.yml") && job.contains("build-global") {
+                "\n  upload:"
+            } else {
+                end
+            };
+            let body = between(&text, job, end);
+            assert!(
+                body.contains(LIBRARY_ACTION),
+                "{rel} job {job} does not install Rust 1.91.1"
+            );
+        }
+        assert!(
+            !text.contains("if command -v cargo > /dev/null 2>&1; then\n            exit 0\n"),
+            "{rel} leaves a container on its image cargo"
+        );
+        let container = between(
+            &text,
+            "if ! command -v rustup >/dev/null 2>&1; then",
+            "      - name: Install dist",
+        );
+        assert!(container.contains("--default-toolchain 1.91.1"));
+        assert!(container.contains("rustup default 1.91.1"));
+    }
+}
+
+#[test]
+fn sdist_maturin_pins_the_library_toolchain() {
+    let text = read(".github/workflows/python_wheels.yml");
+    let body = between(
+        &text,
+        "      - name: Build sdist\n",
+        "      - name: Validate sdist\n",
+    );
+    assert!(
+        body.contains("rust-toolchain: 1.91.1"),
+        "the sdist maturin step has no Rust 1.91.1 pin:\n{body}"
+    );
+}
+
+#[test]
+fn changelog_records_the_1_91_1_requirement() {
+    let text = read("changelog.d/+rust-1-91-1.misc.md");
+    assert!(text.contains("1.91.1"), "{text}");
+    assert!(text.contains("1.88.0"), "{text}");
+}
+
+#[test]
+fn coverage_installs_the_sha_pinned_packager_before_1_91_1() {
+    let text = read(".github/workflows/coverage.yml");
+    assert!(
+        !text.contains("rustup toolchain install 1.88.0"),
+        "coverage.yml installs the cxx packager with rustup"
+    );
+    let packager_at = text
+        .find(PACKAGER_ACTION)
+        .expect("coverage.yml does not SHA-pin the cxx packager");
+    assert!(
+        !text[..packager_at].contains(LIBRARY_ACTION),
+        "coverage.yml installs Rust 1.91.1 before the cxx packager, so 1.88.0 becomes the default"
+    );
+    assert!(
+        text[packager_at..].contains(LIBRARY_ACTION),
+        "coverage.yml does not install Rust 1.91.1 after the packager"
+    );
+}
+
+#[test]
+fn ecosystem_readme_checks_cuda_with_the_library_toolchain() {
+    let text = read("bench/ecosystem/README.md");
+    assert!(text.contains("cargo +1.91.1 check --features cuda"));
+    assert!(!text.contains("cargo +1.88.0"));
+}
+
+#[test]
+fn workflows_and_scripts_do_not_float_the_library_toolchain() {
+    for (name, text) in workflow_files() {
+        assert!(!text.contains("# stable\n"), "{name} still installs stable");
+        assert!(
+            !text.contains("default-toolchain stable"),
+            "{name} still defaults stable"
+        );
+        assert!(
+            !text.contains("rustup toolchain install 1.88.0"),
+            "{name} installs 1.88.0 with rustup"
+        );
+    }
+    for rel in [
+        "scripts/check_meson_cc.sh",
+        "scripts/check_cross_cmake.sh",
+        "scripts/run_doc_examples.sh",
+    ] {
+        assert!(
+            !read(rel).contains(":-stable"),
+            "{rel} still defaults RUSTUP_TOOLCHAIN to stable"
+        );
+    }
+    assert_eq!(
+        read("scripts/package-cxx.sh")
+            .lines()
+            .find(|line| line.starts_with("export RUSTUP_TOOLCHAIN="))
+            .map(str::trim),
+        Some("export RUSTUP_TOOLCHAIN=1.88.0")
+    );
+}

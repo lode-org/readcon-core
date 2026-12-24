@@ -62,6 +62,7 @@ jobs:
       - name: Build sdist
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
+          rust-toolchain: 1.91.1
           command: sdist
           args: --out dist
 
