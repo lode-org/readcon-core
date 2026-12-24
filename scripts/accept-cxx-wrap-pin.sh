@@ -106,7 +106,6 @@ refuse() {
 }
 
 if ! pinned="$(read_pin "$ROOT")"; then
-    echo "accept-cxx-wrap-pin: ${ROOT} wrap source_hash is missing" >&2
     exit 1
 fi
 
@@ -121,13 +120,14 @@ if [[ "$SCRIPT_ROOT" != "$ROOT" ]]; then
     root_version="$(read_version "$ROOT" || true)"
     script_version="$(read_version "$SCRIPT_ROOT" || true)"
     if [[ -n "$root_version" && "$root_version" == "$script_version" ]]; then
-        if script_pin="$(read_pin "$SCRIPT_ROOT")"; then
-            if [[ "$built" == "$script_pin" ]]; then
-                echo "accept-cxx-wrap-pin: tag pin ${pinned} differs; workflow-ref pin matches this build"
-                exit 0
-            fi
-            refuse "$pinned" "$script_pin"
+        if ! script_pin="$(read_pin "$SCRIPT_ROOT")"; then
+            exit 1
         fi
+        if [[ "$built" == "$script_pin" ]]; then
+            echo "accept-cxx-wrap-pin: tag pin ${pinned} differs; workflow-ref pin matches this build"
+            exit 0
+        fi
+        refuse "$pinned" "$script_pin"
     fi
 fi
 

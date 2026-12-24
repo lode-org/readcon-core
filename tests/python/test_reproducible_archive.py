@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import inspect
 import os
 import re
 import shutil
@@ -59,26 +60,6 @@ def _git(repo: Path, *args: str, env: dict[str, str] | None = None) -> None:
         capture_output=True,
         text=True,
     )
-
-
-def _head_is_release() -> bool:
-    """Whether HEAD is the release whose archive pin it carries."""
-    tagged = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(ROOT),
-            "describe",
-            "--exact-match",
-            "--match",
-            f"v{VERSION}",
-            "HEAD",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return tagged.returncode == 0
 
 
 class SourceDateEpochTest(unittest.TestCase):
@@ -275,6 +256,49 @@ class AcceptCxxWrapPinTest(unittest.TestCase):
         self.assertIn("workflow-ref pin", done.stderr)
         self.assertIn("does not match this build either", done.stderr)
 
+    def test_pin_read_failures_name_the_cause(self) -> None:
+        digest = "a" * 64
+        other = "b" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            unrecorded = base / "unrecorded"
+            _write_pin(unrecorded, "9.9.9", "unrecorded")
+            mismatch = base / "mismatch"
+            _write_pin(mismatch, "9.9.9", digest)
+            extra = mismatch / "subprojects"
+            extra.mkdir()
+            (extra / "readcon-core.wrap").write_text(
+                (mismatch / "packaging" / "wrapdb" / "readcon-core.wrap")
+                .read_text(encoding="utf-8")
+                .replace(digest, other),
+                encoding="utf-8",
+            )
+            absent = base / "absent"
+            absent.mkdir()
+            (absent / "VERSION").write_text("9.9.9\n", encoding="utf-8")
+            structural = base / "structural"
+            _write_pin(structural, "9.9.9", digest)
+            wrap = structural / "packaging" / "wrapdb" / "readcon-core.wrap"
+            wrap.write_text(
+                wrap.read_text(encoding="utf-8").replace(
+                    "source_filename = readcon-core-cxx-9.9.9.tar.gz",
+                    "source_filename = not-the-archive",
+                ),
+                encoding="utf-8",
+            )
+            cases = (
+                (unrecorded, "unrecorded"),
+                (mismatch, "disagree"),
+                (absent, "no readcon-core wrap pin"),
+                (structural, "source_filename"),
+            )
+            for root, expected in cases:
+                with self.subTest(expected=expected):
+                    done = _run(PIN_SCRIPT, [digest, str(root)], {})
+                    self.assertNotEqual(done.returncode, 0, done.stdout)
+                    self.assertIn(expected, done.stderr)
+                    self.assertNotIn("wrap source_hash is missing", done.stderr)
+
 
 def _wrap_digest(root: Path) -> str:
     text = (root / "packaging" / "wrapdb" / "readcon-core.wrap").read_text(
@@ -465,9 +489,12 @@ class CxxArchiveStabilityTest(unittest.TestCase):
                 _slim_sha(bare, other_dir),
                 _slim_sha(bare, bare_out),
             )
-            if _head_is_release():
-                pin = _wrap_digest(ROOT)
-                self.assertEqual(_slim_sha(bare, bare_out), pin)
+
+    def test_stability_check_does_not_read_the_removed_pin_sidecar(self) -> None:
+        source = inspect.getsource(self.test_slim_archive_ignores_directory_and_tag)
+        self.assertNotIn("CXX_PIN", source)
+        self.assertNotIn("readcon-core.sha256", source)
+        self.assertNotIn("_head_is_release", source)
 
 
 _FAKE_CURL = """#!/usr/bin/env python3
@@ -692,12 +719,72 @@ class CallerEpochTest(unittest.TestCase):
             self.assertEqual(_pin_text(repo), before)
             self.assertFalse(marker.exists())
 
+    def test_uncommitted_bump_records_and_checks_one_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            _depth1_clone(repo)
+            new = _uncommitted_bump(repo)
+            env = _curl_env(root, "missing")
+            recorded = _repo_script(repo, "record-cxx-wrap.sh", None, env)
+            checked = _repo_script(repo, "check_cxx_wrap_pin.sh", None, env)
+            dist = _repo_script(repo, "check-cxx-dist.sh", None, env)
+            digest = _wrap_digest(repo)
+            head = subprocess.run(
+                ["git", "-C", str(repo), "show", "HEAD:VERSION"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(head.stdout.strip(), new)
+            self.assertEqual(
+                (repo / "VERSION").read_text(encoding="utf-8").strip(), new
+            )
+            self.assertEqual(recorded.returncode, 0, recorded.stderr + recorded.stdout)
+            self.assertEqual(checked.returncode, 0, checked.stderr + checked.stdout)
+            self.assertEqual(dist.returncode, 0, dist.stderr + dist.stdout)
+            self.assertRegex(digest, r"^[0-9a-f]{64}$")
+            self.assertIn(f"sha256:{digest}", recorded.stdout)
+            self.assertIn(
+                f"cxx wrap pin {digest} matches the packaged tree", checked.stdout
+            )
+            self.assertIn("check-cxx-dist: ok", dist.stdout)
+            self.assertNotIn("worktree must be committed", checked.stderr + dist.stderr)
+            self.assertNotIn("No such file", checked.stderr + dist.stderr)
+
+    def test_uncommitted_edit_after_recording_fails_the_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            _depth1_clone(repo)
+            _uncommitted_bump(repo)
+            env = _curl_env(root, "missing")
+            recorded = _repo_script(repo, "record-cxx-wrap.sh", None, env)
+            self.assertEqual(recorded.returncode, 0, recorded.stderr + recorded.stdout)
+            digest = _wrap_digest(repo)
+            lib = repo / "src" / "lib.rs"
+            lib.write_text(
+                lib.read_text(encoding="utf-8") + "\n// uncommitted edit after the pin\n",
+                encoding="utf-8",
+            )
+            checked = _repo_script(repo, "check_cxx_wrap_pin.sh", None, env)
+            packaged = re.search(r"packaged: ([0-9a-f]{64})", checked.stderr)
+            self.assertNotEqual(checked.returncode, 0)
+            self.assertIsNotNone(packaged)
+            assert packaged is not None
+            self.assertNotEqual(packaged.group(1), digest)
+            self.assertIn(f"recorded: {digest}", checked.stderr)
+            self.assertEqual(_wrap_digest(repo), digest)
+            self.assertNotIn("worktree must be committed", checked.stderr)
+            self.assertNotIn("No such file", checked.stderr)
+
 
 def _repo_script(
     repo: Path,
     script: str,
     epoch: str | None,
     extra_env: dict[str, str] | None = None,
+    args: list[str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a script of the clone from its root, with SOURCE_DATE_EPOCH set to epoch or unset."""
     env = os.environ.copy()
@@ -709,13 +796,100 @@ def _repo_script(
     if extra_env:
         env.update(extra_env)
     return subprocess.run(
-        ["bash", str(repo / "scripts" / script)],
+        ["bash", str(repo / "scripts" / script), *(args or [])],
         cwd=repo,
         env=env,
         text=True,
         capture_output=True,
         check=False,
     )
+
+
+def _depth1_clone(dest: Path) -> None:
+    subprocess.run(
+        ["git", "clone", "--quiet", "--depth", "1", f"file://{ROOT}", str(dest)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _changelog_fragments(repo: Path) -> list[Path]:
+    folder = repo / "changelog.d"
+    if not folder.is_dir():
+        return []
+    return sorted(
+        path
+        for path in folder.rglob("*")
+        if path.is_file()
+        and path.suffix in {".md", ".rst"}
+        and not path.name.startswith("README")
+    )
+
+
+def _uncommitted_bump(repo: Path) -> str:
+    count = subprocess.run(
+        ["git", "-C", str(repo), "rev-list", "--count", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    if count.stdout.strip() != "1":
+        raise AssertionError(count.stdout)
+    shutil.copy(
+        ROOT / "scripts" / "check_cxx_wrap_pin.sh",
+        repo / "scripts" / "check_cxx_wrap_pin.sh",
+    )
+    changelog = repo / "CHANGELOG.md"
+    text = changelog.read_text(encoding="utf-8")
+    marker = "<!-- towncrier release notes start -->\n"
+    if marker not in text:
+        raise AssertionError("CHANGELOG.md has no towncrier marker")
+    # bump-version.sh refuses a written ## Unreleased next to changelog.d
+    # fragments. Towncrier writes the heading from those fragments.
+    if not _changelog_fragments(repo):
+        changelog.write_text(
+            text.replace(marker, marker + "\n## Unreleased\n\n", 1),
+            encoding="utf-8",
+        )
+    old = (repo / "VERSION").read_text(encoding="utf-8").strip()
+    major, minor, patch = old.split(".")
+    new = f"{major}.{minor}.{int(patch) + 1}"
+    bump = _repo_script(repo, "bump-version.sh", None, args=[new])
+    if bump.returncode != 0:
+        raise AssertionError(bump.stderr + bump.stdout)
+    return new
+
+
+class UncommittedBumpHelperTest(unittest.TestCase):
+    def test_changelog_fragments_become_the_release_heading(self) -> None:
+        note = "A fragment that the uncommitted bump releases."
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _depth1_clone(repo)
+            fragment = repo / "changelog.d" / "+bump-helper.misc.md"
+            fragment.parent.mkdir(exist_ok=True)
+            fragment.write_text(f"{note}\n", encoding="utf-8")
+            new = _uncommitted_bump(repo)
+            text = (repo / "CHANGELOG.md").read_text(encoding="utf-8")
+            left = _changelog_fragments(repo)
+        self.assertRegex(text, rf"(?m)^## v{re.escape(new)} - ")
+        self.assertIn(note, text)
+        self.assertNotIn("## Unreleased", text)
+        self.assertEqual(left, [])
+
+    def test_without_fragments_the_written_unreleased_is_retitled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _depth1_clone(repo)
+            for fragment in _changelog_fragments(repo):
+                fragment.unlink()
+            new = _uncommitted_bump(repo)
+            text = (repo / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertRegex(
+            text, rf"(?m)^## v{re.escape(new)} - \d{{4}}-\d{{2}}-\d{{2}}$"
+        )
+        self.assertNotIn("## Unreleased", text)
 
 
 # The commit that recorded the previous pin, and that pin. Its archive still carried paper/ and the other

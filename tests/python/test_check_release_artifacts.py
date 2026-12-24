@@ -32,6 +32,18 @@ def _write_executable(path: Path, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
+def _path_without_cygpath(path: str) -> str:
+    kept: list[str] = []
+    for entry in path.split(os.pathsep):
+        if not entry:
+            continue
+        folder = Path(entry)
+        if (folder / "cygpath").exists() or (folder / "cygpath.exe").exists():
+            continue
+        kept.append(entry)
+    return os.pathsep.join(kept)
+
+
 def _package_windows_clib(work: Path, *, convert: bool) -> dict:
     """Run package-clib.sh for the Windows triple with cargo mocked out."""
     work.mkdir(parents=True)
@@ -100,12 +112,15 @@ def _package_windows_clib(work: Path, *, convert: bool) -> dict:
             "    print(path)\n",
         )
     env = os.environ.copy()
-    env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    base_path = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    # No conversion must be proven with cygpath absent, not merely later on PATH.
+    env["PATH"] = base_path if convert else _path_without_cygpath(base_path)
     env["SOURCE_DATE_EPOCH"] = "1700000000"
     env["CARGO_ARGV_LOG"] = str(cargo_log)
     env["MOCK_DLL_DIR"] = str(dll_dir)
     env["MOCK_LIB_DIR"] = str(static_dir)
-    env["CYGPATH_SENTINEL"] = "D:/clib-static-sentinel"
+    # cygpath -w emits a backslash path. pathlib keeps the drive letter.
+    env["CYGPATH_SENTINEL"] = "D:\\clib-static-sentinel"
     env["CYGPATH_LOG"] = str(work / "cygpath.txt")
     done = subprocess.run(
         [
@@ -539,24 +554,84 @@ class ReleaseArtifactGuard(unittest.TestCase):
     def test_windows_static_target_dir_is_a_cygpath_when_present(self) -> None:
         # MSYS path conversion is off while cargo runs, so a Git Bash
         # /d/a/... --target-dir is rooted on the current drive. The static
-        # cargo rustc must receive cygpath -w output. Without cygpath the
-        # argument stays the POSIX directory the Linux and macOS jobs use.
+        # cargo rustc must receive cygpath -w output (a backslash path).
+        # Without cygpath the argument stays the POSIX directory the Linux
+        # and macOS jobs use.
         with tempfile.TemporaryDirectory() as tmp:
-            converted = _package_windows_clib(Path(tmp) / "converted", convert=True)
-        self.assertEqual(converted["static_target_dir"], "D:/clib-static-sentinel")
+            work = Path(tmp) / "converted"
+            converted = _package_windows_clib(work, convert=True)
+            recorded = (work / "cygpath.txt").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(converted["static_target_dir"], "D:\\clib-static-sentinel")
         self.assertNotIn("--target-dir", converted["build_args"])
+        self.assertTrue(
+            any(line.startswith("-w ") and "clib-static" in line for line in recorded)
+        )
         member = converted["members"]["lib/libreadcon_core.lib"]
         self.assertEqual(member, b"staticlib")
         self.assertIn("bin/readcon_core.dll", converted["members"])
         self.assertNotIn("lib/libreadcon_core.a", converted["members"])
 
         with tempfile.TemporaryDirectory() as tmp:
-            plain = _package_windows_clib(Path(tmp) / "plain", convert=False)
+            poison = Path(tmp) / "poison-bin"
+            poison.mkdir()
+            _write_executable(
+                poison / "cygpath",
+                "#!/bin/sh\n"
+                'if [ -n "${CYGPATH_LOG:-}" ]; then printf "%s\\n" "$*" >> "$CYGPATH_LOG"; fi\n'
+                "printf '%s\\n' 'D:\\\\from-path'\n",
+            )
+            old_path = os.environ["PATH"]
+            os.environ["PATH"] = f"{poison}{os.pathsep}{old_path}"
+            try:
+                plain_work = Path(tmp) / "plain"
+                plain = _package_windows_clib(plain_work, convert=False)
+                plain_log = plain_work / "cygpath.txt"
+                plain_text = (
+                    plain_log.read_text(encoding="utf-8") if plain_log.is_file() else ""
+                )
+            finally:
+                os.environ["PATH"] = old_path
         self.assertEqual(
             plain["static_target_dir"],
             str(plain["crate"] / "target" / "clib-static"),
         )
         self.assertNotIn("--target-dir", plain["build_args"])
+        self.assertEqual(plain_text, "")
+
+    def test_clib_dist_cygpath_grep_is_shellcheck_clean(self) -> None:
+        script = ROOT / "scripts" / "check-clib-dist.sh"
+        lines = script.read_text(encoding="utf-8").splitlines()
+        for number, line in enumerate(lines, start=1):
+            if "STATIC_TARGET_DIR" not in line or "grep" not in line:
+                continue
+            previous = lines[number - 2] if number >= 2 else ""
+            if "disable=SC2016" in previous and "literal" in previous.lower():
+                continue
+            quote = ""
+            escaped = False
+            for char in line:
+                if escaped:
+                    escaped = False
+                    continue
+                if char == "\\":
+                    escaped = True
+                    continue
+                if char in {"'", '"'} and (not quote or quote == char):
+                    quote = "" if quote else char
+                    continue
+                if char == "$" and quote == "'":
+                    self.fail(f"SC2016 on line {number}: {line.strip()}")
+        try:
+            done = subprocess.run(
+                ["shellcheck", "-x", str(script)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except FileNotFoundError:
+            done = None
+        if done is not None:
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
     def test_clib_nested_checkout_accepts_the_julia_manifest(self) -> None:
         yml = (ROOT / ".github/workflows/c_lib_tarball.yml").read_text(encoding="utf-8")

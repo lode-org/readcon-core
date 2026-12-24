@@ -32,11 +32,6 @@ case "$mode" in
         ;;
 esac
 
-structural_error() {
-    echo "ERROR: $1" >&2
-    exit 1
-}
-
 finish_mismatch() {
     local message="$1"
     local got_label="$2"

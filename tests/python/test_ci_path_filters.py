@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
 
@@ -34,6 +35,7 @@ PYTHON_INPUTS = (
     ".github/workflows/c_lib_tarball.yml",
     ".github/workflows/ci_julia.yml",
     ".github/workflows/python_wheels.yml",
+    "requirements-version.txt",
 )
 
 # The Julia job links libreadcon_core and reads these trees.
@@ -78,6 +80,40 @@ def _require(lists: list[list[str]], required: tuple[str, ...], workflow: str) -
     for paths in lists:
         missing = [item for item in required if item not in paths]
         assert not missing, f"{workflow} missing {missing}"
+
+
+def _jobs(text: str) -> dict[str, str]:
+    jobs: dict[str, str] = {}
+    name = None
+    for line in text.split("\njobs:\n", 1)[1].splitlines():
+        found = re.fullmatch(r"  ([A-Za-z0-9_-]+):", line)
+        if found:
+            name = found.group(1)
+            jobs[name] = ""
+        elif name is not None:
+            jobs[name] += line + "\n"
+    return jobs
+
+
+def test_python_jobs_install_the_bump_tools_at_their_pins():
+    pins = [
+        line.strip()
+        for line in (ROOT / "requirements-version.txt")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    assert pins
+    text = (ROOT / ".github/workflows/ci_python.yml").read_text(encoding="utf-8")
+    running = {
+        name: body
+        for name, body in _jobs(text).items()
+        if "-m pytest tests/python" in body
+    }
+    assert running
+    for name, body in running.items():
+        for pin in pins:
+            assert f"'{pin}'" in body, f"{name} does not install {pin}"
 
 
 def test_python_push_and_pull_request_see_the_same_inputs():

@@ -46,6 +46,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'pyproject.toml'
+      - 'requirements-version.txt'
       - '.github/workflows/ci_python.yml'
   pull_request:
     branches: [main, develop]
@@ -86,6 +87,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'pyproject.toml'
+      - 'requirements-version.txt'
       - '.github/workflows/ci_python.yml'
   workflow_dispatch:
 
@@ -126,7 +128,7 @@ jobs:
           echo "VIRTUAL_ENV=$PWD/.venv" >> "$GITHUB_ENV"
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
           .venv/bin/python -m pip install -U pip
-          .venv/bin/python -m pip install maturin pytest numpy ase chemfiles 'MDAnalysis==2.11.0' 'gemmi==0.7.5' 'h5py==3.16.0' 'snakemake==8.30.0'
+          .venv/bin/python -m pip install maturin pytest numpy ase chemfiles 'MDAnalysis==2.11.0' 'gemmi==0.7.5' 'h5py==3.16.0' 'snakemake==8.30.0' 'cogapp==3.6.0' 'towncrier==26.9.0'
           .venv/bin/python -m pip install -e ase-readcon
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends emacs-nox zstd gfortran
@@ -195,7 +197,7 @@ jobs:
           .venv/bin/python -m pip install -U pip
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends emacs-nox zstd gfortran zlib1g-dev libjpeg-dev libhdf5-dev libopenblas-dev pkg-config
-          .venv/bin/python -m pip install maturin pytest numpy ase chemfiles 'MDAnalysis==2.11.0' 'h5py==3.16.0'
+          .venv/bin/python -m pip install maturin pytest numpy ase chemfiles 'MDAnalysis==2.11.0' 'h5py==3.16.0' 'cogapp==3.6.0' 'towncrier==26.9.0'
           .venv/bin/python -m pip install -e ase-readcon
           # A current rpds-py wheel installs on 3.13t. The version pip would
           # otherwise build does not: its PyO3 refuses a free-threaded
