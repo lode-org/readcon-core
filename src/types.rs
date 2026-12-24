@@ -1141,53 +1141,28 @@ enum AtomSections {
 }
 
 #[doc(hidden)]
-#[derive(Debug, Clone)]
-#[repr(align(32))]
-pub enum HeapTail {
-    Velocity([f64; 3]),
-    Full(Box<AtomTail>),
-    /// Pointers into the frame's velocity and force columns. The columns
-    /// own the floats. This tail lives in the frame's arena, not a per-atom box.
-    Column {
-        vel: *mut f64,
-        force: *mut f64,
-    },
+#[derive(Debug, Clone, Copy)]
+#[repr(C, align(16))]
+pub struct ColumnTail {
+    pub(crate) vel: *mut f64,
+    pub(crate) force: *mut f64,
 }
 
 // The column pointers address the frame that owns the arena. Moving the
 // frame moves both, the same way an atom's coordinate slot does.
+unsafe impl Send for ColumnTail {}
+unsafe impl Sync for ColumnTail {}
+
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq)]
+#[repr(align(16))]
+pub enum HeapTail {
+    Velocity([f64; 3]),
+    Full(Box<AtomTail>),
+}
+
 unsafe impl Send for HeapTail {}
 unsafe impl Sync for HeapTail {}
-
-impl PartialEq for HeapTail {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Velocity(left), Self::Velocity(right)) => left == right,
-            (Self::Full(left), Self::Full(right)) => left == right,
-            (
-                Self::Column {
-                    vel: left_vel,
-                    force: left_force,
-                },
-                Self::Column {
-                    vel: right_vel,
-                    force: right_force,
-                },
-            ) => {
-                column_values_eq(*left_vel, *right_vel)
-                    && column_values_eq(*left_force, *right_force)
-            }
-            _ => false,
-        }
-    }
-}
-
-fn column_values_eq(left: *mut f64, right: *mut f64) -> bool {
-    if left.is_null() || right.is_null() {
-        return left.is_null() && right.is_null();
-    }
-    unsafe { [*left, *left.add(1), *left.add(2)] == [*right, *right.add(1), *right.add(2)] }
-}
 
 impl AtomSections {
     fn velocity(v: [f64; 3]) -> Self {
@@ -1251,25 +1226,42 @@ pub struct AtomDatum {
     /// When column 5 is absent from the input, defaults to the sequential
     /// position within the frame (0, 1, 2, ...).
     pub atom_id: u64,
-    /// Bits 0-2 are fixed flags. Bit 3 marks a full private tail (any
-    /// section besides a lone velocity). Bit 4 marks a tail that lives in
-    /// the frame arena, not a `Box`. The rest is a `HeapTail` pointer or
-    /// null. `HeapTail` is 32-byte aligned.
+    /// Bits 0-2 are fixed flags. Bit 3 marks an owned `Box<HeapTail>`.
+    /// When bit 3 is clear, the rest is either null or a [`ColumnTail`]
+    /// pointer into the frame arena. Both targets are 16-byte aligned.
     tail: usize,
 }
 
-/// `HeapTail::Full`: energy, charge, force, or any section other than a
-/// lone velocity. The bit moves with the atom, so a scan can skip the box.
-const TAIL_FULL: usize = 0b1000;
-const TAIL_EXTERNAL: usize = 0b1_0000;
+/// Owned `Box<HeapTail>` (`Velocity` or `Full`). Arena column tails leave
+/// this bit clear so writer scans and `Drop` skip them without a dereference.
+const TAIL_OWNED: usize = 0b1000;
 /// Low bits that are not part of the tail pointer. Bits 0-2 are fixed
-/// flags. Bit 3 marks a full private tail. Bit 4 marks an arena tail.
-/// `HeapTail` is 32-byte aligned, so these bits are free.
-const TAIL_MASK: usize = 0b1_1111;
+/// flags. Bit 3 marks an owned `Box<HeapTail>`. Both `HeapTail` and
+/// `ColumnTail` are 16-byte aligned, so these four bits are free.
+const TAIL_MASK: usize = 0b1111;
 
 impl AtomDatum {
-    fn tail_ptr(&self) -> *mut HeapTail {
-        (self.tail & !TAIL_MASK) as *mut HeapTail
+    #[inline]
+    fn raw_tail_ptr(&self) -> usize {
+        self.tail & !TAIL_MASK
+    }
+
+    #[inline]
+    fn owned_ptr(&self) -> *mut HeapTail {
+        if self.tail & TAIL_OWNED != 0 {
+            self.raw_tail_ptr() as *mut HeapTail
+        } else {
+            std::ptr::null_mut()
+        }
+    }
+
+    #[inline]
+    fn column_ptr(&self) -> *mut ColumnTail {
+        if self.tail & TAIL_OWNED == 0 {
+            self.raw_tail_ptr() as *mut ColumnTail
+        } else {
+            std::ptr::null_mut()
+        }
     }
 
     fn flags_bits(fixed: [bool; 3]) -> usize {
@@ -1291,11 +1283,6 @@ impl AtomDatum {
     #[inline]
     pub fn set_fixed(&mut self, fixed: [bool; 3]) {
         self.tail = (self.tail & !0b111) | Self::flags_bits(fixed);
-    }
-
-    fn set_tail_ptr(&mut self, ptr: *mut HeapTail) {
-        debug_assert!(ptr as usize & TAIL_MASK == 0);
-        self.tail = (ptr as usize) | (self.tail & TAIL_MASK);
     }
 }
 
@@ -1328,18 +1315,12 @@ impl Clone for AtomDatum {
             atom_id: self.atom_id,
             tail: self.tail & 0b111,
         };
-        let external = self.tail & TAIL_EXTERNAL != 0;
-        let ptr = self.tail_ptr();
-        if !external && !ptr.is_null() {
-            let tail = unsafe { (*ptr).clone() };
-            let full = matches!(&tail, HeapTail::Full(_));
-            cloned.set_tail_ptr(Box::into_raw(Box::new(tail)));
-            if full {
-                cloned.tail |= TAIL_FULL;
-            }
-        }
-        // An arena tail belongs to the source frame. The clone owns a copy.
-        if external {
+        if let Some(tail) = self.heap() {
+            let ptr = Box::into_raw(Box::new(tail.clone()));
+            debug_assert!(ptr as usize & TAIL_MASK == 0);
+            cloned.tail = (ptr as usize) | (cloned.tail & 0b111) | TAIL_OWNED;
+        } else if self.is_external() {
+            // An arena tail belongs to the source frame. The clone owns a copy.
             if let Some(value) = self.velocity() {
                 cloned.set_velocity(Some(value));
             }
@@ -1353,8 +1334,8 @@ impl Clone for AtomDatum {
 
 impl Drop for AtomDatum {
     fn drop(&mut self) {
-        let ptr = self.tail_ptr();
-        if self.tail & TAIL_EXTERNAL == 0 && !ptr.is_null() {
+        let ptr = self.owned_ptr();
+        if !ptr.is_null() {
             unsafe { drop(Box::from_raw(ptr)) };
         }
     }
@@ -1551,16 +1532,12 @@ pub(crate) fn share_arc_str<T: ?Sized>(symbol: &std::sync::Arc<T>) -> std::sync:
 /// Pointer bits of a private tail that can still change `flags`.
 ///
 /// An arena tail is skipped: its velocity and force are the columns, which
-/// were already recorded. A lone velocity is skipped once velocity is known,
-/// so a column of velocity boxes does not turn into a pointer chase.
+/// were already recorded.
 #[inline]
-fn novel_tail(word: usize, need_velocity: bool) -> usize {
+fn novel_tail(word: usize) -> usize {
     let pointer = word & !TAIL_MASK;
-    let external = ((word >> 4) & 1).wrapping_neg();
-    let private = pointer & !external;
-    let full = ((word >> 3) & 1).wrapping_neg();
-    let lone = usize::from(need_velocity).wrapping_neg();
-    private & (full | lone)
+    let owned = ((word >> 3) & 1).wrapping_neg();
+    pointer & owned
 }
 
 /// What a single serial walk of atom ids and tail words found.
@@ -1632,24 +1609,17 @@ pub(crate) fn serial_id_tails(atoms: &[AtomDatum], covered: [bool; 8]) -> Serial
 
 /// Tail bits that can still add a section.
 ///
-/// Bits 0-2 are fixed flags. After velocity is known, bit 3 (a full
-/// private tail) is the only bit that can still matter. Arena tails and
-/// lone velocities do not set it.
+/// Bits 0-2 are fixed flags. Only owned private tails (`TAIL_OWNED`) can
+/// add a section beyond the columns.
 fn watch_mask(flags: &[bool; 8]) -> usize {
-    if flags_complete(flags) {
-        0
-    } else if flags[0] {
-        TAIL_FULL
-    } else {
-        !0b111
-    }
+    if flags_complete(flags) { 0 } else { TAIL_OWNED }
 }
 
 /// Decode four tail words that can still change `flags`.
 ///
-/// A group whose atoms are all arena tails has nothing private to add.
-/// The hot id walk stays on the or of the tail words and calls this only
-/// for a group that is not plain.
+/// A group whose atoms are all empty or arena tails has nothing private to
+/// add. The hot id walk stays on the or of the tail words and calls this
+/// only for a group that holds an owned private tail.
 #[cold]
 #[inline(never)]
 fn consider_group(ptr: *const AtomDatum, index: usize, flags: &mut [bool; 8]) -> usize {
@@ -1661,8 +1631,7 @@ fn consider_group(ptr: *const AtomDatum, index: usize, flags: &mut [bool; 8]) ->
         let t1 = (*p.add(1)).tail;
         let t2 = (*p.add(2)).tail;
         let t3 = (*p.add(3)).tail;
-        let all_arena = t0 & t1 & t2 & t3 & TAIL_EXTERNAL;
-        if all_arena == 0 || (t0 | t1 | t2 | t3) & TAIL_FULL != 0 {
+        if (t0 | t1 | t2 | t3) & TAIL_OWNED != 0 {
             note_private_tail(&*p, flags);
             note_private_tail(&*p.add(1), flags);
             note_private_tail(&*p.add(2), flags);
@@ -1676,8 +1645,7 @@ fn consider_group(ptr: *const AtomDatum, index: usize, flags: &mut [bool; 8]) ->
 #[cold]
 #[inline(never)]
 fn consider_one(atom: &AtomDatum, flags: &mut [bool; 8]) -> usize {
-    let word = atom.tail;
-    if word & TAIL_EXTERNAL == 0 || word & TAIL_FULL != 0 {
+    if atom.tail & TAIL_OWNED != 0 {
         note_private_tail(atom, flags);
     }
     watch_mask(flags)
@@ -1730,7 +1698,7 @@ fn skip_groups_without_full(atoms: &[AtomDatum]) -> usize {
             let d = (*p.add(12)).tail | (*p.add(13)).tail | (*p.add(14)).tail | (*p.add(15)).tail;
             a | b | c | d
         };
-        if (mixed & TAIL_FULL) != 0 {
+        if (mixed & TAIL_OWNED) != 0 {
             return index;
         }
         index += 16;
@@ -1782,10 +1750,10 @@ fn flags_complete(flags: &[bool; 8]) -> bool {
 
 fn note_private_tail(atom: &AtomDatum, flags: &mut [bool; 8]) {
     let word = atom.tail;
-    if novel_tail(word, !flags[0]) == 0 {
+    if novel_tail(word) == 0 {
         return;
     }
-    if word & TAIL_FULL == 0 {
+    if matches!(atom.heap(), Some(HeapTail::Velocity(_))) {
         flags[0] = true;
         return;
     }
@@ -2340,54 +2308,48 @@ impl AtomDatum {
     }
 
     fn install(&mut self, section: AtomSections) {
-        let old = self.tail_ptr();
-        if self.tail & TAIL_EXTERNAL == 0 && !old.is_null() {
+        let old = self.owned_ptr();
+        if !old.is_null() {
             unsafe { drop(Box::from_raw(old)) };
         }
-        self.tail &= !TAIL_EXTERNAL;
-        let (ptr, full) = match section {
-            AtomSections::Empty => (std::ptr::null_mut(), false),
-            AtomSections::Present(boxed) => {
-                let full = matches!(boxed.as_ref(), HeapTail::Full(_));
-                (Box::into_raw(boxed), full)
+        match section {
+            AtomSections::Empty => {
+                self.tail &= 0b111;
             }
-        };
-        self.set_tail_ptr(ptr);
-        if full {
-            self.tail |= TAIL_FULL;
-        } else {
-            self.tail &= !TAIL_FULL;
+            AtomSections::Present(boxed) => {
+                let ptr = Box::into_raw(boxed);
+                debug_assert!(ptr as usize & TAIL_MASK == 0);
+                self.tail = (ptr as usize) | (self.tail & 0b111) | TAIL_OWNED;
+            }
         }
     }
 
     /// `slot` is an arena element. The frame owns it. This atom does not free it.
-    pub(crate) fn bind_external_tail(&mut self, slot: *mut HeapTail) {
-        if self.tail & TAIL_EXTERNAL == 0 {
-            let old = self.tail_ptr();
-            if !old.is_null() {
-                unsafe { drop(Box::from_raw(old)) };
-            }
+    pub(crate) fn bind_external_tail(&mut self, slot: *mut ColumnTail) {
+        let old = self.owned_ptr();
+        if !old.is_null() {
+            unsafe { drop(Box::from_raw(old)) };
         }
         debug_assert!(slot as usize & TAIL_MASK == 0);
-        // Keep the fixed flags only. An arena tail is not a full private tail.
-        self.tail = (slot as usize) | (self.tail & 0b111) | TAIL_EXTERNAL;
+        // Keep the fixed flags only. An arena tail clears `TAIL_OWNED`.
+        self.tail = (slot as usize) | (self.tail & 0b111);
     }
 
     fn detach_external_tail(&mut self) {
-        if self.tail & TAIL_EXTERNAL != 0 {
-            self.tail &= 0b1111;
+        if self.is_external() {
+            self.tail &= 0b111;
         }
     }
 
     fn is_external(&self) -> bool {
-        self.tail & TAIL_EXTERNAL != 0
+        !self.column_ptr().is_null()
     }
 
     /// No section other than velocity and force, so a column slot can
     /// stand in for this atom's own tail without losing a value.
     fn holds_only_motion(&self) -> bool {
         match self.heap() {
-            None | Some(HeapTail::Velocity(_)) | Some(HeapTail::Column { .. }) => true,
+            None | Some(HeapTail::Velocity(_)) => true,
             Some(HeapTail::Full(full)) => {
                 full.energy.is_none()
                     && full.charge.is_none()
@@ -2399,8 +2361,9 @@ impl AtomDatum {
         }
     }
 
-    fn heap(&self) -> Option<&HeapTail> {
-        let ptr = self.tail_ptr();
+    #[inline]
+    fn column(&self) -> Option<&ColumnTail> {
+        let ptr = self.column_ptr();
         if ptr.is_null() {
             None
         } else {
@@ -2408,8 +2371,29 @@ impl AtomDatum {
         }
     }
 
+    #[inline]
+    fn column_mut(&mut self) -> Option<&mut ColumnTail> {
+        let ptr = self.column_ptr();
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { &mut *ptr })
+        }
+    }
+
+    #[inline]
+    fn heap(&self) -> Option<&HeapTail> {
+        let ptr = self.owned_ptr();
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { &*ptr })
+        }
+    }
+
+    #[inline]
     fn heap_mut(&mut self) -> Option<&mut HeapTail> {
-        let ptr = self.tail_ptr();
+        let ptr = self.owned_ptr();
         if ptr.is_null() {
             None
         } else {
@@ -2484,34 +2468,34 @@ impl AtomDatum {
     }
 
     pub(crate) fn velocity_slot(&self) -> *const f64 {
-        match self.heap() {
-            Some(HeapTail::Column { vel, .. }) => *vel,
-            _ => std::ptr::null(),
+        match self.column() {
+            Some(slot) => slot.vel,
+            None => std::ptr::null(),
         }
     }
 
     pub(crate) fn force_slot(&self) -> *const f64 {
-        match self.heap() {
-            Some(HeapTail::Column { force, .. }) => *force,
-            _ => std::ptr::null(),
+        match self.column() {
+            Some(slot) => slot.force,
+            None => std::ptr::null(),
         }
     }
 
     fn column_pair(&self) -> (Option<[f64; 3]>, Option<[f64; 3]>) {
-        match self.heap() {
-            Some(HeapTail::Column { vel, force }) => (
-                if vel.is_null() {
+        match self.column() {
+            Some(slot) => (
+                if slot.vel.is_null() {
                     None
                 } else {
-                    Some(Self::read3(*vel))
+                    Some(Self::read3(slot.vel))
                 },
-                if force.is_null() {
+                if slot.force.is_null() {
                     None
                 } else {
-                    Some(Self::read3(*force))
+                    Some(Self::read3(slot.force))
                 },
             ),
-            _ => (None, None),
+            None => (None, None),
         }
     }
 
@@ -2568,18 +2552,22 @@ impl AtomDatum {
     /// Velocity vector `[vx, vy, vz]` (present only in `.convel` files).
     #[inline]
     pub fn velocity(&self) -> Option<[f64; 3]> {
+        if let Some(slot) = self.column() {
+            return (!slot.vel.is_null()).then(|| Self::read3(slot.vel));
+        }
         match self.heap() {
-            Some(HeapTail::Column { vel, .. }) if !vel.is_null() => Some(Self::read3(*vel)),
             Some(HeapTail::Velocity(v)) => Some(*v),
             Some(HeapTail::Full(full)) => full.velocity,
-            _ => None,
+            None => None,
         }
     }
     /// Force vector `[fx, fy, fz]`.
     #[inline]
     pub fn force(&self) -> Option<[f64; 3]> {
+        if let Some(slot) = self.column() {
+            return (!slot.force.is_null()).then(|| Self::read3(slot.force));
+        }
         match self.heap() {
-            Some(HeapTail::Column { force, .. }) if !force.is_null() => Some(Self::read3(*force)),
             Some(HeapTail::Full(full)) => full.force,
             _ => None,
         }
@@ -2640,28 +2628,22 @@ impl AtomDatum {
     /// the store; [`ConFrame::unshare_slot_columns`] gives the frame its
     /// own block first.
     pub fn set_velocity(&mut self, value: Option<[f64; 3]>) {
-        let slot = match self.heap() {
-            Some(HeapTail::Column { vel, .. }) if !vel.is_null() => Some(*vel),
-            _ => None,
-        };
-        if let Some(slot) = slot {
-            if let Some(v) = value {
-                Self::write3(slot, v);
+        if let Some(slot) = self.column_mut() {
+            if !slot.vel.is_null() {
+                if let Some(v) = value {
+                    Self::write3(slot.vel, v);
+                } else {
+                    slot.vel = std::ptr::null_mut();
+                }
                 return;
             }
-            if let Some(HeapTail::Column { vel, .. }) = self.heap_mut() {
-                *vel = std::ptr::null_mut();
+            if !slot.force.is_null() {
+                if value.is_some() {
+                    self.ensure_tail().velocity = value;
+                    self.shrink_tail();
+                }
+                return;
             }
-            return;
-        }
-        if let Some(HeapTail::Column { force, .. }) = self.heap()
-            && !force.is_null()
-        {
-            if value.is_some() {
-                self.ensure_tail().velocity = value;
-                self.shrink_tail();
-            }
-            return;
         }
         if matches!(self.heap(), Some(HeapTail::Full(_))) {
             self.ensure_tail().velocity = value;
@@ -2676,63 +2658,59 @@ impl AtomDatum {
     /// Set or clear the force. A parsed frame's atom stores into the force
     /// column, as [`Self::set_velocity`] does into the velocity column.
     pub fn set_force(&mut self, value: Option<[f64; 3]>) {
-        let slot = match self.heap() {
-            Some(HeapTail::Column { force, .. }) if !force.is_null() => Some(*force),
-            _ => None,
-        };
-        if let Some(slot) = slot {
+        if let Some(slot) = self.column_mut()
+            && !slot.force.is_null()
+        {
             if let Some(v) = value {
-                Self::write3(slot, v);
-                return;
-            }
-            if let Some(HeapTail::Column { force, .. }) = self.heap_mut() {
-                *force = std::ptr::null_mut();
+                Self::write3(slot.force, v);
+            } else {
+                slot.force = std::ptr::null_mut();
             }
             return;
         }
-        if value.is_none() && self.tail_ptr().is_null() {
+        if value.is_none() && self.owned_ptr().is_null() {
             return;
         }
         self.ensure_tail().force = value;
         self.shrink_tail();
     }
     pub fn set_energy(&mut self, value: Option<f64>) {
-        if value.is_none() && self.tail_ptr().is_null() {
+        if value.is_none() && self.owned_ptr().is_null() {
             return;
         }
         self.ensure_tail().energy = value;
         self.shrink_tail();
     }
     pub fn set_charge(&mut self, value: Option<f64>) {
-        if value.is_none() && self.tail_ptr().is_null() {
+        if value.is_none() && self.owned_ptr().is_null() {
             return;
         }
         self.ensure_tail().charge = value;
         self.shrink_tail();
     }
     pub fn set_spin(&mut self, value: Option<f64>) {
-        if value.is_none() && self.tail_ptr().is_null() {
+        if value.is_none() && self.owned_ptr().is_null() {
             return;
         }
         self.ensure_tail().spin = value;
         self.shrink_tail();
     }
     pub fn set_magmom(&mut self, value: Option<[f64; 3]>) {
-        if value.is_none() && self.tail_ptr().is_null() {
+        if value.is_none() && self.owned_ptr().is_null() {
             return;
         }
         self.ensure_tail().magmom = value;
         self.shrink_tail();
     }
     pub fn set_displacement(&mut self, value: Option<[f64; 3]>) {
-        if value.is_none() && self.tail_ptr().is_null() {
+        if value.is_none() && self.owned_ptr().is_null() {
             return;
         }
         self.ensure_tail().displacement = value;
         self.shrink_tail();
     }
     pub fn set_spread(&mut self, value: Option<[f64; 3]>) {
-        if value.is_none() && self.tail_ptr().is_null() {
+        if value.is_none() && self.owned_ptr().is_null() {
             return;
         }
         self.ensure_tail().spread = value;
@@ -2978,9 +2956,25 @@ pub(crate) fn observe_persistent_ids(
     frame: &ConFrame,
 ) -> Result<(), ParseError> {
     let flag = frame.header.metadata.ids_persistent_flag()?;
+    if !flag {
+        return match state {
+            None => {
+                *state = Some(PersistentIds {
+                    first_flag: false,
+                    first_ids: Vec::new(),
+                    any_true: false,
+                });
+                Ok(())
+            }
+            Some(seen) if seen.any_true => Err(ParseError::ValidationError(
+                "ids_persistent requires the same ids in every frame".into(),
+            )),
+            Some(_) => Ok(()),
+        };
+    }
     let mut ids: Vec<u64> = frame.atom_data.iter().map(|atom| atom.atom_id).collect();
     ids.sort_unstable();
-    if flag && ids.windows(2).any(|pair| pair[0] == pair[1]) {
+    if ids.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err(ParseError::ValidationError(
             "ids_persistent requires each id once in the frame".into(),
         ));
@@ -2988,15 +2982,15 @@ pub(crate) fn observe_persistent_ids(
     match state {
         None => {
             *state = Some(PersistentIds {
-                first_flag: flag,
-                first_ids: if flag { ids } else { Vec::new() },
-                any_true: flag,
+                first_flag: true,
+                first_ids: ids,
+                any_true: true,
             });
             Ok(())
         }
         Some(seen) => {
-            seen.any_true |= flag;
-            if seen.any_true && (!flag || !seen.first_flag || seen.first_ids != ids) {
+            seen.any_true = true;
+            if !seen.first_flag || seen.first_ids != ids {
                 Err(ParseError::ValidationError(
                     "ids_persistent requires the same ids in every frame".into(),
                 ))
@@ -3104,7 +3098,7 @@ pub struct ConFrame {
     /// Arena for velocity and force column tails. Empty on a coordinate-only
     /// frame, so those atoms stay the same size as a file with no sections.
     #[doc(hidden)]
-    pub column_tails: Vec<HeapTail>,
+    pub column_tails: Vec<ColumnTail>,
     /// Primary positions `(N, 3)`, type-grouped order (f32 or f64 storage).
     pub positions: crate::storage_dtype::FloatArray2,
     /// Velocities `(N, 3)` when present; else `(0, 3)`.
@@ -3399,8 +3393,10 @@ impl ConFrame {
     /// Null every velocity (or force) slot, keeping the other one.
     fn clear_slots(&mut self, force: bool) {
         for tail in &mut self.column_tails {
-            if let HeapTail::Column { vel, force: frc } = tail {
-                *(if force { frc } else { vel }) = std::ptr::null_mut();
+            if force {
+                tail.force = std::ptr::null_mut();
+            } else {
+                tail.vel = std::ptr::null_mut();
             }
         }
     }
@@ -3417,14 +3413,7 @@ impl ConFrame {
             }
             return;
         };
-        self.point_column(
-            |tail, slot| {
-                if let HeapTail::Column { vel, .. } = tail {
-                    *vel = slot;
-                }
-            },
-            ptr,
-        );
+        self.point_column(false, ptr);
     }
 
     fn bind_force_slots(&mut self) {
@@ -3439,34 +3428,42 @@ impl ConFrame {
             }
             return;
         };
-        self.point_column(
-            |tail, slot| {
-                if let HeapTail::Column { force, .. } = tail {
-                    *force = slot;
-                }
-            },
-            ptr,
-        );
+        self.point_column(true, ptr);
     }
 
-    fn point_column(&mut self, set: impl Fn(&mut HeapTail, *mut f64), base: *mut f64) {
+    fn point_column(&mut self, force: bool, base: *mut f64) {
         let n = self.atom_data.len();
         if self.column_tails.len() != n {
             self.column_tails.clear();
-            self.column_tails.resize(
-                n,
-                HeapTail::Column {
-                    vel: std::ptr::null_mut(),
-                    force: std::ptr::null_mut(),
-                },
-            );
+            self.column_tails.reserve_exact(n);
             let tails = self.column_tails.as_mut_ptr();
             for (i, atom) in self.atom_data.iter_mut().enumerate() {
-                atom.bind_external_tail(unsafe { tails.add(i) });
+                let slot = unsafe { tails.add(i) };
+                let row = unsafe { base.add(i * 3) };
+                let entry = if force {
+                    ColumnTail {
+                        vel: std::ptr::null_mut(),
+                        force: row,
+                    }
+                } else {
+                    ColumnTail {
+                        vel: row,
+                        force: std::ptr::null_mut(),
+                    }
+                };
+                unsafe { slot.write(entry) };
+                atom.bind_external_tail(slot);
             }
+            unsafe { self.column_tails.set_len(n) };
+            return;
         }
         for (i, tail) in self.column_tails.iter_mut().enumerate() {
-            set(tail, unsafe { base.add(i * 3) });
+            let row = unsafe { base.add(i * 3) };
+            if force {
+                tail.force = row;
+            } else {
+                tail.vel = row;
+            }
         }
     }
 
@@ -3483,9 +3480,9 @@ impl ConFrame {
     /// Whether any atom slot addresses the force column, or the velocity
     /// column when `force` is false.
     fn slots_address(&self, force: bool) -> bool {
-        self.column_tails.iter().any(|tail| match tail {
-            HeapTail::Column { vel, force: frc } => !(if force { *frc } else { *vel }).is_null(),
-            _ => false,
+        self.column_tails.iter().any(|tail| {
+            let slot = if force { tail.force } else { tail.vel };
+            !slot.is_null()
         })
     }
 
@@ -3538,11 +3535,13 @@ impl ConFrame {
             // because the other handle still holds it.
             let base = array.as_mut_ptr();
             for (i, tail) in self.column_tails.iter_mut().enumerate() {
-                if let HeapTail::Column { vel, force: frc } = tail {
-                    let slot = if force { frc } else { vel };
-                    if !slot.is_null() {
-                        *slot = unsafe { base.add(i * 3) };
-                    }
+                let slot = if force {
+                    &mut tail.force
+                } else {
+                    &mut tail.vel
+                };
+                if !slot.is_null() {
+                    *slot = unsafe { base.add(i * 3) };
                 }
             }
         }
@@ -3577,7 +3576,7 @@ impl ConFrame {
         }
         clear_uniform_symbol_drop(&self.atom_data);
         self.column_tails = vec![
-            HeapTail::Column {
+            ColumnTail {
                 vel: std::ptr::null_mut(),
                 force: std::ptr::null_mut(),
             };
@@ -3602,7 +3601,7 @@ impl ConFrame {
             };
             let slot = unsafe { tails.add(i) };
             unsafe {
-                *slot = HeapTail::Column {
+                *slot = ColumnTail {
                     vel: at(vel, has_vel),
                     force: at(force, has_force),
                 };
@@ -3669,11 +3668,31 @@ impl ConFrame {
         if n == 0 || self.header.sections.is_empty() {
             return;
         }
+        let vel_live = self.velocity_column_live();
+        let force_live = self.force_column_live();
+        let needs_work = self
+            .header
+            .sections
+            .iter()
+            .any(|section| match section.as_str() {
+                SECTION_VELOCITIES => !vel_live,
+                SECTION_FORCES => !force_live,
+                SECTION_ENERGIES
+                | SECTION_CHARGES
+                | SECTION_SPINS
+                | SECTION_MAGMOMS
+                | SECTION_DISPLACEMENTS
+                | SECTION_SPREADS => true,
+                _ => false,
+            });
+        if !needs_work {
+            return;
+        }
         let dt = self.header.metadata.dtypes();
         let sections = self.header.sections.clone();
         let declared = |name: &str| sections.iter().any(|section| section == name);
-        let pack_velocities = declared(SECTION_VELOCITIES) && !self.velocity_column_live();
-        let pack_forces = declared(SECTION_FORCES) && !self.force_column_live();
+        let pack_velocities = declared(SECTION_VELOCITIES) && !vel_live;
+        let pack_forces = declared(SECTION_FORCES) && !force_live;
         // A column that is packed again replaces the block other atoms'
         // slots may still address.
         let bound = if (pack_velocities && self.slots_address(false))
@@ -7615,6 +7634,33 @@ mod tests {
         let _shared_vel = reordered.velocities.clone();
         reordered.unshare_slot_columns();
         assert!(reordered.atom_data[0].velocity().is_some());
+    }
+
+    #[test]
+    fn column_tail_layout_fits_malloc_alignment() {
+        assert_eq!(std::mem::size_of::<ColumnTail>(), 16);
+        assert_eq!(std::mem::align_of::<ColumnTail>(), 16);
+        assert_eq!(std::mem::align_of::<HeapTail>(), 16);
+        assert_eq!(std::mem::size_of::<AtomDatum>(), 32);
+    }
+
+    #[test]
+    fn clearing_absent_section_on_column_bound_atom_keeps_slot() {
+        let text = std::fs::read_to_string("resources/test/tiny_cuh2_vel_forces.con").unwrap();
+        let mut frame = crate::iterators::ConFrameIterator::new(&text)
+            .next()
+            .unwrap()
+            .unwrap();
+        let original_vel = frame.atom_data[0].velocity();
+        assert!(frame.atom_data[0].is_external());
+        frame.atom_data[0].set_energy(None);
+        frame.atom_data[0].set_charge(None);
+        frame.atom_data[0].set_spin(None);
+        frame.atom_data[0].set_magmom(None);
+        frame.atom_data[0].set_displacement(None);
+        frame.atom_data[0].set_spread(None);
+        assert!(frame.atom_data[0].is_external());
+        assert_eq!(frame.atom_data[0].velocity(), original_vel);
     }
 
     #[test]

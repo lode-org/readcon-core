@@ -4703,8 +4703,9 @@ pub fn parse_velocity_section<'a>(
     reject_velocities_without_time(header)?;
 
     let n = atom_data.len();
+    let target_len = n.saturating_mul(3);
     column.clear();
-    column.resize(n.saturating_mul(3), 0.0);
+    column.reserve_exact(target_len);
     let mut atom_idx: usize = 0;
     for (type_idx, &num_atoms) in header.natms_per_type.iter().enumerate() {
         // Symbol line. A symbol mismatch is this line (CON-validate.4).
@@ -4755,13 +4756,13 @@ pub fn parse_velocity_section<'a>(
                 validate_section_atom_identity("velocities", atom_idx, fixed, atom_id, atom_data)?;
             }
             if atom_idx < n {
-                let base = atom_idx * 3;
-                column[base] = vals[0];
-                column[base + 1] = vals[1];
-                column[base + 2] = vals[2];
+                column.extend_from_slice(&vals);
             }
             atom_idx += 1;
         }
+    }
+    if column.len() < target_len {
+        column.resize(target_len, 0.0);
     }
 
     Ok(true)
@@ -4786,8 +4787,9 @@ pub fn parse_force_section<'a>(
     }
 
     let n = atom_data.len();
+    let target_len = n.saturating_mul(3);
     column.clear();
-    column.resize(n.saturating_mul(3), 0.0);
+    column.reserve_exact(target_len);
     let mut atom_idx: usize = 0;
     for (type_idx, &num_atoms) in header.natms_per_type.iter().enumerate() {
         let symbol = lines
@@ -4823,13 +4825,13 @@ pub fn parse_force_section<'a>(
                 validate_section_atom_identity("forces", atom_idx, fixed, atom_id, atom_data)?;
             }
             if atom_idx < n {
-                let base = atom_idx * 3;
-                column[base] = vals[0];
-                column[base + 1] = vals[1];
-                column[base + 2] = vals[2];
+                column.extend_from_slice(&vals);
             }
             atom_idx += 1;
         }
+    }
+    if column.len() < target_len {
+        column.resize(target_len, 0.0);
     }
 
     Ok(true)
