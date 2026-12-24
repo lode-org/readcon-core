@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
 from version_sot import (
@@ -35,6 +37,81 @@ def test_prerelease_suffix_survives_the_heading_check():
 def test_version_stamp_does_not_retarget_the_wrap():
     outs = [path for path, _src in generated_targets()]
     assert "packaging/wrapdb/readcon-core.wrap" not in outs
+
+
+def _git_out(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+
+
+@pytest.mark.parametrize("changelog_d", ["tracked", "absent"])
+def test_release_prep_stages_the_whole_bump(tmp_path: Path, changelog_d: str):
+    # Towncrier removes each fragment, so changelog.d can leave the index.
+    # A git add pathspec that matches nothing makes git add stage nothing.
+    text = (ROOT / "scripts" / "release-prep.sh").read_text(encoding="utf-8")
+    staging = re.search(
+        r'(?ms)^echo "==> stage release files"$.*?(?=^echo "Ready\.)', text
+    )
+    assert staging is not None
+    repo = tmp_path / "repo"
+    subprocess.run(
+        ["git", "clone", "--quiet", "--depth", "1", f"file://{ROOT}", str(repo)],
+        check=True,
+        capture_output=True,
+    )
+    folder = repo / "changelog.d"
+    _git_out(repo, "rm", "-r", "--quiet", "--ignore-unmatch", "changelog.d")
+    folder.mkdir(exist_ok=True)
+    fragment = folder / "+staging.misc.md"
+    fragment.write_text("A fragment that the bump releases.\n", encoding="utf-8")
+    if changelog_d == "tracked":
+        (folder / ".gitkeep").write_text("", encoding="utf-8")
+    _git_out(repo, "add", "changelog.d")
+    _git_out(
+        repo,
+        "-c",
+        "user.name=release-prep test",
+        "-c",
+        "user.email=release-prep@example.invalid",
+        "commit",
+        "--quiet",
+        "--no-verify",
+        "--no-gpg-sign",
+        "-m",
+        "changelog.d fixture",
+    )
+    old = (repo / "VERSION").read_text(encoding="utf-8").strip()
+    major, minor, patch = old.split(".")
+    new = f"{major}.{minor}.{int(patch) + 1}"
+    bump = subprocess.run(
+        ["bash", "scripts/bump-version.sh", new],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bump.returncode == 0, bump.stderr + bump.stdout
+    expected = ["changelog.d/.gitkeep"] if changelog_d == "tracked" else []
+    assert _git_out(repo, "ls-files", "changelog.d").split() == expected
+
+    staged_run = subprocess.run(
+        ["bash", "-c", "set -euo pipefail\n" + staging.group(0)],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert staged_run.returncode == 0, staged_run.stderr + staged_run.stdout
+
+    assert _git_out(repo, "diff", "--name-only") == ""
+    staged = _git_out(repo, "diff", "--cached", "--name-only").split()
+    for rel in ("VERSION", "README.md", "CHANGELOG.md", "changelog.d/+staging.misc.md"):
+        assert rel in staged
+    assert _git_out(repo, "ls-files", "changelog.d").split() == expected
 
 
 def test_accept_version_rejects_an_archive_suffix():
