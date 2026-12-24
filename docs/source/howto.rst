@@ -1018,12 +1018,9 @@ Building frames from data
     readcon::ConFrameBuilder builder(
         {10.0, 10.0, 10.0}, {90.0, 90.0, 90.0});
     builder.add_atom("Cu", 0.0, 0.0, 0.0, false, 1, 63.546);
-    builder.add_atom_with_velocity_and_forces(
-        "Cu", 2.55, 2.55, 0.0,
-        {true, false, true},
-        2, 63.546,
-        0.1, 0.2, 0.3,
-        -0.1, -0.2, -0.3);
+    builder.add_atom("Cu", 2.55, 2.55, 0.0, {true, false, true}, 2, 63.546,
+                     {{0.1, 0.2, 0.3}},      // velocity
+                     {{-0.1, -0.2, -0.3}});  // force
     auto frame = builder.build();
 
 Reading a single frame

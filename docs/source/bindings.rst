@@ -851,12 +851,9 @@ Builder metadata helpers:
     builder.set_scalar_metadata("convergence", 1.0e-3);
     builder.set_string_metadata("generator", "eon");
     builder.set_metadata_json(R"({"custom_key":"custom_value"})");
-    builder.add_atom_with_velocity_and_forces(
-        "Cu", 0.0, 0.0, 0.0,
-        {true, false, true},
-        0, 63.546,
-        0.1, 0.2, 0.3,
-        -0.1, -0.2, -0.3);
+    builder.add_atom("Cu", 0.0, 0.0, 0.0, {true, false, true}, 0, 63.546,
+                     {{0.1, 0.2, 0.3}},      // velocity
+                     {{-0.1, -0.2, -0.3}});  // force
 
 Build system integration
 ~~~~~~~~~~~~~~~~~~~~~~~~
