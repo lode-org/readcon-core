@@ -15,7 +15,7 @@ Development setup
 Prerequisites
 ~~~~~~~~~~~~~
 
-- Rust >= 1.88 (edition 2024)
+- Rust >= 1.91.1 (edition 2024)
 
 - `pixi <https://pixi.sh>`_ for environment management
 
@@ -180,7 +180,7 @@ another 5--15% on parser hot paths by feeding the optimiser a real
 profile from the Criterion benchmarks. It is opt-in because the build
 takes 2--3x longer.
 
-Three-step workflow (Linux, ``rustc`` 1.88+):
+Three-step workflow (Linux, ``rustc`` 1.91.1+):
 
 .. code:: shell
 
@@ -260,7 +260,7 @@ Two-workflow pattern for safe PR comments:
    (no ``--quick``). Memory peaks are ``ray_*`` benchmarks
    (``asv_bench_memray``). Tool versions are pinned in
    ``benchmarks/workflow/requirements.txt`` and ``asv.conf.json``.
-   ``ci_benchmark.yml`` also pins rustc 1.88.0, Actions commits, uv 0.13.6,
+   ``ci_benchmark.yml`` also pins rustc 1.91.1, Actions commits, uv 0.13.6,
    Python 3.12.16, and exact cmake/gcc/g++ packages.
    The job writes ``results/comparison.txt`` and
    ``results/row-bounds.txt`` (benchmark, within upper, between upper, upper).

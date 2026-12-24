@@ -156,7 +156,7 @@ sample is in `results.csv`.
 Install the matching Rust toolchain and Python dependencies, then run:
 
 ```console
-rustup toolchain install 1.88.0
+rustup toolchain install 1.91.1
 python3 -m venv .bench-venv
 .bench-venv/bin/pip install -r bench/ecosystem/requirements.txt
 ./bench/ecosystem/run.sh

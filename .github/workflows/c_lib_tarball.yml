@@ -86,7 +86,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@fb7dfc7c8b9dca345b1e79d24cccb47b5bbd5de6 # 1.91.1
         with:
           targets: ${{ matrix.target }}
 
@@ -169,7 +169,7 @@ jobs:
               export PATH="/io/src/.ci-cargo/bin:$PATH"
               if ! command -v rustc >/dev/null 2>&1; then
                 curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
-                  | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+                  | sh -s -- -y --profile minimal --default-toolchain 1.91.1 --no-modify-path
                 export PATH="/io/src/.ci-cargo/bin:$PATH"
               fi
               feat_args=()

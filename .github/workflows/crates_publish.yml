@@ -27,7 +27,7 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@fb7dfc7c8b9dca345b1e79d24cccb47b5bbd5de6 # 1.91.1
 
       - name: Resolve crate version
         id: check

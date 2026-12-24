@@ -69,8 +69,8 @@ jobs:
         shell: bash
         run: brew install gnu-tar
 
-      # cargo package reorders package.metadata. Rust 1.100 does not match
-      # the 1.88.0 pin recorded for v0.23.0. Keep the packager on 1.88.0.
+      # cargo package reorders package.metadata. Rust 1.91.1 and 1.100 do not
+      # match the 1.88.0 pin recorded for v0.23.0. Keep the packager on 1.88.0.
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@5445741acf05630efa19e221cc588ebe0842b13d # 1.88.0
 

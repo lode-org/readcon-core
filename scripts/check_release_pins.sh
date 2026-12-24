@@ -67,10 +67,15 @@ if grep -nE 'cargo-dist-installer.sh' "$ROOT/docs/orgmode/contributing.org" \
 else
   ok "docs do not teach cargo-dist-installer.sh"
 fi
-if grep -q -- '--default-toolchain 1.88' "$WF"; then
-  ok "rustup-init pins default toolchain 1.88"
+if grep -q -- '--default-toolchain 1.91.1' "$WF"; then
+  ok "rustup-init pins default toolchain 1.91.1"
 else
-  die "rustup-init does not pin --default-toolchain 1.88"
+  die "rustup-init does not pin --default-toolchain 1.91.1"
+fi
+if grep -q -- 'rustup default 1.91.1' "$WF"; then
+  ok "hosted runners pin default toolchain 1.91.1"
+else
+  die "hosted runners do not pin rustup default 1.91.1"
 fi
 
 if [[ "$fail" -ne 0 ]]; then

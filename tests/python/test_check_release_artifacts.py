@@ -15,7 +15,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "check_release_artifacts.py"
-TOOLCHAIN = Path("/usr/local/rustup/toolchains/1.88.0-x86_64-unknown-linux-gnu/bin")
+TOOLCHAIN = Path("/usr/local/rustup/toolchains/1.91.1-x86_64-unknown-linux-gnu/bin")
+# scripts/package-cxx.sh packages with cargo 1.88.0, and a PATH toolchain
+# overrides its RUSTUP_TOOLCHAIN.
+PACKAGER_TOOLCHAIN = Path("/usr/local/rustup/toolchains/1.88.0-x86_64-unknown-linux-gnu/bin")
 _WINDOWS_TARGET = "x86_64-pc-windows-msvc"
 
 
@@ -416,8 +419,8 @@ class ReleaseArtifactGuard(unittest.TestCase):
             for path in (slim, vendor, dist):
                 path.mkdir(parents=True)
             env = os.environ.copy()
-            if TOOLCHAIN.is_dir():
-                env["PATH"] = f"{TOOLCHAIN}{os.pathsep}{env.get('PATH', '')}"
+            if PACKAGER_TOOLCHAIN.is_dir():
+                env["PATH"] = f"{PACKAGER_TOOLCHAIN}{os.pathsep}{env.get('PATH', '')}"
             for args, dest in (
                 (["bash", "scripts/package-cxx.sh", str(slim)], slim),
                 (["bash", "scripts/package-cxx.sh", str(vendor), "--vendor"], vendor),

@@ -11,7 +11,7 @@ if [[ ! -x "$PYTHON" ]]; then
 fi
 export VIRTUAL_ENV="${VIRTUAL_ENV:-$(cd "$(dirname "$PYTHON")/.." && pwd)}"
 
-export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.88.0}"
+export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.91.1}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 export CC="${CC:-gcc-13}"
 export CXX="${CXX:-g++-13}"

@@ -4,7 +4,7 @@ name = "readcon-core"
 version = "0.27.3"
 # [[[end]]]
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.91.1"
 description = "An oxidized single and multiple CON file reader and writer with FFI bindings for ergonomic C/C++ usage. Implements CON spec v4."
 repository = "https://github.com/lode-org/readcon-core"
 homepage = "https://lode-org.github.io/readcon-core/"

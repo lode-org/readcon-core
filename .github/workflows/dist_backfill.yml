@@ -116,8 +116,15 @@ jobs:
             "https://static.rust-lang.org/rustup/archive/1.28.2/${triple}/rustup-init"
           echo "${sha}  rustup-init" | sha256sum -c -
           chmod +x rustup-init
-          ./rustup-init -y --no-modify-path --default-toolchain 1.88.0
+          ./rustup-init -y --no-modify-path --default-toolchain 1.91.1
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      # Without a container a hosted runner builds with the Rust of its image.
+      - name: Pin Rust 1.91.1 on a hosted runner
+        if: ${{ !matrix.container }}
+        shell: bash
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal --no-self-update
+          rustup default 1.91.1
       - name: Install dist
         shell: bash
         run: bash scripts/install-cargo-dist-ci.sh

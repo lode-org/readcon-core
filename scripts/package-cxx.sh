@@ -62,7 +62,8 @@ fi
 # cargo package rewrites [package.metadata] in an order that changed
 # after Rust 1.88. That rewrite is inside the cxx archive, so the digest
 # follows the cargo that packaged it. The v0.23.0 pin was recorded with
-# 1.88.0. Stay on that toolchain.
+# 1.88.0. Stay on that toolchain. The crate needs rustc 1.91.1, and
+# cargo package --no-verify below does not compile it.
 export RUSTUP_TOOLCHAIN=1.88.0
 
 # Git Bash `pwd` is /d/a/... . Windows pathlib turns that into \d\a\... and

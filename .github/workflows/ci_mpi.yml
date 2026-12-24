@@ -46,7 +46,7 @@ jobs:
       UCX_SOCKADDR_TLS_PRIORITY: tcp
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@fb7dfc7c8b9dca345b1e79d24cccb47b5bbd5de6 # 1.91.1
       - name: Install MPI and libclang
         run: |
           sudo apt-get update

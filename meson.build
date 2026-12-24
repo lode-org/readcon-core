@@ -37,8 +37,8 @@ if _rv.returncode() != 0
     error('unsupported architecture')
 endif
 _rv_bits = _rv.stdout().strip().split()
-if _rv_bits.length() < 2 or not _rv_bits[1].version_compare('>= 1.88.0')
-    error('readcon-core requires rustc >= 1.88.0')
+if _rv_bits.length() < 2 or not _rv_bits[1].version_compare('>= 1.91.1')
+    error('readcon-core requires rustc >= 1.91.1')
 endif
 
 # Ninja rejects a newline in a rule, so the compiler argv is a build-dir

@@ -195,6 +195,7 @@ jobs:
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.target }}
+          rust-toolchain: 1.91.1
           args: --release --out dist --features ${{ matrix.features }} --find-interpreter
           manylinux: auto
           docker-options: >-
@@ -213,6 +214,7 @@ jobs:
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.target }}
+          rust-toolchain: 1.91.1
           args: --release --out dist --features ${{ matrix.features }} --find-interpreter
           manylinux: auto
           docker-options: >-
@@ -230,6 +232,7 @@ jobs:
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.target }}
+          rust-toolchain: 1.91.1
           container: quay.io/pypa/manylinux_2_28_${{ matrix.target }}:2025.10.10-1
           manylinux: '2_28'
           args: --release --out dist --features ${{ matrix.features }} -i /opt/python/cp313-cp313t/bin/python

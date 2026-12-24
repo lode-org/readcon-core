@@ -7,7 +7,8 @@
 # Those SHAs run on Node 24. The previous v4 pins ran on Node 20, which
 # GitHub removed on 2026-09-23. Also re-applied: scripts/install-cargo-dist-ci.sh
 # (sha256-pinned dist 0.28.0) on every install-dist step, sha256-checked
-# rustup-init 1.28.2 with toolchain 1.88.0 when matrix.container is set, and
+# rustup-init 1.28.2 with toolchain 1.91.1 when matrix.container is set,
+# rustup default 1.91.1 on a hosted runner, and
 # actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 (v6.3.0) with
 # Python 3.12 before the host artifact check. ubuntu-22.04's python3 is 3.10
 # and has no tomllib. `dist-workspace.toml` sets `allow-dirty = ["ci"]`, so
@@ -146,8 +147,15 @@ jobs:
             "https://static.rust-lang.org/rustup/archive/1.28.2/${triple}/rustup-init"
           echo "${sha}  rustup-init" | sha256sum -c -
           chmod +x rustup-init
-          ./rustup-init -y --no-modify-path --default-toolchain 1.88.0
+          ./rustup-init -y --no-modify-path --default-toolchain 1.91.1
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      # Without a container a hosted runner builds with the Rust of its image.
+      - name: Pin Rust 1.91.1 on a hosted runner
+        if: ${{ !matrix.container }}
+        shell: bash
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal --no-self-update
+          rustup default 1.91.1
       - name: Install dist
         shell: bash
         run: bash scripts/install-cargo-dist-ci.sh
