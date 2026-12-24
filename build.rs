@@ -288,6 +288,30 @@ fn compile_chemfiles_atom_view() {
         }
         chemfiles_link::AbiChoice::Fatal => unreachable!("fatal ABI selection panics first"),
     }
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+        && env::var_os("CARGO_FEATURE_CHEMFILES_FROM_SOURCES").is_none()
+    {
+        // LLD 19 and later leave legacy .ctors uncalled.
+        // crtbeginR.o and crtendR.o bracket .ctors so src/chemfiles_ctors.c can run it.
+        println!("cargo:rerun-if-changed=src/chemfiles_ctors.c");
+        let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("chemfiles_ctors");
+        for name in ["crtbeginR", "crtendR"] {
+            let dir = out.join(name);
+            fs::create_dir_all(&dir).expect("chemfiles_ctors dir");
+            let mut obj = cc::Build::new();
+            obj.file("src/chemfiles_ctors.c")
+                .out_dir(&dir)
+                .flag_if_supported("-fvisibility=hidden")
+                .warnings(false)
+                .cargo_metadata(false);
+            if name == "crtendR" {
+                obj.define("RC_CTORS_END", None);
+            }
+            let staged = out.join(format!("{name}.o"));
+            fs::copy(&obj.compile_intermediates()[0], &staged).expect("stage chemfiles ctors");
+            build.object(staged);
+        }
+    }
     build.compile("readcon_chemfiles_atom_view");
 }
 

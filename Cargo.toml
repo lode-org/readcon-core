@@ -133,12 +133,12 @@ metatensor = ["dep:metatensor", "dep:metatensor-sys"]
 # always exist; without this feature they return FeatureDisabled stubs.
 # Enable with `--features chemfiles` (official prebuilt libchemfiles).
 # Python extra: MATURIN_PEP517_ARGS=--features python,chemfiles
-# Linux rust-lld (LLD >= 19) does not run .ctors in that archive, so the
-# first chfl_frame() SIGFPEs. Linux wheels/CI use chemfiles-from-sources,
-# which compiles chemfiles so constructors land in .init_array.
+# That Linux archive keeps its C++ constructors in .ctors, which LLD does not
+# run. src/chemfiles_ctors.c runs them from .init_array in every LLD link.
+# Linux wheels/CI use chemfiles-from-sources, which needs no script.
 # macOS and Windows wheels use the prebuilt (vendored zlib does not
 # compile on the current MacOSX SDK; Windows from-source is the same
-# CMake/zlib fight). rust-lld .ctors is Linux-only.
+# CMake/zlib fight).
 chemfiles = ["dep:chemfiles", "dep:chemfiles-sys", "dep:cc"]
 chemfiles-from-sources = [
   "chemfiles",

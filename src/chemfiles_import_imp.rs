@@ -20,6 +20,19 @@ use super::{ChemfilesReadOpts, chemfiles_internal_units_json};
 use crate::storage_dtype::FloatArray2;
 use crate::types::{AtomDatum, Bond, ConFrame, FrameHeader, FrameMeta, PreboxHeader, meta};
 
+// LLD 19 and later leave legacy .ctors uncalled.
+// src/chemfiles_ctors.c runs those constructors from .init_array.
+// This reference keeps that object in every link that uses chemfiles.
+#[cfg(all(target_os = "linux", not(feature = "chemfiles-from-sources")))]
+mod ctors {
+    unsafe extern "C" {
+        fn rc_chemfiles_run_ctors();
+    }
+
+    #[used]
+    static RUN_CTORS: unsafe extern "C" fn() = rc_chemfiles_run_ctors;
+}
+
 /// Map chemfiles bond order to optional integer stored in CON `bonds` metadata.
 fn bond_order_to_i32(order: BondOrder) -> Option<i32> {
     match order {

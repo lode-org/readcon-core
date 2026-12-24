@@ -95,6 +95,8 @@ jobs:
           c++ --version
       - name: Plain cargo chemfiles build
         run: env -u CXX -u CC -u LIBRARY_PATH -u RUSTFLAGS -u CMAKE_TOOLCHAIN_FILE cargo build --locked --features chemfiles
+      - name: Prebuilt chemfiles frame tests
+        run: env -u CXX -u CC -u LIBRARY_PATH -u RUSTFLAGS -u CMAKE_TOOLCHAIN_FILE cargo test --locked --features chemfiles --lib --test chemfiles_ctors chemfiles
 
   # ccache on PATH makes meson prefix the compiler. That prefix is not a
   # linker; the job also builds with CC=gcc and CC=clang.
