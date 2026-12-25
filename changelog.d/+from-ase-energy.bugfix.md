@@ -1,0 +1,1 @@
+`ConFrame.from_ase` stores the energy of the attached calculator. It used to drop it without a warning. The forces are stored as the calculator returns them: an atom held by a constraint used to get a force of 0. A calculation that fails now gives a `RuntimeWarning`.
