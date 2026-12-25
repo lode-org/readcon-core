@@ -261,7 +261,7 @@ Two-workflow pattern for safe PR comments:
    (``asv_bench_memray``). Tool versions are pinned in
    ``benchmarks/workflow/requirements.txt`` and ``asv.conf.json``.
    ``ci_benchmark.yml`` also pins rustc 1.88.0, Actions commits, uv 0.13.6,
-   Python 3.12.16, and exact cmake/gcc/g++ packages.
+   Python 3.12.16, the cmake package, and gcc and g++ 11.4.0.
    The job writes ``results/comparison.txt`` and
    ``results/row-bounds.txt`` (benchmark, within upper, between upper, upper).
 
