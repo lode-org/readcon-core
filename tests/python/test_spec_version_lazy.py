@@ -170,3 +170,15 @@ def test_a_version_set_on_a_read_result_is_written(tmp_path, writer, read, chose
     if writer != "one frame":
         kept = readcon.read_con_string(text)[1].spec_version
         assert kept == readcon.read_con_string(read)[0].spec_version
+
+
+def test_a_string_of_some_frames_warns_about_those_alone():
+    frames = readcon.read_con_string(MAJOR4 + MAJOR4)
+    frames[0].spec_version = 2
+    for source in (frames, list(frames)):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            readcon.write_con_string(source, start=1)
+            readcon.write_con_string(source, stop=0)
+        with pytest.warns(UserWarning, match="written as version 4"):
+            readcon.write_con_string(source, stop=1)
