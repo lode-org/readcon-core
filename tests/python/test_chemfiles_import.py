@@ -289,3 +289,65 @@ def test_type_numbers_without_an_element_stay_and_warn(tmp_path: Path):
         warnings.simplefilter("error", UserWarning)
         (frame,) = readcon.read_chemfiles(dump, topology=str(topology))
     assert [atom.symbol for atom in frame.atoms] == ["O", "H"]
+
+
+@pytest.mark.parametrize("columns", ["id element x y z", "id type element x y z"])
+def test_an_element_without_a_mass_column_gets_its_standard_mass(
+    tmp_path: Path, columns: str
+):
+    elements = ["O", "H", "H"]
+    typed = "type" in columns
+    rows = [
+        f"{i + 1} {f'{i + 1} ' if typed else ''}{element} {i} 5 5"
+        for i, element in enumerate(elements)
+    ]
+    dump = _lammps_dump(tmp_path / "water.lammpstrj", columns, rows)
+    for frame in (readcon.read_chemfiles(dump)[0], readcon.read_chemfiles_first(dump)):
+        assert [(atom.symbol, atom.mass) for atom in frame.atoms] == [
+            ("O", 15.999),
+            ("H", 1.008),
+            ("H", 1.008),
+        ]
+
+
+def test_a_mass_of_one_in_the_file_is_kept(tmp_path: Path):
+    dump = _lammps_dump(
+        tmp_path / "one.lammpstrj",
+        "id type element mass x y z",
+        ["1 1 O 1.0 5 5 5", "2 2 H 1.0 6 6 5"],
+    )
+    (frame,) = readcon.read_chemfiles(dump)
+    assert [(atom.symbol, atom.mass) for atom in frame.atoms] == [
+        ("O", 1.0),
+        ("H", 1.0),
+    ]
+
+
+def test_types_without_an_element_keep_the_mass_one(tmp_path: Path):
+    dump = _lammps_dump(
+        tmp_path / "typed.lammpstrj", "id type x y z", ["1 8 5 5 5", "2 1 6 6 5"]
+    )
+    with pytest.warns(UserWarning, match="no element"):
+        (frame,) = readcon.read_chemfiles(dump)
+    assert [(atom.symbol, atom.mass) for atom in frame.atoms] == [
+        ("8", 1.0),
+        ("1", 1.0),
+    ]
+
+
+@pytest.mark.parametrize("mass", [None, 1.0])
+@pytest.mark.parametrize("elements", ["O", "HO"])
+def test_a_wide_frame_gets_the_same_masses_at_every_thread_count(
+    tmp_path: Path, elements: str, mass: float | None
+):
+    column = "" if mass is None else f"{mass} "
+    rows = [
+        f"{i + 1} {elements[i % len(elements)]} {column}1 1 1" for i in range(70_000)
+    ]
+    columns = "id element x y z" if mass is None else "id element mass x y z"
+    dump = _lammps_dump(tmp_path / "wide.lammpstrj", columns, rows)
+    standard = {"H": 1.008, "O": 15.999}
+    expected = {(e, standard[e] if mass is None else mass) for e in elements}
+    for threads in (1, 4):
+        (frame,) = readcon.read_chemfiles(dump, n_threads=threads)
+        assert {(atom.symbol, atom.mass) for atom in frame.atoms} == expected

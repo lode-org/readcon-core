@@ -799,11 +799,18 @@ fn intern_kind(kinds: &mut Vec<ImportedKind>, symbol: &[u8], mass: f64, canonica
     kinds.len() - 1
 }
 
+/// The mass chemfiles has for an element, or 1.0 when it knows none. A LAMMPS
+/// dump without a mass column leaves the atoms without one.
+fn standard_mass(symbol: &str) -> f64 {
+    let mass = chemfiles::Atom::new(symbol).mass();
+    if mass > 0.0 { mass } else { 1.0 }
+}
+
 /// Gives the atoms without a mass the mass of another atom of their symbol.
 ///
 /// An atom whose name is its type comes first, because chemfiles took its
-/// mass from the periodic table. With no mass for the symbol it is 1.0. The
-/// kinds keep the order in which their first atom occurs.
+/// mass from the periodic table. With no mass for the symbol it is
+/// [`standard_mass`]. The kinds keep the order in which their first atom occurs.
 fn fill_missing_masses(kinds: &mut Vec<ImportedKind>, sym_of: &mut [u32]) {
     while let Some(empty) = kinds.iter().position(|kind| kind.mass == 0.0) {
         let same = |kind: &ImportedKind| kind.mass > 0.0 && kind.symbol == kinds[empty].symbol;
@@ -812,7 +819,7 @@ fn fill_missing_masses(kinds: &mut Vec<ImportedKind>, sym_of: &mut [u32]) {
             .position(|kind| same(kind) && kind.canonical)
             .or_else(|| kinds.iter().position(same));
         let Some(source) = source else {
-            kinds[empty].mass = 1.0;
+            kinds[empty].mass = standard_mass(&kinds[empty].symbol);
             continue;
         };
         let (kept, gone) = (empty.min(source), empty.max(source));
@@ -864,7 +871,11 @@ fn parallel_uniform(
     if symbol_bytes.len() >= 15 {
         return Ok(None);
     }
-    let stored_mass = if mass > 0.0 { mass } else { 1.0 };
+    let stored_mass = if mass > 0.0 {
+        mass
+    } else {
+        standard_mass(std::str::from_utf8(symbol_bytes).unwrap_or("X"))
+    };
     let mut symbol_c = vec![0u8; symbol_bytes.len() + 1];
     symbol_c[..symbol_bytes.len()].copy_from_slice(symbol_bytes);
     let threads = super::chemfiles_scan_threads(n_threads).min(n.max(1));
@@ -1772,6 +1783,10 @@ mod tests {
         );
         assert_eq!(
             resolve(vec![kind(0.0, true)], vec![0, 0]),
+            (vec![1.008], vec![0, 0])
+        );
+        assert_eq!(
+            resolve(vec![kind(1.0, false), kind(0.0, true)], vec![0, 1]),
             (vec![1.0], vec![0, 0])
         );
     }
