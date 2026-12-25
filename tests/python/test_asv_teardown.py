@@ -34,6 +34,18 @@ def test_readcon_timing_teardown_deletes_the_file() -> None:
         assert not path.exists()
 
 
+def test_path_read_times_a_valid_file_and_deletes_it() -> None:
+    bench = _load("path_read", ROOT / "benchmarks" / "path_read.py")
+    case = bench.PathRead()
+    case.setup()
+    path = Path(case.path)
+    try:
+        case.time_read_con()
+    finally:
+        case.teardown()
+    assert not path.exists()
+
+
 def test_chemfiles_teardown_deletes_the_file() -> None:
     bench = _load("bench_readcon", ROOT / "benchmarks" / "bench_readcon.py")
     assert not hasattr(bench.TimeChemfilesXyz, "teardown_cache")
