@@ -293,8 +293,9 @@ class ConFrame {
     ConFrame subframe(const std::vector<size_t> &indices) const;
 
     /// Minimum-image displacement of each atom toward the same id in
-    /// `other`. The cell is this frame's. An open axis is not wrapped
-    /// through the full 3D inverse.
+    /// `other`. The cell is this frame's. Each row goes to the closest
+    /// periodic image, in a cell of any shape. The images are taken along
+    /// the periodic lattice vectors only.
     std::vector<std::array<double, 3>>
     minimum_image_displacements(const ConFrame &other, bool strict = true) const;
 
