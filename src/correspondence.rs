@@ -7,9 +7,10 @@
 //! matched pairs.
 //!
 //! The cell is [`FrameHeader::cell_matrix`] and [`FrameHeader::pbc_effective`].
-//! Lengths and angles are not rebuilt. Every periodic axis is wrapped in
-//! the span of those lattice vectors. An open axis is left out of that
-//! span, so a flat slab is not inverted through its short `c` vector.
+//! Lengths and angles are not rebuilt. The displacement goes to the closest
+//! image over the lattice of the periodic vectors, in a cell of any shape.
+//! An open axis is left out of that lattice, so a flat slab is not inverted
+//! through its short `c` vector.
 //!
 //! ```
 //! use readcon_core::types::ConFrameBuilder;
@@ -831,17 +832,24 @@ pub(crate) fn check_atom_id_consistency_refs(
 /// Minimum-image displacement of each reference atom toward the atom in
 /// `other` with the same `atom_id`.
 ///
-/// Row `i` is the wrapped `r_other - r_reference` for reference atom `i`.
-/// The cell and the periodic flags are the reference frame's
+/// Row `i` is `r_other - r_reference` for reference atom `i`, taken to the
+/// periodic image of the atom in `other` that is closest, in a cell of any
+/// shape. The cell and the periodic flags are the reference frame's
 /// [`FrameHeader::cell_matrix`] and [`FrameHeader::pbc_effective`].
+/// [`minimum_image_delta`] states the rule for one difference.
 pub fn minimum_image_displacements(
     reference: &ConFrame,
     other: &ConFrame,
     check: IdentityCheck,
 ) -> Result<Vec<[f64; 3]>, CorrespondenceError> {
     let perm = atom_id_permutation(reference, other, check)?;
-    let cell = reference.header.cell_matrix();
-    let pbc = reference.header.pbc_effective();
+    if perm.is_empty() {
+        return Ok(Vec::new());
+    }
+    let images = Images::new(
+        reference.header.cell_matrix(),
+        reference.header.pbc_effective(),
+    )?;
     let mut out = Vec::with_capacity(perm.len());
     for (i, &j) in perm.iter().enumerate() {
         let ra = position_of(reference, i)?;
@@ -861,7 +869,7 @@ pub fn minimum_image_displacements(
             });
         }
         let delta = [rb[0] - ra[0], rb[1] - ra[1], rb[2] - ra[2]];
-        out.push(minimum_image_delta(cell, pbc, delta)?);
+        out.push(images.shortest(delta)?);
     }
     Ok(out)
 }
@@ -870,19 +878,31 @@ fn finite3(v: [f64; 3]) -> bool {
     v.iter().all(|x| x.is_finite())
 }
 
-/// Wrap one cartesian delta into the reference cell.
+/// The shortest periodic image of one cartesian delta.
 ///
 /// `cell` is a [`FrameHeader::cell_matrix`]: each row is a lattice vector.
-/// With every axis periodic, fractional coordinates are `delta * cell^{-1}`
-/// (row vector on the left) and each axis subtracts the nearest integer.
-/// `f64::round` breaks a half-integer toward ±infinity, away from zero.
+/// The images are `delta` plus every integer combination of the rows that
+/// `pbc` marks periodic. The component normal to the periodic rows is left
+/// as it is.
 ///
-/// An open axis is not wrapped through that full inverse. One periodic
-/// vector is a rounding along it. Two periodic vectors are Gauss-reduced
-/// and the nine neighbours of the rounded image are searched. That result
-/// can differ from the per-axis fractional wrap three periodic axes still
-/// use, and it can be shorter. The component normal to the periodic
-/// vectors is left as it is.
+/// Rounding each fractional coordinate to the nearest integer finds that
+/// image only where the periodic rows are perpendicular. In any other cell,
+/// a hexagonal or a primitive cubic one included, a neighbouring image can
+/// be shorter, and in a strongly slanted cell the shortest one can be many
+/// cells away. The periodic rows are therefore reduced to short vectors of
+/// the same lattice before the search.
+///
+/// When two images have the same length, the rounded one is returned if it
+/// is one of them. `f64::round` breaks a half-integer away from zero.
+///
+/// Reducing the cell costs more than wrapping one delta.
+/// [`minimum_image_displacements`] reduces it once for all atoms.
+///
+/// # Errors
+///
+/// [`CorrespondenceError::NonFiniteDelta`] for a NaN or infinite component
+/// of `delta`, and [`CorrespondenceError::SingularCell`] when the periodic
+/// rows are not finite and linearly independent.
 pub fn minimum_image_delta(
     cell: [[f64; 3]; 3],
     pbc: [bool; 3],
@@ -891,33 +911,233 @@ pub fn minimum_image_delta(
     if !finite3(delta) {
         return Err(CorrespondenceError::NonFiniteDelta);
     }
-    let mut rows = [[0.0; 3]; 2];
-    let mut n = 0usize;
-    for axis in 0..3 {
-        if pbc[axis] {
-            if n < 2 {
-                rows[n] = cell[axis];
-            }
-            n += 1;
-        }
+    // One delta in the common cell needs no prepared lattice.
+    if pbc == [true; 3] && perpendicular(cell) {
+        return Ok(wrap_rounded(delta, &cell, &cell_inverse(cell)?));
     }
-    match n {
-        0 => Ok(delta),
-        1 => wrap_wire(delta, rows[0]),
-        2 => wrap_slab(delta, rows[0], rows[1]),
-        _ => wrap_full(cell, delta),
+    Images::new(cell, pbc)?.shortest(delta)
+}
+
+/// The periodic lattice of one cell, prepared for many deltas.
+enum Images {
+    Open,
+    Wire([f64; 3]),
+    Slab([f64; 3], [f64; 3]),
+    Full {
+        cell: [[f64; 3]; 3],
+        inverse: [[f64; 3]; 3],
+        /// `None` when the rows are perpendicular, where rounding is exact.
+        /// Boxed so that such a cell does not carry the unused space.
+        reduced: Option<Box<Superbasis>>,
+    },
+}
+
+impl Images {
+    fn new(cell: [[f64; 3]; 3], pbc: [bool; 3]) -> Result<Self, CorrespondenceError> {
+        let mut periodic = (0..3).filter(|&axis| pbc[axis]).map(|axis| cell[axis]);
+        Ok(match (periodic.next(), periodic.next(), periodic.next()) {
+            (None, ..) => Self::Open,
+            (Some(axis), None, _) => Self::Wire(axis),
+            (Some(u), Some(v), None) => Self::Slab(u, v),
+            _ => {
+                let inverse = cell_inverse(cell)?;
+                let reduced = if perpendicular(cell) {
+                    None
+                } else {
+                    let singular = CorrespondenceError::SingularCell {
+                        determinant: det3(cell),
+                    };
+                    Some(Box::new(Superbasis::new(cell).ok_or(singular)?))
+                };
+                Self::Full {
+                    cell,
+                    inverse,
+                    reduced,
+                }
+            }
+        })
+    }
+
+    fn shortest(&self, delta: [f64; 3]) -> Result<[f64; 3], CorrespondenceError> {
+        if !finite3(delta) {
+            return Err(CorrespondenceError::NonFiniteDelta);
+        }
+        match self {
+            Self::Open => Ok(delta),
+            Self::Wire(axis) => wrap_wire(delta, *axis),
+            Self::Slab(u, v) => wrap_slab(delta, *u, *v),
+            Self::Full {
+                cell,
+                inverse,
+                reduced,
+            } => {
+                let rounded = wrap_rounded(delta, cell, inverse);
+                Ok(match reduced {
+                    None => rounded,
+                    Some(reduced) => reduced.shortest(delta, rounded),
+                })
+            }
+        }
     }
 }
 
-fn wrap_full(cell: [[f64; 3]; 3], delta: [f64; 3]) -> Result<[f64; 3], CorrespondenceError> {
-    let (inv, _) = invert_cell(cell).ok_or(CorrespondenceError::SingularCell {
-        determinant: det3(cell),
-    })?;
-    let mut frac = mul_row(delta, inv);
+/// Subtract the nearest integer from each fraction. `inverse` belongs to
+/// `basis`, whose rows are lattice vectors.
+fn wrap_rounded(delta: [f64; 3], basis: &[[f64; 3]; 3], inverse: &[[f64; 3]; 3]) -> [f64; 3] {
+    let mut frac = mul_row(delta, *inverse);
     for component in &mut frac {
-        *component -= component.round();
+        *component -= round_away(*component);
     }
-    Ok(mul_row(frac, cell))
+    mul_row(frac, *basis)
+}
+
+/// `f64::round`. That one is a library call per component on a target
+/// without a rounding instruction, such as baseline x86-64.
+#[inline]
+fn round_away(x: f64) -> f64 {
+    // The largest double below one half, so that a fraction just under one
+    // half does not reach the next integer in the sum.
+    const BELOW_HALF: f64 = 0.5 - f64::EPSILON / 4.0;
+    if x.abs() < 4_503_599_627_370_496.0 {
+        (x + BELOW_HALF.copysign(x)) as i64 as f64
+    } else {
+        x
+    }
+}
+
+/// Whether the rows are perpendicular to rounding error.
+fn perpendicular(cell: [[f64; 3]; 3]) -> bool {
+    [(0, 1), (0, 2), (1, 2)].iter().all(|&(i, j)| {
+        let (u, v) = (cell[i], cell[j]);
+        dot(u, v).abs() <= 1e-12 * dot(u, u).min(dot(v, v))
+    })
+}
+
+/// Four short vectors of a lattice that sum to zero, three of which are a
+/// basis, with no acute angle between any two of them.
+///
+/// Every lattice in three dimensions has such a set (Selling 1874; Conway
+/// and Sloane 1992, <https://doi.org/10.1098/rspa.1992.0004>). The faces of
+/// the lattice's Voronoi cell then belong to the seven vectors in `faces`
+/// and their negatives. A vector that none of these shortens lies in that
+/// cell, so no other image is shorter.
+struct Superbasis {
+    basis: [[f64; 3]; 3],
+    inverse: [[f64; 3]; 3],
+    faces: [[f64; 3]; 7],
+    /// A quarter of the squared shortest lattice vector. An image within
+    /// half that vector of the origin is the shortest one.
+    inside: f64,
+}
+
+impl Superbasis {
+    /// `None` when the reduction does not finish or its result is singular.
+    fn new(cell: [[f64; 3]; 3]) -> Option<Self> {
+        let [a, b, c] = pairwise_reduce(cell);
+        let mut v = [a, b, c, neg(add(add(a, b), c))];
+        let mut steps = 0;
+        while let Some((i, j)) = acute_pair(&v) {
+            if steps == 1000 {
+                return None;
+            }
+            steps += 1;
+            let step = v[i];
+            for (k, vector) in v.iter_mut().enumerate() {
+                if k != i && k != j {
+                    *vector = add(*vector, step);
+                }
+            }
+            v[i] = neg(step);
+        }
+        let basis = [v[0], v[1], v[2]];
+        let (inverse, _) = invert_cell(basis)?;
+        let faces = [
+            v[0],
+            v[1],
+            v[2],
+            v[3],
+            add(v[0], v[1]),
+            add(v[0], v[2]),
+            add(v[1], v[2]),
+        ];
+        let shortest = faces
+            .iter()
+            .map(|face| dot(*face, *face))
+            .fold(f64::INFINITY, f64::min);
+        Some(Self {
+            basis,
+            inverse,
+            faces,
+            inside: 0.25 * shortest,
+        })
+    }
+
+    /// The shortest image of `delta`. `rounded` is one of its images, and
+    /// it is returned unless another is shorter.
+    fn shortest(&self, delta: [f64; 3], rounded: [f64; 3]) -> [f64; 3] {
+        let rounded_n2 = dot(rounded, rounded);
+        if rounded_n2 <= self.inside {
+            return rounded;
+        }
+        let mut best = wrap_rounded(delta, &self.basis, &self.inverse);
+        // Each pass shortens the vector, and it starts within a few faces
+        // of the end. The bound stops a walk that rounding error drives.
+        for _ in 0..64 {
+            let mut moved = false;
+            for face in self.faces {
+                let along = dot(best, face);
+                if 2.0 * along.abs() > dot(face, face) * (1.0 + 1e-12) {
+                    best = axpy(best, -along.signum(), face);
+                    moved = true;
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        if dot(best, best) * (1.0 + 1e-12) < rounded_n2 {
+            best
+        } else {
+            rounded
+        }
+    }
+}
+
+/// The first pair with an angle below 90 degrees beyond rounding error.
+fn acute_pair(v: &[[f64; 3]; 4]) -> Option<(usize, usize)> {
+    [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]
+        .into_iter()
+        .find(|&(i, j)| dot(v[i], v[j]) > 1e-12 * dot(v[i], v[i]).min(dot(v[j], v[j])))
+}
+
+/// Shorten each vector by whole multiples of the shorter ones. A slanted
+/// cell becomes compact in a few passes. The lattice stays the same.
+fn pairwise_reduce(mut v: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    for _ in 0..128 {
+        v.sort_by(|p, q| dot(*p, *p).total_cmp(&dot(*q, *q)));
+        let mut changed = false;
+        for (i, j) in [(1, 0), (2, 1), (2, 0)] {
+            let mu = dot(v[i], v[j]) / dot(v[j], v[j]);
+            // At exactly one half the vector would only change its sign
+            // along `v[j]`, and the next pass would change it back.
+            if mu.abs() > 0.5 + 1e-12 {
+                v[i] = axpy(v[i], -mu.round(), v[j]);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    v
+}
+
+fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    axpy(a, 1.0, b)
+}
+
+fn neg(a: [f64; 3]) -> [f64; 3] {
+    a.map(|x| -x)
 }
 
 fn wrap_wire(delta: [f64; 3], axis: [f64; 3]) -> Result<[f64; 3], CorrespondenceError> {
@@ -1058,6 +1278,15 @@ fn invert_cell(m: [[f64; 3]; 3]) -> Option<([[f64; 3]; 3], f64)> {
     Some((inv, det))
 }
 
+fn cell_inverse(cell: [[f64; 3]; 3]) -> Result<[[f64; 3]; 3], CorrespondenceError> {
+    match invert_cell(cell) {
+        Some((inverse, _)) => Ok(inverse),
+        None => Err(CorrespondenceError::SingularCell {
+            determinant: det3(cell),
+        }),
+    }
+}
+
 /// Row vector times a row-major matrix.
 fn mul_row(v: [f64; 3], m: [[f64; 3]; 3]) -> [f64; 3] {
     [
@@ -1090,6 +1319,29 @@ mod tests {
         close(wrapped, [-1.0, 0.0, 0.0]);
         let open = minimum_image_delta(cell, [false, true, true], [9.0, 9.0, 0.0]).unwrap();
         close(open, [9.0, -3.0, 0.0]);
+    }
+
+    #[test]
+    fn round_away_is_the_library_round() {
+        let two52 = 4_503_599_627_370_496.0_f64;
+        for x in [
+            0.0,
+            0.5,
+            1.5,
+            2.5,
+            7.25,
+            two52 / 2.0 + 0.5,
+            two52 - 0.5,
+            two52,
+            two52 + 1.0,
+            1e300,
+        ] {
+            for y in [x, x.next_down(), x.next_up()] {
+                assert_eq!(round_away(y), y.round(), "{y:e}");
+                assert_eq!(round_away(-y), (-y).round(), "{y:e}");
+            }
+        }
+        assert!(round_away(f64::NAN).is_nan());
     }
 
     #[test]
