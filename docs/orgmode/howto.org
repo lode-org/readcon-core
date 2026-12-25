@@ -526,8 +526,10 @@ mass. Velocities, forces, a per-axis mask, and units other than Angstrom,
 eV and amu use the frame objects.
 
 A write stores the energy and the forces that =atoms.calc= already has for
-the current positions. It never starts a calculation, so call
-=atoms.get_forces()= first when the file should have them. For a file that
+the current positions. It starts no calculation, so call
+=atoms.get_forces()= first when the file should have them. A calculator
+that lacks ASE's =calculation_required= or =get_property= cannot say what
+it has, so a write asks it for both values. For a file that
 is only a starting geometry for another program, set =atoms.calc = None=:
 eOn, for one, uses the energy and the forces of a file that has both.
 

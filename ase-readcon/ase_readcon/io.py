@@ -9,7 +9,8 @@ only the frames the slice asks for. A negative index uses
 ``count_frames`` and ``ConTrajectory``, which parse one frame at a time.
 
 A write stores the energy and the forces that the calculator already has
-for the current positions. It never starts a calculation.
+for the current positions. It starts no calculation in a calculator that
+derives from ``ase.calculators.calculator.Calculator``.
 """
 
 from __future__ import annotations
@@ -229,7 +230,11 @@ def _ase_units(units) -> bool:
     units = units or {}
     return all(
         str(units.get(quantity, unit)).lower() == unit
-        for quantity, unit in (("length", "angstrom"), ("energy", "ev"), ("mass", "amu"))
+        for quantity, unit in (
+            ("length", "angstrom"),
+            ("energy", "ev"),
+            ("mass", "amu"),
+        )
     )
 
 
@@ -312,7 +317,7 @@ def _stored_results(atoms):
     """Energy and forces the calculator has for these positions, no calculation.
 
     None when the calculator can not say what it has. ``from_ase`` then asks
-    it for the values.
+    it for the values, and only the calculator decides what that starts.
     """
     calc = atoms.calc
     if calc is None:

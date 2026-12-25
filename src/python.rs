@@ -3599,7 +3599,8 @@ fn frame_from_arrays(
 /// run-length list when every frame uses that element order, and one list per
 /// frame when a later frame does not. `metadata` is one dict per frame with
 /// the line-2 keys, except the version and the section list. It is `None`
-/// when no frame has such a key. `parse_s`, `convert_s` and `copy_s` split
+/// when no frame has such a key, and it can be `None` when the only such
+/// key is `units` with angstrom and eV. `parse_s`, `convert_s` and `copy_s` split
 /// the time.
 #[pyfunction]
 fn read_coords(py: Python<'_>, path: &str) -> PyResult<Py<PyDict>> {
