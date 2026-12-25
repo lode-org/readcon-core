@@ -4437,10 +4437,23 @@ pub fn read_coord_columns(
     path: &Path,
     num_threads: Option<usize>,
 ) -> Result<CoordColumns, Box<dyn std::error::Error>> {
+    read_coord_columns_with_metadata(path, num_threads).map(|(columns, _)| columns)
+}
+
+type ColumnsWithMetadata = (CoordColumns, Option<Vec<types::FrameMeta>>);
+
+/// [`read_coord_columns`] and the line-2 metadata of every frame.
+///
+/// The metadata is `None` for a certified file. The column walker certifies
+/// a frame only when line 2 is no JSON or holds the format's own keys alone.
+pub(crate) fn read_coord_columns_with_metadata(
+    path: &Path,
+    num_threads: Option<usize>,
+) -> Result<ColumnsWithMetadata, Box<dyn std::error::Error>> {
     let bytes = crate::compression::read_file_bytes(path)?;
     if !persistent_ids_declared(&bytes) {
         match certified_columns(&bytes, num_threads, true) {
-            Ok(Some(columns)) => return Ok(columns),
+            Ok(Some(columns)) => return Ok((columns, None)),
             Ok(None) => {}
             Err(err) => return Err(err.into()),
         }
@@ -4463,7 +4476,11 @@ pub fn read_coord_columns(
             .into());
         }
     }
-    Ok(columns_from_frames(&frames))
+    let metadata = frames
+        .iter()
+        .map(|frame| frame.header.metadata.clone())
+        .collect();
+    Ok((columns_from_frames(&frames), Some(metadata)))
 }
 
 /// True when a frame sets `ids_persistent` to true.
