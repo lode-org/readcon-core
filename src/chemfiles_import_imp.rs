@@ -18,7 +18,9 @@ use serde_json::{Value, json};
 
 use super::{ChemfilesReadOpts, chemfiles_internal_units_json};
 use crate::storage_dtype::FloatArray2;
-use crate::types::{AtomDatum, Bond, ConFrame, FrameHeader, FrameMeta, PreboxHeader, meta};
+use crate::types::{
+    AtomDatum, Bond, ConFrame, ConFrameBuilder, FrameHeader, FrameMeta, PreboxHeader, meta,
+};
 
 // LLD 19 and later leave legacy .ctors uncalled.
 // src/chemfiles_ctors.c runs those constructors from .init_array.
@@ -643,10 +645,12 @@ fn con_frame_from_chemfiles_at(
     Ok(con)
 }
 
+/// One symbol with one mass: a type of the CON header.
 struct ImportedKind {
     symbol: Arc<str>,
+    /// 0 until [`fill_missing_masses`] when chemfiles has no mass.
     mass: f64,
-    mass_set: bool,
+    /// An atom of this kind has the same name and type.
     canonical: bool,
 }
 
@@ -675,16 +679,6 @@ fn frame_c_handle(frame: &Frame) -> *mut chemfiles_sys::CHFL_FRAME {
 }
 
 unsafe extern "C" {
-    fn rc_chemfiles_scan(
-        frame: *mut chemfiles_sys::CHFL_FRAME,
-        sym_of: *mut u32,
-        names: *mut [u8; 16],
-        masses: *mut f64,
-        max_kinds: u32,
-        n_kinds: *mut u32,
-        any_extra: *mut u32,
-        any_props: *mut u32,
-    ) -> i32;
     fn rc_chemfiles_classify_range(
         frame: *mut chemfiles_sys::CHFL_FRAME,
         begin: u64,
@@ -692,7 +686,7 @@ unsafe extern "C" {
         sym_of: *mut u32,
         names: *mut [u8; 16],
         masses: *mut f64,
-        canonical_mass: *mut u8,
+        canonical: *mut u8,
         max_kinds: u32,
         n_kinds: *mut u32,
         any_extra: *mut u32,
@@ -766,20 +760,53 @@ fn c_view(
     }
 }
 
-fn intern_symbol(kinds: &mut Vec<ImportedKind>, bytes: &[u8]) -> usize {
-    for (index, kind) in kinds.iter().enumerate() {
-        if kind.symbol.as_bytes() == bytes {
-            return index;
-        }
+fn intern_kind(kinds: &mut Vec<ImportedKind>, symbol: &[u8], mass: f64, canonical: bool) -> usize {
+    let known = kinds.iter().position(|kind| {
+        (kind.mass > 0.0) == (mass > 0.0)
+            && !ConFrameBuilder::masses_differ(kind.mass, mass)
+            && kind.symbol.as_bytes() == symbol
+    });
+    if let Some(index) = known {
+        kinds[index].canonical |= canonical;
+        return index;
     }
-    let text = std::str::from_utf8(bytes).unwrap_or("X");
+    let text = std::str::from_utf8(symbol).unwrap_or("X");
     kinds.push(ImportedKind {
         symbol: Arc::from(text),
-        mass: 1.0,
-        mass_set: false,
-        canonical: false,
+        mass,
+        canonical,
     });
     kinds.len() - 1
+}
+
+/// Gives the atoms without a mass the mass of another atom of their symbol.
+///
+/// An atom whose name is its type comes first, because chemfiles took its
+/// mass from the periodic table. With no mass for the symbol it is 1.0. The
+/// kinds keep the order in which their first atom occurs.
+fn fill_missing_masses(kinds: &mut Vec<ImportedKind>, sym_of: &mut [u32]) {
+    while let Some(empty) = kinds.iter().position(|kind| kind.mass == 0.0) {
+        let same = |kind: &ImportedKind| kind.mass > 0.0 && kind.symbol == kinds[empty].symbol;
+        let source = kinds
+            .iter()
+            .position(|kind| same(kind) && kind.canonical)
+            .or_else(|| kinds.iter().position(same));
+        let Some(source) = source else {
+            kinds[empty].mass = 1.0;
+            continue;
+        };
+        let (kept, gone) = (empty.min(source), empty.max(source));
+        kinds.swap(kept, source);
+        kinds.remove(gone);
+        for kind in sym_of.iter_mut() {
+            let index = *kind as usize;
+            if index == gone {
+                *kind = kept as u32;
+            } else if index > gone {
+                *kind -= 1;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -913,7 +940,6 @@ fn parallel_uniform(
         kinds: vec![ImportedKind {
             symbol,
             mass: stored_mass,
-            mass_set: true,
             canonical: true,
         }],
         counts: vec![n],
@@ -931,7 +957,7 @@ fn parallel_uniform(
 struct RangeKinds {
     names: [[u8; 16]; 64],
     masses: [f64; 64],
-    canonical_mass: [u8; 64],
+    canonical: [u8; 64],
     n_kinds: u32,
     any_extra: u32,
     any_props: u32,
@@ -956,7 +982,7 @@ fn parallel_mixed(
         ranges.push(RangeKinds {
             names: [[0; 16]; 64],
             masses: [0.0; 64],
-            canonical_mass: [0; 64],
+            canonical: [0; 64],
             n_kinds: 0,
             any_extra: 0,
             any_props: 0,
@@ -982,7 +1008,7 @@ fn parallel_mixed(
                         (sym_bits as *mut u32).add(range.begin),
                         range.names.as_mut_ptr(),
                         range.masses.as_mut_ptr(),
-                        range.canonical_mass.as_mut_ptr(),
+                        range.canonical.as_mut_ptr(),
                         64,
                         &mut range.n_kinds,
                         &mut range.any_extra,
@@ -1012,25 +1038,12 @@ fn parallel_mixed(
                 .iter()
                 .position(|&byte| byte == 0)
                 .unwrap_or(0);
-            let text = std::str::from_utf8(&range.names[local][..end]).unwrap_or("X");
-            let global = kinds.iter().position(|kind| kind.symbol.as_ref() == text);
-            // The full scan's mass after this range: a canonical mass in the
-            // range wins, and otherwise the range only fills a mass at 1.0.
-            let global = if let Some(global) = global {
-                if range.canonical_mass[local] != 0 || kinds[global].mass == 1.0 {
-                    kinds[global].mass = range.masses[local];
-                }
-                global
-            } else {
-                kinds.push(ImportedKind {
-                    symbol: Arc::from(text),
-                    mass: range.masses[local],
-                    mass_set: true,
-                    canonical: true,
-                });
-                kinds.len() - 1
-            };
-            *slot = global as u32;
+            *slot = intern_kind(
+                &mut kinds,
+                &range.names[local][..end],
+                range.masses[local],
+                range.canonical[local] != 0,
+            ) as u32;
         }
         for index in range.begin..range.end {
             sym_of[index] = remap[sym_of[index] as usize];
@@ -1039,6 +1052,7 @@ fn parallel_mixed(
     if kinds.is_empty() {
         return Ok(None);
     }
+    fill_missing_masses(&mut kinds, &mut sym_of);
     Ok(Some(grouped_geometry(
         kinds, &sym_of, positions, None, None,
     )))
@@ -1133,15 +1147,19 @@ fn scan_uniform(
     let mut sym_of = vec![0u32; n];
     let mut names = [[0u8; 16]; MAX_KINDS];
     let mut mass_of = [0.0f64; MAX_KINDS];
+    let mut canonical = [0u8; MAX_KINDS];
     let mut n_kinds = 0u32;
     let mut any_extra = 0u32;
     let mut any_props = 0u32;
     let status = unsafe {
-        rc_chemfiles_scan(
+        rc_chemfiles_classify_range(
             handle,
+            0,
+            n as u64,
             sym_of.as_mut_ptr(),
             names.as_mut_ptr(),
             mass_of.as_mut_ptr(),
+            canonical.as_mut_ptr(),
             MAX_KINDS as u32,
             &mut n_kinds,
             &mut any_extra,
@@ -1160,15 +1178,15 @@ fn scan_uniform(
     let mut kinds = Vec::with_capacity(n_kinds);
     for index in 0..n_kinds {
         let end = names[index].iter().position(|&byte| byte == 0).unwrap_or(0);
-        let text = std::str::from_utf8(&names[index][..end]).unwrap_or("X");
-        kinds.push(ImportedKind {
-            symbol: Arc::from(text),
-            mass: mass_of[index],
-            mass_set: true,
-            canonical: true,
-        });
+        intern_kind(
+            &mut kinds,
+            &names[index][..end],
+            mass_of[index],
+            canonical[index] != 0,
+        );
     }
-    if n_kinds == 1 && velocities.is_none() {
+    fill_missing_masses(&mut kinds, &mut sym_of);
+    if kinds.len() == 1 && velocities.is_none() {
         let symbol = Arc::clone(&kinds[0].symbol);
         let mut flat = Vec::with_capacity(n * 3);
         let src = unsafe { std::slice::from_raw_parts(positions.as_ptr().cast::<f64>(), n * 3) };
@@ -1265,17 +1283,8 @@ fn import_geometry(
         } else {
             b"X".as_slice()
         };
-        let kind = intern_symbol(&mut kinds, symbol);
-        let canonical = name == atomic_type;
-        if mass > 0.0 {
-            let slot = &mut kinds[kind];
-            let replace = !slot.mass_set || (canonical && !slot.canonical);
-            if replace {
-                slot.mass = mass;
-                slot.mass_set = true;
-                slot.canonical = canonical;
-            }
-        }
+        let mass = if mass > 0.0 { mass } else { 0.0 };
+        let kind = intern_kind(&mut kinds, symbol, mass, name == atomic_type);
         let display_differs = !name.is_empty() && name != symbol;
         let type_differs = !atomic_type.is_empty() && atomic_type != symbol;
         if display_differs || type_differs {
@@ -1310,6 +1319,7 @@ fn import_geometry(
         sym_of.push(kind as u32);
     }
 
+    fill_missing_masses(&mut kinds, &mut sym_of);
     let forces = take_forces(&mut props);
     let mut geometry = grouped_geometry(kinds, &sym_of, positions, velocities, forces.as_deref());
 
@@ -1670,6 +1680,67 @@ mod tests {
                 .any(|m| *m > 1.0 && *m < 2.0),
             "expected a hydrogen mass, got {:?}",
             con.header.masses_per_type
+        );
+    }
+
+    /// HDO: chemfiles has two atoms H with their own masses.
+    fn half_heavy_water(velocity: Option<[f64; 3]>, charge: f64) -> Frame {
+        let mut frame = Frame::new();
+        if velocity.is_some() {
+            frame.add_velocities();
+        }
+        for (index, (name, mass)) in [("H", 1.008), ("O", 15.999), ("H", 2.014)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut atom = Atom::new(name);
+            atom.set_mass(mass);
+            atom.set_charge(charge);
+            frame.add_atom(&atom, [index as f64, 0.0, 0.0], velocity);
+        }
+        frame.set_cell(&UnitCell::new([10.0, 10.0, 10.0]));
+        frame
+    }
+
+    #[test]
+    fn isotopes_under_one_symbol_keep_their_masses() {
+        // The scan, the scan with velocities, and the walk with properties.
+        for (velocity, charge) in [(None, 0.0), (Some([0.1, 0.2, 0.3]), 0.0), (None, 0.5)] {
+            let con = con_frame_from_chemfiles(&half_heavy_water(velocity, charge)).unwrap();
+            assert_eq!(con.header.masses_per_type, [1.008, 15.999, 2.014]);
+            assert_eq!(con.header.natms_per_type, [1, 1, 1]);
+            let again = through_con_text(&con);
+            assert_eq!(again.header.masses_per_type, [1.008, 15.999, 2.014]);
+            let ids: Vec<u64> = again.atom_data.iter().map(|atom| atom.atom_id).collect();
+            assert_eq!(ids, [0, 1, 2]);
+        }
+    }
+
+    #[test]
+    fn an_atom_without_a_mass_joins_its_symbol() {
+        let kind = |mass, canonical| ImportedKind {
+            symbol: Arc::from("H"),
+            mass,
+            canonical,
+        };
+        let resolve = |mut kinds: Vec<ImportedKind>, mut sym_of: Vec<u32>| {
+            fill_missing_masses(&mut kinds, &mut sym_of);
+            let masses: Vec<f64> = kinds.iter().map(|kind| kind.mass).collect();
+            (masses, sym_of)
+        };
+        let split = vec![kind(0.0, true), kind(2.0, false), kind(1.008, true)];
+        assert_eq!(
+            resolve(split, vec![0, 1, 2]),
+            (vec![1.008, 2.0], vec![0, 1, 0])
+        );
+        let first = vec![kind(3.0, false), kind(2.0, false), kind(0.0, true)];
+        assert_eq!(
+            resolve(first, vec![0, 1, 2]),
+            (vec![3.0, 2.0], vec![0, 1, 0])
+        );
+        assert_eq!(
+            resolve(vec![kind(0.0, true)], vec![0, 0]),
+            (vec![1.0], vec![0, 0])
         );
     }
 
@@ -2088,8 +2159,8 @@ H -0.240  0.927  0.000
         assert_eq!(frames[0].atom_data.len(), 65_537);
     }
 
-    /// Water with per-atom H masses. With `typed_middle` false every H has an
-    /// empty atomic type, so its mass only fills a kind mass still at 1.0.
+    /// Water in which the first and the last H have a mass of their own. The
+    /// others have none, except the middle one with `typed_middle`.
     fn water_with_masses(n: usize, typed_middle: bool) -> Frame {
         let middle_h = (n / 2) | 1;
         let last_h = if n.is_multiple_of(2) { n - 1 } else { n - 2 };
@@ -2113,14 +2184,23 @@ H -0.240  0.927  0.000
         frame
     }
 
-    /// Kind masses from the wide scan match the serial scan at every split.
+    /// The wide scan splits the kinds as the serial scan at every count.
     #[test]
-    fn a_wide_mixed_read_keeps_the_serial_kind_masses_at_every_count() {
+    fn a_wide_mixed_read_keeps_every_mass_at_every_count() {
         for typed_middle in [false, true] {
             let narrow = water_with_masses(65_535, typed_middle);
             let serial = con_frame_from_chemfiles_at(&narrow, None, None).unwrap();
             let expected = serial.header.masses_per_type.clone();
-            assert_eq!(expected[1], if typed_middle { 1.008 } else { 2.0 });
+            // An H without a mass takes the periodic table's, or the first.
+            let hydrogens: &[f64] = if typed_middle {
+                &[2.0, 1.008, 3.0]
+            } else {
+                &[2.0, 3.0]
+            };
+            assert_eq!(expected[1..], *hydrogens);
+            let counts = &serial.header.natms_per_type;
+            assert_eq!(counts[counts.len() - 1], 1);
+            assert_eq!(counts[1] == 1, typed_middle);
             let wide = water_with_masses(65_537, typed_middle);
             for request in [Some(1), Some(2), Some(3), Some(8), None] {
                 let frame = con_frame_from_chemfiles_at(&wide, None, request).unwrap();
@@ -2128,6 +2208,7 @@ H -0.240  0.927  0.000
                     frame.header.masses_per_type, expected,
                     "typed_middle={typed_middle} {request:?}"
                 );
+                assert_eq!(frame.header.natms_per_type[1] == 1, typed_middle);
             }
         }
     }
