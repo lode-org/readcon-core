@@ -177,7 +177,7 @@ for =cargo build --release= in step 3.
 | Benchmark PR | =ci_benchmark.yml= | PR to main | ASV base vs head on one runner (Snakemake) |
 | Comment benchmark results | =ci_bench_commenter.yml= | benchmark complete | Post ASV table as PR comment |
 | Coverage | =coverage.yml= | push, PR | Code coverage via tarpaulin |
-| Lint | =lint.yml= | PR | Conventional commit check + large file audit |
+| Policy | =policy.yml= | push, PR, weekly | Commit subjects, large files, workflows, advisories |
 | Release | =release.yml= | PR plan, =v*= tag | cargo-dist plan on PRs; GitHub Release on tag |
 | crates.io | =crates_publish.yml= | =v*= tag | =cargo publish --locked= |
 | cxx tarball | =cxx_tarball.yml= | =v*= tag, =workflow_dispatch= tag | Attach slim + vendor C/C++ source tarballs |
