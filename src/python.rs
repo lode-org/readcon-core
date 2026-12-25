@@ -2662,6 +2662,12 @@ impl PyConFrame {
     }
 
     /// Create a ConFrame from an ASE Atoms object.
+    ///
+    /// The energy and the forces of an attached calculator are stored as the
+    /// calculator returns them, without the changes that ASE constraints
+    /// make. A calculator that has no result for the current positions is
+    /// asked to compute it. A calculation that fails raises a
+    /// ``RuntimeWarning``, and the frame has no value for it.
     #[staticmethod]
     fn from_ase(py: Python<'_>, ase_atoms: &Bound<'_, PyAny>) -> PyResult<Self> {
         pyconframe_from_ase(py, ase_atoms)
@@ -7672,6 +7678,49 @@ fn py_bool_mask(obj: &Bound<'_, PyAny>) -> PyResult<[bool; 3]> {
     Ok([values[0], values[1], values[2]])
 }
 
+/// The unconstrained `energy` or `forces` of the attached calculator.
+///
+/// `None` without a calculator, and when the calculator has no such result
+/// for the current positions. Any other failure warns, because the frame is
+/// then written without a value the caller may expect.
+fn ase_calculator_value<'py, T>(
+    py: Python<'py>,
+    ase_atoms: &Bound<'py, PyAny>,
+    quantity: &str,
+    convert: impl FnOnce(&Bound<'py, PyAny>) -> PyResult<T>,
+) -> PyResult<Option<T>> {
+    if ase_atoms
+        .getattr("calc")
+        .map_or(true, |calc| calc.is_none())
+    {
+        return Ok(None);
+    }
+    let getter = match quantity {
+        "energy" => "get_potential_energy",
+        _ => "get_forces",
+    };
+    let kwargs = [("apply_constraint", false)].into_py_dict(py)?;
+    let value = match ase_atoms.call_method(getter, (), Some(&kwargs)) {
+        Ok(value) if value.is_none() => return Ok(None),
+        Ok(value) => convert(&value),
+        Err(err) => Err(err),
+    };
+    match value {
+        Ok(value) => Ok(Some(value)),
+        // ASE's PropertyNotImplementedError.
+        Err(err) if err.is_instance_of::<pyo3::exceptions::PyNotImplementedError>(py) => Ok(None),
+        Err(err) if err.is_instance_of::<pyo3::exceptions::PyException>(py) => {
+            let message = format!("from_ase stores no {quantity}: {err}");
+            py.import("warnings")?.call_method1(
+                "warn",
+                (message, py.get_type::<pyo3::exceptions::PyRuntimeWarning>()),
+            )?;
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn pyconframe_from_ase(py: Python<'_>, ase_atoms: &Bound<'_, PyAny>) -> PyResult<PyConFrame> {
     // Extract symbols
     let symbols: Vec<String> = ase_atoms.call_method0("get_chemical_symbols")?.extract()?;
@@ -7796,17 +7845,24 @@ fn pyconframe_from_ase(py: Python<'_>, ase_atoms: &Bound<'_, PyAny>) -> PyResult
         .as_ref()
         .is_some_and(|vels| vels.iter().any(|v| v.iter().any(|&c| c != 0.0)));
 
-    // Extract forces from ASE (via calculator results, None if no calculator)
-    let forces: Option<Vec<Vec<f64>>> = ase_atoms
-        .call_method0("get_forces")
-        .ok()
-        .and_then(|f| {
-            if f.is_none() {
-                return None;
-            }
-            f.call_method0("tolist").ok()
-        })
-        .and_then(|f| f.extract().ok());
+    // The calculator's own values, before ASE applies constraints. The fixed
+    // mask is stored too, so `to_ase` can zero a held component again, but a
+    // zero in the file could not give the force back.
+    let forces: Option<Vec<Vec<f64>>> = ase_calculator_value(py, ase_atoms, "forces", |forces| {
+        forces.call_method0("tolist")?.extract()
+    })?;
+    let energy = ase_calculator_value(py, ase_atoms, "energy", |energy| {
+        // NumPy scalars and one-element arrays have `item`, a float does not.
+        let energy: f64 = match energy.call_method0("item") {
+            Ok(item) => item.extract()?,
+            Err(_) => energy.extract()?,
+        };
+        if energy.is_finite() {
+            Ok(energy)
+        } else {
+            Err(PyValueError::new_err(format!("the energy is {energy}")))
+        }
+    })?;
 
     let has_forces = forces.as_ref().is_some_and(|frc| !frc.is_empty());
 
@@ -7875,6 +7931,9 @@ fn pyconframe_from_ase(py: Python<'_>, ase_atoms: &Bound<'_, PyAny>) -> PyResult
         ]
         .into_py_dict(py)?,
     )?;
+    if let Some(energy) = energy {
+        metadata.set_item(meta::ENERGY, energy)?;
+    }
     let snaps: Vec<AtomSnap> = atoms.iter().map(snap_from_datum).collect();
     let meta = py_metadata_to_json_map(metadata.as_any())?;
     let inner = frame_for_storage(
