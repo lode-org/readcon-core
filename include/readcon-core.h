@@ -188,8 +188,8 @@ namespace readcon {
  * Absolute mass difference allowed between atoms of the same CON type.
  *
  * CON line 9 stores one mass per type. [`Self::build_with_permutation`]
- * rejects a later atom of an already-seen symbol whose mass differs
- * from the first of that type by more than this value.
+ * opens another type block with the same symbol for an atom whose mass
+ * differs by more than this value, so H and D can share a frame.
  */
 #define ConFrameBuilder_TYPE_MASS_ABS_TOL 1e-8
 

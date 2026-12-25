@@ -622,12 +622,14 @@ fn refresh_type_runs(frame: &mut ConFrame) {
     let mut run_count = 0usize;
     let mut run_mass = frame.masses.get_f64(0);
     for i in 0..n {
-        if frame.atom_data[i].symbol != run_symbol {
+        let mass = frame.masses.get_f64(i);
+        if frame.atom_data[i].symbol != run_symbol || ConFrameBuilder::masses_differ(mass, run_mass)
+        {
             counts.push(run_count);
             masses.push(run_mass);
             run_symbol = frame.atom_data[i].symbol.clone();
             run_count = 0;
-            run_mass = frame.masses.get_f64(i);
+            run_mass = mass;
         }
         run_count += 1;
     }

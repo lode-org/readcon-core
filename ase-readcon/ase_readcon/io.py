@@ -263,6 +263,8 @@ def _batch_geometry(images):
             atoms.numbers, numbers
         ):
             return None
+        if not np.array_equal(atoms.get_masses(), masses):
+            return None
         positions[index] = atoms.positions
         if same_cell and not np.array_equal(atoms.cell.array, cell_ref):
             same_cell = False
