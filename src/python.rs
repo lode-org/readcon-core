@@ -3459,6 +3459,7 @@ fn frame_from_arrays(
     masses: &[f64],
     cell: &[f64],
     symbol: &str,
+    mut metadata: BTreeMap<String, Value>,
 ) -> Result<ConFrame, String> {
     let n = masses.len();
     if positions.len() != n * 3 || cell.len() != 6 || n == 0 {
@@ -3488,7 +3489,8 @@ fn frame_from_arrays(
             i as u64,
         ));
     }
-    let mut metadata = BTreeMap::new();
+    metadata.remove(meta::CON_SPEC_PATCH);
+    metadata.remove(meta::SECTIONS);
     metadata.insert(meta::CON_SPEC_MINOR.to_string(), serde_json::json!(1));
     metadata.insert(meta::CON_SPEC_VERSION.to_string(), serde_json::json!(2));
     Ok(ConFrame {
@@ -3574,15 +3576,18 @@ fn frame_from_arrays(
 /// coordinate block moved into NumPy. Per-frame cell, masses, column 5, and
 /// the fixed mask travel beside that array. `species` is one `(symbol, count)`
 /// run-length list when every frame uses that element order, and one list per
-/// frame when a later frame does not. `parse_s`, `convert_s` and `copy_s`
-/// split the time.
+/// frame when a later frame does not. `metadata` is one dict per frame with
+/// the line-2 keys, except the version and the section list. It is `None`
+/// when no frame has such a key, and it can be `None` when the only such
+/// key is `units` with angstrom and eV. `parse_s`, `convert_s` and `copy_s` split
+/// the time.
 #[pyfunction]
 fn read_coords(py: Python<'_>, path: &str) -> PyResult<Py<PyDict>> {
     let path_owned = path.to_owned();
     let parse_start = std::time::Instant::now();
-    let columns = py
+    let (columns, metadata) = py
         .detach(|| {
-            crate::iterators::read_coord_columns(Path::new(&path_owned), None)
+            crate::iterators::read_coord_columns_with_metadata(Path::new(&path_owned), None)
                 .map_err(box_to_count_fail)
         })
         .map_err(count_fail_to_py)?;
@@ -3626,6 +3631,7 @@ fn read_coords(py: Python<'_>, path: &str) -> PyResult<Py<PyDict>> {
     dict.set_item("species", species)?;
     dict.set_item("has_section", has_section)?;
     dict.set_item("partial_fixed", partial_fixed)?;
+    dict.set_item("metadata", coord_metadata(py, metadata)?)?;
     dict.set_item("n_frames", n_frames)?;
     dict.set_item("n_atoms", n_atoms)?;
     dict.set_item("parse_s", parse_s)?;
@@ -3633,6 +3639,36 @@ fn read_coords(py: Python<'_>, path: &str) -> PyResult<Py<PyDict>> {
     let copy_s = copy_start.elapsed().as_secs_f64();
     dict.set_item("copy_s", copy_s)?;
     Ok(dict.unbind())
+}
+
+/// One dict per frame, or `None` when every dict is empty.
+fn coord_metadata(
+    py: Python<'_>,
+    metadata: Option<Vec<crate::types::FrameMeta>>,
+) -> PyResult<Option<Vec<Py<PyDict>>>> {
+    let maps: Vec<BTreeMap<String, Value>> = metadata
+        .unwrap_or_default()
+        .iter()
+        .map(|line| {
+            let mut map = line.to_map();
+            for key in [
+                meta::CON_SPEC_VERSION,
+                meta::CON_SPEC_MINOR,
+                meta::CON_SPEC_PATCH,
+                meta::SECTIONS,
+            ] {
+                map.remove(key);
+            }
+            map
+        })
+        .collect();
+    if maps.iter().all(BTreeMap::is_empty) {
+        return Ok(None);
+    }
+    maps.iter()
+        .map(|map| json_map_to_py_dict(py, map))
+        .collect::<PyResult<_>>()
+        .map(Some)
 }
 
 struct PackedColumns {
@@ -4066,10 +4102,12 @@ fn write_columns(
 ///
 /// `positions` is `(frames, atoms, 3)`, `masses` is `(frames, atoms)` and
 /// `cell` is `(frames, 6)` with lengths then angles. Each run of equal
-/// masses is one type block of `symbol`. The GIL is released while the
-/// file is formatted.
+/// masses is one type block of `symbol`. `metadata` is one dict per frame
+/// for line 2, for example `{"energy": -1.0, "pbc": [True, True, True]}`.
+/// The writer sets the version and the section list itself. The GIL is
+/// released while the file is formatted.
 #[pyfunction]
-#[pyo3(signature = (path, positions, masses, cell, symbol="Cu"))]
+#[pyo3(signature = (path, positions, masses, cell, symbol="Cu", metadata=None))]
 fn write_coords(
     py: Python<'_>,
     path: &str,
@@ -4077,6 +4115,7 @@ fn write_coords(
     masses: PyReadonlyArray2<'_, f64>,
     cell: PyReadonlyArray2<'_, f64>,
     symbol: &str,
+    metadata: Option<Vec<Bound<'_, PyAny>>>,
 ) -> PyResult<Py<PyDict>> {
     let copy_start = std::time::Instant::now();
     let shape = positions.dims();
@@ -4089,6 +4128,19 @@ fn write_coords(
     {
         return Err(PyValueError::new_err("positions, masses and cell disagree"));
     }
+    let mut metadata = match metadata {
+        Some(dicts) if dicts.len() != n_frames => {
+            return Err(PyValueError::new_err(format!(
+                "metadata has {} entries for {n_frames} frames",
+                dicts.len()
+            )));
+        }
+        Some(dicts) => dicts
+            .iter()
+            .map(py_metadata_to_json_map)
+            .collect::<PyResult<Vec<_>>>()?,
+        None => Vec::new(),
+    };
     let pos_owned = SharedColumn::from_array(
         positions.as_any(),
         "positions",
@@ -4117,6 +4169,10 @@ fn write_coords(
                 &mass_owned[m..m + n_atoms],
                 &cell_owned[c..c + 6],
                 &symbol_owned,
+                metadata
+                    .get_mut(index)
+                    .map(std::mem::take)
+                    .unwrap_or_default(),
             )?;
             frames.push(frame);
         }

@@ -7,6 +7,10 @@ The format names become ``read_readcon_con`` and ``write_readcon_con``
 A read walks the file with ``readcon.iter_con(stream=True)`` and parses
 only the frames the slice asks for. A negative index uses
 ``count_frames`` and ``ConTrajectory``, which parse one frame at a time.
+
+A write stores the energy and the forces that the calculator already has
+for the current positions. It starts no calculation in a calculator that
+derives from ``ase.calculators.calculator.Calculator``.
 """
 
 from __future__ import annotations
@@ -18,6 +22,8 @@ from collections.abc import Iterator
 import numpy as np
 import readcon
 from ase.atoms import Atoms
+from ase.calculators.calculator import PropertyNotImplementedError
+from ase.calculators.singlepoint import SinglePointCalculator
 from ase.constraints import FixAtoms, FixCartesian
 from ase.data import atomic_numbers
 from ase.geometry import cellpar_to_cell
@@ -112,15 +118,15 @@ def _write(filename, images, velocities: bool, append: bool) -> None:
     path = os.fspath(filename)
     if isinstance(images, Atoms):
         images = [images]
-    batch = (
-        None
-        if append or velocities or not images or _custom_atom_ids(images)
-        else _batch_geometry(images)
-    )
-    if batch is not None:
-        positions, masses, cell, symbol = batch
-        readcon.write_coords(path, positions, masses, cell, symbol=symbol)
-        return
+    if images and not (append or velocities or _custom_atom_ids(images)):
+        metadata = _batch_metadata(images)
+        batch = None if metadata is None else _batch_geometry(images)
+        if batch is not None:
+            positions, masses, cell, symbol = batch
+            readcon.write_coords(
+                path, positions, masses, cell, symbol=symbol, metadata=metadata
+            )
+            return
     frames = []
     if append and os.path.isfile(path) and os.path.getsize(path):
         frames.extend(readcon.iter_con(path, stream=True))
@@ -142,18 +148,22 @@ def _custom_atom_ids(images) -> bool:
 def _read_bulk(path: str):
     """Build every frame from readcon's coordinate arrays.
 
-    Returns None when a frame carries velocities, forces, or a per-axis
-    constraint. Those need the frame objects. Element order and column 5
-    are read per frame: a later frame may store oxygen before carbon.
+    Returns None when a frame carries velocities, forces, a per-axis
+    constraint, or units other than ASE's. Those need the frame objects.
+    So does a readcon whose ``read_coords`` returns no metadata. Element
+    order, column 5 and line 2 are read per frame: a later frame may store
+    oxygen before carbon, and it has its own energy.
     """
     probe = next(readcon.iter_con(path, stream=True), None)
     if probe is None or _needs_slow_frame(probe):
         return None
-    meta = dict(probe.metadata)
-    pbc = meta.get("pbc", [False, False, False])
-    info = {key: value for key, value in meta.items() if key not in _RESERVED}
     data = readcon.read_coords(path)
     if data.get("has_section") or data.get("partial_fixed"):
+        return None
+    if "metadata" not in data:
+        return None
+    metadata = data["metadata"] or [{}] * int(data["n_frames"])
+    if not all(_ase_units(meta.get("units")) for meta in metadata):
         return None
     if "atom_ids" not in data or "fixed" not in data or not data.get("species"):
         return None
@@ -189,27 +199,46 @@ def _read_bulk(path: str):
     mass_row = np.ascontiguousarray(masses[0]) if same_mass and n_frames else None
     images = []
     for index in range(n_frames):
+        meta = metadata[index]
+        vectors = meta.get("lattice_vectors")
         held = np.flatnonzero(fixed[index] == 7)
         frame_numbers = numbers if numbers is not None else numbers_per_frame[index]
         atoms = Atoms(
             numbers=np.array(frame_numbers, dtype=int, copy=True),
             positions=positions[index],
-            cell=cell_matrix
-            if cell_matrix is not None
-            else cellpar_to_cell(cell[index]),
-            pbc=pbc,
+            cell=_cell_matrix(cell[index], cell_matrix, vectors),
+            pbc=meta.get("pbc", False),
             masses=mass_row if mass_row is not None else masses[index],
             constraint=FixAtoms(indices=held) if held.size else None,
         )
         atoms.set_array(
             "atom_id", np.array(atom_ids[index], dtype=np.uint64, copy=True)
         )
-        if info:
-            atoms.info.update(info)
+        for key, value in meta.items():
+            if key not in _RESERVED:
+                atoms.info[key] = value
+        if meta.get("energy") is not None:
+            atoms.calc = SinglePointCalculator(atoms, energy=meta["energy"])
         images.append(atoms)
     last_split["parse_s"] = float(data["parse_s"])
     last_split["atoms_s"] = time.perf_counter() - started
     return images
+
+
+def _ase_units(units) -> bool:
+    """True when the numbers of the file are Angstrom, eV and amu."""
+    units = units or {}
+    return all(
+        str(units.get(quantity, unit)).lower() == unit
+        for quantity, unit in (("length", "angstrom"), ("energy", "ev"), ("mass", "amu"))
+    )
+
+
+def _cell_matrix(cellpar, shared, vectors):
+    """The stored vectors, which keep the orientation, or lengths and angles."""
+    if vectors is not None:
+        return vectors
+    return cellpar_to_cell(cellpar) if shared is None else shared
 
 
 def _numbers_from_runs(runs):
@@ -237,6 +266,89 @@ def _needs_slow_frame(frame) -> bool:
     return False
 
 
+def _batch_metadata(images):
+    """Line 2 of every image, or None when ``write_coords`` would lose data."""
+    if "metadata" not in (readcon.write_coords.__text_signature__ or ""):
+        return None
+    metadata = []
+    cell, vectors = None, None
+    for atoms in images:
+        if any(_holds_atoms(constraint) for constraint in atoms.constraints):
+            return None
+        results = _stored_results(atoms)
+        # from_ase warns about an energy that is not finite.
+        if (
+            results is None
+            or "forces" in results
+            or not np.isfinite(results.get("energy", 0.0))
+        ):
+            return None
+        if cell is None or not np.array_equal(atoms.cell.array, cell):
+            cell = atoms.cell.array.copy()
+            vectors = _oriented_vectors(atoms.cell)
+        meta = {"pbc": [bool(flag) for flag in atoms.pbc]}
+        if vectors is not None:
+            meta["lattice_vectors"] = vectors
+        if "energy" in results:
+            meta["energy"] = results["energy"]
+        _add_info(meta, atoms)
+        metadata.append(meta)
+    return metadata
+
+
+def _holds_atoms(constraint) -> bool:
+    if isinstance(constraint, FixCartesian):
+        return True
+    return np.asarray(getattr(constraint, "index", [])).size != 0
+
+
+def _oriented_vectors(cell):
+    """The cell vectors when lengths and angles do not give them back."""
+    if cell.rank < 3 or np.array_equal(cellpar_to_cell(cell.cellpar()), cell.array):
+        return None
+    return cell.array.tolist()
+
+
+def _stored_results(atoms):
+    """Energy and forces the calculator has for these positions, no calculation.
+
+    None when the calculator can not say what it has. ``from_ase`` then asks
+    it for the values, and only the calculator decides what that starts.
+    """
+    calc = atoms.calc
+    if calc is None:
+        return {}
+    if not hasattr(calc, "get_property") or not hasattr(calc, "calculation_required"):
+        return None
+    results = {}
+    for name in ("energy", "forces"):
+        # A plain get_property drops the results of a calculator whose atoms
+        # have moved. Ask first, so a write leaves the calculator as it was.
+        if calc.calculation_required(atoms, [name]):
+            continue
+        try:
+            value = calc.get_property(name, atoms, allow_calculation=False)
+        except PropertyNotImplementedError:
+            continue
+        if value is not None:
+            value = np.asarray(value)
+            results[name] = float(value.item()) if name == "energy" else value
+    return results
+
+
+def _add_info(meta: dict, atoms: Atoms) -> None:
+    """Add ``atoms.info`` to the line-2 keys. A key that is there stays."""
+    # A read leaves the energy in info as well. When the calculator has an
+    # energy for other positions, the one in info is as old.
+    stale = "energy" in (getattr(atoms.calc, "results", None) or {})
+    for key, value in atoms.info.items():
+        if key in _RESERVED or key in meta or (key == "energy" and stale):
+            continue
+        plain = _plain(value)
+        if plain is not _SKIP:
+            meta[key] = plain
+
+
 def _batch_geometry(images):
     """Contiguous positions, masses and cell when one write_coords call is enough."""
     numbers = np.ascontiguousarray(images[0].numbers)
@@ -246,12 +358,6 @@ def _batch_geometry(images):
     masses = np.ascontiguousarray(images[0].get_masses(), dtype=np.float64)
     if not np.all(masses == masses[0]):
         return None
-    for constraint in images[0].constraints:
-        if isinstance(constraint, FixCartesian):
-            return None
-        index = getattr(constraint, "index", [])
-        if len(np.asarray(index).reshape(-1)) != 0:
-            return None
     n_frames = len(images)
     n_atoms = numbers.size
     positions = np.empty((n_frames, n_atoms, 3), dtype=np.float64)
@@ -291,10 +397,17 @@ def _frame_to_atoms(frame) -> Atoms:
 
 
 def _atoms_to_frame(atoms: Atoms, velocities: bool):
+    source = atoms
+    results = _stored_results(atoms)
+    # A copy has no calculator.
+    atoms = atoms.copy()
     # Column 5 is arrays["atom_id"]. A missing array is 0..n-1, not ASE tags.
     if "atom_id" not in atoms.arrays:
-        atoms = atoms.copy()
         atoms.set_array("atom_id", np.arange(len(atoms), dtype=np.uint64))
+    if results is None:
+        atoms.calc = source.calc
+    elif results:
+        atoms.calc = SinglePointCalculator(atoms, **results)
     frame = readcon.ConFrame.from_ase(atoms)
     if not velocities:
         for atom in frame.atoms:
@@ -302,12 +415,7 @@ def _atoms_to_frame(atoms: Atoms, velocities: bool):
             atom.vy = None
             atom.vz = None
     meta = dict(frame.metadata)
-    for key, value in atoms.info.items():
-        if key in _RESERVED or key in meta:
-            continue
-        plain = _plain(value)
-        if plain is not _SKIP:
-            meta[key] = plain
+    _add_info(meta, source)
     frame.metadata = meta
     return frame
 
