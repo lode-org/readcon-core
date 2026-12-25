@@ -4440,7 +4440,8 @@ type ColumnsWithMetadata = (CoordColumns, Option<Vec<types::FrameMeta>>);
 /// [`read_coord_columns`] and the line-2 metadata of every frame.
 ///
 /// The metadata is `None` for a certified file. The column walker certifies
-/// a frame only when line 2 is no JSON or holds the format's own keys alone.
+/// a frame only when line 2 is no JSON or holds the version alone, or with
+/// the units angstrom and eV.
 pub(crate) fn read_coord_columns_with_metadata(
     path: &Path,
     num_threads: Option<usize>,
