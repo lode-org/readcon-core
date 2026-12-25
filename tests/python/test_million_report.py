@@ -211,6 +211,36 @@ def _record_hashes(record: Path) -> dict[str, str]:
     return found
 
 
+def _release_key(name: str) -> tuple[int, ...] | None:
+    """v0.27.2 sorts above v0.26.1. A tip directory v<release>-<sha> is not a table."""
+    parts = name[1:].split(".")
+    if not name.startswith("v") or not all(part.isdigit() for part in parts):
+        return None
+    return tuple(int(part) for part in parts)
+
+
+def _previous_million_record(root: Path, version: str) -> Path:
+    """The committed v<version> table, or the newest older committed table."""
+    million = root / "bench" / "h2h" / "million"
+    current = million / f"v{version}"
+    release = _release_key(f"v{version}")
+    listed = subprocess.check_output(
+        ["git", "ls-files", "-z", "--", "bench/h2h/million"],
+        cwd=root,
+        text=True,
+    )
+    marker = "/cross-format.json"
+    tables = []
+    for raw in listed.split("\0"):
+        if not raw.endswith(marker):
+            continue
+        directory = raw[: -len(marker)]
+        key = _release_key(directory.rsplit("/", 1)[-1])
+        if key is not None and release is not None and key <= release:
+            tables.append((key, directory))
+    return root / max(tables)[1] if tables else current
+
+
 def _skip_unreleased_record(root: Path, version: str, record: Path) -> None:
     """Skip a missing record only before its release tag exists."""
     if record.is_file():
@@ -234,7 +264,7 @@ def test_million_rule_targets_the_versioned_record(tmp_path: Path):
         trees.append(fresh_tree)
         tip, short = _tip(fresh_tree)
         fresh = f"bench/h2h/million/v{version}-{short}"
-        saved = fresh_tree / "bench/h2h/million" / f"v{version}"
+        saved = _previous_million_record(fresh_tree, version)
         _skip_unreleased_record(fresh_tree, version, saved / "cross-format.json")
         before = (
             (saved / "cross-format.json").read_bytes(),
@@ -262,7 +292,7 @@ def test_million_rule_targets_the_versioned_record(tmp_path: Path):
         existing_fresh.mkdir(parents=True)
         (existing_fresh / "cross-format.json").write_text("kept\n", encoding="utf-8")
         (existing_fresh / "cross-format.log").write_text("kept\n", encoding="utf-8")
-        saved_existing = existing / "bench/h2h/million" / f"v{version}"
+        saved_existing = _previous_million_record(existing, version)
         existing_before = (
             (saved_existing / "cross-format.json").read_bytes(),
             (saved_existing / "cross-format.log").read_bytes(),
@@ -313,7 +343,7 @@ def test_superseded_note_follows_a_complete_measurement(tmp_path: Path):
         trees.append(done)
         tip, short = _tip(done)
         fresh = f"bench/h2h/million/v{version}-{short}"
-        saved = done / "bench/h2h/million" / f"v{version}"
+        saved = _previous_million_record(done, version)
         _skip_unreleased_record(done, version, saved / "cross-format.json")
         before = (
             (saved / "cross-format.json").read_bytes(),
@@ -330,7 +360,7 @@ def test_superseded_note_follows_a_complete_measurement(tmp_path: Path):
 
         failed = _worktree(tmp_path, "failed")
         trees.append(failed)
-        failed_saved = failed / "bench/h2h/million" / f"v{version}"
+        failed_saved = _previous_million_record(failed, version)
         failed_run = _snakemake(
             failed, "million_measure", env={"READCON_STUB_FAIL": "1"}
         )
@@ -341,7 +371,7 @@ def test_superseded_note_follows_a_complete_measurement(tmp_path: Path):
 
         empty = _worktree(tmp_path, "empty")
         trees.append(empty)
-        empty_saved = empty / "bench/h2h/million" / f"v{version}"
+        empty_saved = _previous_million_record(empty, version)
         empty_run = _snakemake(
             empty, "million_measure", env={"READCON_STUB_EMPTY": "1"}
         )

@@ -649,7 +649,9 @@ rule camp16b:
 # Snakemake creates the output directory. A real run writes
 # bench/h2h/million/v<release>-<12-character tip> and names that
 # directory and the tip in the previous record's SUPERSEDED.md, and
-# only after those new outputs exist.
+# only after those new outputs exist. The previous record is the
+# committed bench/h2h/million/v<release> table, or the newest older
+# committed table when this release has none.
 # Fresh process per sample, pinned to the starting CPU set, one warmup,
 # n=12, type-7 median and IQR. The asv class times the same readcon calls.
 # ``--config ops=write`` times writes. The default times reads and writes.
@@ -657,7 +659,34 @@ rule camp16b:
 # when that directory is a committed record or lies under bench/h2h/scaling.
 # The path is resolved first, so ".", "..", an absolute path, and a symlink
 # are the same directory. The working directory has to be the repository.
-MILLION_SAVED = f"bench/h2h/million/v{_RELEASE}"
+def _release_key(name):
+    # v0.27.2 sorts above v0.26.1. A tip directory v<release>-<sha> is not a table.
+    parts = name[1:].split(".")
+    if not name.startswith("v") or not all(part.isdigit() for part in parts):
+        return None
+    return tuple(int(part) for part in parts)
+
+
+def _previous_million_record():
+    current = f"bench/h2h/million/v{_RELEASE}"
+    release = _release_key(f"v{_RELEASE}")
+    listed = _git_output(
+        ["git", "-C", _REPO, "ls-files", "-z", "--", "bench/h2h/million"],
+        "could not list committed million-atom records",
+    )
+    marker = "/cross-format.json"
+    tables = []
+    for raw in listed.split("\0"):
+        if not raw.endswith(marker):
+            continue
+        directory = raw[: -len(marker)]
+        key = _release_key(directory.rsplit("/", 1)[-1])
+        if key is not None and release is not None and key <= release:
+            tables.append((key, directory))
+    return max(tables)[1] if tables else current
+
+
+MILLION_SAVED = _previous_million_record()
 _million_override = config.get("million_out")
 if _million_override:
     MILLION = _canonical_repo_path(str(_million_override).rstrip("/"))
