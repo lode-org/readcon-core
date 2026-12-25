@@ -40,11 +40,20 @@ on:
 permissions:
   contents: read
 
-# A new push to a pull request cancels its older run. Every other run has a
-# group of its own.
+# A new push to a pull request or a branch stops the run of its older commit.
+# Every run on develop, main, release/* or a tag has a group of its own, so
+# none of those is stopped or dropped.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: >-
+    ${{ github.workflow }}-${{ github.event.pull_request.number
+    || (github.event_name == 'push'
+    && startsWith(github.ref, 'refs/heads/')
+    && !startsWith(github.ref, 'refs/heads/release/')
+    && github.ref != 'refs/heads/develop'
+    && github.ref != 'refs/heads/main'
+    && github.ref)
+    || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   test:
