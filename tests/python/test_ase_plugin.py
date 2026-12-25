@@ -93,6 +93,10 @@ def test_matches_eon_reader_on_fixture(tmp_path):
     via_plugin = read(path, index=":", format="readcon-con")
     assert len(via_plugin) == len(via_eon)
     for got, expect in zip(via_plugin, via_eon):
+        # The file has no pbc key. CON-cell.3 reads it as periodic, and ASE's
+        # own reader does not.
+        assert list(got.pbc) == [True, True, True]
+        expect.pbc = True
         _same_atoms(got, expect)
 
 
@@ -301,7 +305,7 @@ def test_each_image_reads_its_own_line_2(tmp_path, make):
     readcon.write_con(str(path), frames)
     images = read(path, index=":", format="readcon-con")
     assert [atoms.get_potential_energy() for atoms in images] == [-1.0, -2.0]
-    assert [atoms.info["energy"] for atoms in images] == [-1.0, -2.0]
+    assert all("energy" not in atoms.info for atoms in images)
     assert [atoms.info["label"] for atoms in images] == ["image 0", "image 1"]
     assert [list(atoms.pbc) for atoms in images] == [
         [False, True, False],
@@ -439,3 +443,46 @@ def test_write_coords_metadata(tmp_path):
     assert [frame.energy for frame in readcon.read_con(full)] == [-1.0, -2.0]
     with pytest.raises(ValueError, match="1 entries for 2 frames"):
         readcon.write_coords(full, positions, masses, cell, metadata=[{}])
+
+
+@pytest.mark.parametrize("index", [":", -1, "::1", slice(0, 1)])
+@pytest.mark.parametrize("extra", ["", ',"label":"no pbc"'], ids=["stock", "metadata"])
+def test_a_missing_pbc_key_is_periodic_on_every_route(tmp_path, index, extra):
+    path = tmp_path / "open.con"
+    readcon.write_con(str(path), [readcon.ConFrame.from_ase(_copper())])
+    lines = path.read_text().splitlines()
+    units = '"units":{"length":"angstrom","energy":"eV"}'
+    lines[1] = '{"con_spec_version":3,"con_spec_minor":1,' + units + extra + "}"
+    path.write_text("\n".join(lines) + "\n")
+    images = read(path, index=index, format="readcon-con")
+    atoms = images[0] if isinstance(images, list) else images
+    assert list(atoms.pbc) == [True, True, True]
+
+
+@pytest.mark.parametrize("index", [":", -1])
+@pytest.mark.parametrize("forces", [False, True], ids=["energy", "energy-forces"])
+def test_a_file_with_an_energy_goes_to_extxyz(tmp_path, index, forces):
+    atoms = _copper()
+    atoms.info["label"] = "kept"
+    results = {"energy": -1.5}
+    if forces:
+        results["forces"] = np.array([[0.1, 0.2, 0.3], [-0.1, -0.2, -0.3]])
+    source, target = tmp_path / "in.con", tmp_path / "out.extxyz"
+    write(source, _with_results(atoms, **results), format="readcon-con")
+    write(target, read(source, index=index, format="readcon-con"))
+    got = read(target)
+    assert got.get_potential_energy() == -1.5
+    assert got.info["label"] == "kept"
+    assert got.arrays["atom_id"].tolist() == [0, 1]
+    if forces:
+        np.testing.assert_allclose(got.get_forces(), results["forces"])
+
+
+def test_a_column_5_value_beyond_int64_is_kept(tmp_path):
+    ids = [2**64 - 1, 3]
+    atoms = [readcon.Atom("Cu", i, 0, 0, atom_id=value) for i, value in enumerate(ids)]
+    frame = readcon.ConFrame(cell=[4, 5, 6], angles=[90, 90, 90], atoms=atoms)
+    readcon.write_con(str(tmp_path / "ids.con"), [frame])
+    for index in (":", slice(-1, None)):
+        (got,) = read(tmp_path / "ids.con", index=index, format="readcon-con")
+        assert [int(value) for value in got.arrays["atom_id"]] == ids
