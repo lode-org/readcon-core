@@ -84,7 +84,9 @@ The builder makes these blocks from the mass of each atom. The symbol stays
 ``H`` because eOn and ASE look up the element by that symbol and take the mass
 from line 9. The blocks need no newer reader. A program that reads only
 version 3, such as eOn 3.7.1, still needs ``frame.spec_version = 3`` before the
-write.
+write. readcon writes a frame only as version 3 or 4: with
+``frame.spec_version = 2`` the file is version 4, and the write says so in a
+``UserWarning``.
 
 Masses within ``1e-8`` of each other are one type. A mass of 0 beside a positive
 mass of the same symbol is a missing mass, and the build returns

@@ -1411,6 +1411,9 @@ pub struct PyConFrame {
     /// Coordinate-bit fingerprint taken when `source_text` was stored.
     /// A later mismatch means an in-place `xyz` store edited the frame.
     source_coord_hash: Option<u64>,
+    /// `spec_version` was set to a major no write has. A frame that was read
+    /// with such a major is not one.
+    unwritten_major: bool,
 }
 
 include!("python_seq.rs");
@@ -1502,6 +1505,7 @@ impl PyConFrame {
             xyz_owned: None,
             source_text: None,
             source_coord_hash: None,
+            unwritten_major: false,
         })
     }
 
@@ -1556,9 +1560,13 @@ impl PyConFrame {
         Ok(shared(slf)?.spec_version)
     }
 
+    /// A write has version 3 or 4. A frame set to a lower version is written
+    /// as version 4, with a `UserWarning`.
     #[setter]
     fn set_spec_version(slf: &Bound<'_, Self>, value: u32) -> PyResult<()> {
-        exclusive(slf)?.spec_version = value;
+        let mut this = exclusive(slf)?;
+        this.spec_version = value;
+        this.unwritten_major = value < 3;
         Ok(())
     }
 
@@ -2698,6 +2706,9 @@ impl PyConFrame {
         canonical: bool,
     ) -> PyResult<()> {
         let this = shared(slf)?;
+        if this.unwritten_major {
+            warn_unwritten_major(py, this.spec_version)?;
+        }
         let frame = this.to_con_frame(py)?;
         let path_owned = path.to_owned();
         py.detach(move || {
@@ -2839,6 +2850,7 @@ impl PyConFrame {
             xyz_owned,
             source_text: None,
             source_coord_hash: None,
+            unwritten_major: false,
         })
     }
 
@@ -2896,6 +2908,7 @@ impl PyConFrame {
             xyz_owned: None,
             source_text: None,
             source_coord_hash: None,
+            unwritten_major: false,
         })
     }
 
@@ -2932,6 +2945,7 @@ impl PyConFrame {
             xyz_owned: None,
             source_text: None,
             source_coord_hash: None,
+            unwritten_major: false,
         })
     }
 
@@ -5978,10 +5992,7 @@ fn con_frame_list_stored(
         {
             let live = snapshot_pyframe(py, frame);
             if let Some(view) = live.slots()[0].as_ref() {
-                let mut owned = view.clone();
-                if let Some((meta, minor_raw)) = metadata_edit(py, frame, view)? {
-                    install_metadata(&mut owned, meta, minor_raw.as_deref());
-                }
+                let owned = binding_frame(py, frame, view)?.unwrap_or_else(|| view.clone());
                 out.push(owned);
                 continue;
             }
@@ -6568,6 +6579,14 @@ fn write_con(
             "append is not supported with comm=",
         ));
     }
+    // More than one pass goes over the frames below.
+    let collected;
+    let frames = if frames.cast::<PyIterator>().is_ok() {
+        collected = PyList::new(py, frames.try_iter()?.collect::<PyResult<Vec<_>>>()?)?;
+        collected.as_any()
+    } else {
+        frames
+    };
     let codec = output_codec(path, compression)?;
     if rewrite && !matches!(codec, OutputCodec::Plain) {
         return Err(pyo3::exceptions::PyValueError::new_err(
@@ -6583,6 +6602,7 @@ fn write_con(
         // A read_con result keeps the parser's frames. Rebuilding each one
         // through ConFrameBuilder changes the bytes the collective writer
         // hashes against the serial write of the same result.
+        warn_unwritten_majors(py, frames)?;
         let rust_frames = if let Ok(list) = frames.cast::<ConFrameList>() {
             con_frame_list_stored(py, list)?
         } else {
@@ -6604,6 +6624,7 @@ fn write_con(
             "append is only supported for an uncompressed file",
         ));
     }
+    warn_unwritten_majors(py, frames)?;
     if let Some(()) = write_stored_list(
         py,
         path,
@@ -6821,6 +6842,49 @@ fn write_con(
     }
 }
 
+/// Says that a file is version 4 although `asked` was set on the frame.
+fn warn_unwritten_major(py: Python<'_>, asked: u32) -> PyResult<()> {
+    let text = format!(
+        "spec_version = {asked} is written as version {}, because readcon writes a frame \
+         only as version 3 or {}. Set spec_version = 3 for a program that does not read \
+         version {}.",
+        crate::CON_SPEC_VERSION,
+        crate::CON_SPEC_VERSION,
+        crate::CON_SPEC_VERSION,
+    );
+    let text = std::ffi::CString::new(text).expect("no NUL in the message");
+    let category = py.get_type::<pyo3::exceptions::PyUserWarning>();
+    PyErr::warn(py, &category, &text, 1)
+}
+
+/// [`warn_unwritten_major`] once for all frames of a write, before the file
+/// is touched. Only a frame that Python has seen can have that choice, so a
+/// `read_con` result builds none here.
+fn warn_unwritten_majors(py: Python<'_>, frames: &Bound<'_, PyAny>) -> PyResult<()> {
+    let asked = if let Ok(list) = frames.cast::<ConFrameList>() {
+        let borrowed = list.borrow();
+        let cache = lock_attached(py, &borrowed.cache);
+        cache.iter().flatten().find_map(|frame| {
+            let frame = shared(frame.bind(py)).ok()?;
+            frame.unwritten_major.then_some(frame.spec_version)
+        })
+    } else {
+        let mut asked = None;
+        for item in frames.try_iter()? {
+            // The write itself names an item that is not a frame.
+            if let Ok(frame) = item?.cast::<PyConFrame>() {
+                let frame = shared(frame)?;
+                if frame.unwritten_major {
+                    asked = Some(frame.spec_version);
+                    break;
+                }
+            }
+        }
+        asked
+    };
+    asked.map_or(Ok(()), |asked| warn_unwritten_major(py, asked))
+}
+
 /// Collective write: every rank passes its own frames (possibly none)
 /// and the file holds them in rank order.
 #[cfg(feature = "mpi")]
@@ -6893,6 +6957,9 @@ fn write_con_string(
     start: usize,
     stop: Option<usize>,
 ) -> PyResult<String> {
+    if frames.cast::<ConFrameList>().is_ok() {
+        warn_unwritten_majors(py, frames)?;
+    }
     if let Some(text) = write_list_string(py, frames, precision, canonical, start, stop)? {
         return Ok(text);
     }
@@ -6903,6 +6970,7 @@ fn write_con_string(
             None => ConFrameWriter::new(&mut buffer),
         }
         .canonical(canonical);
+        let mut warned = false;
         for (index, item) in PyIterator::from_object(frames)?.enumerate() {
             if index < start {
                 continue;
@@ -6914,7 +6982,12 @@ fn write_con_string(
             let frame = item.cast::<PyConFrame>().map_err(|_| {
                 PyTypeError::new_err("frames must be an iterable of readcon.ConFrame objects")
             })?;
-            writer = detach_stamped_pyframe(py, writer, &*shared(frame)?)?;
+            let frame = shared(frame)?;
+            if frame.unwritten_major && !warned {
+                warned = true;
+                warn_unwritten_major(py, frame.spec_version)?;
+            }
+            writer = detach_stamped_pyframe(py, writer, &frame)?;
         }
         flush_writer(&mut writer)?;
     }
@@ -7982,6 +8055,7 @@ fn pyconframe_from_ase(py: Python<'_>, ase_atoms: &Bound<'_, PyAny>) -> PyResult
         xyz_owned: None,
         source_text: None,
         source_coord_hash: None,
+        unwritten_major: false,
     })
 }
 

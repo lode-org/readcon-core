@@ -2,11 +2,18 @@
 // chfl_atom_from_frame locks a process-wide map once per atom. The scan
 // below reads the atoms already stored on the frame.
 
+#include <cmath>
+
 #include "chemfiles/Frame.hpp"
 
 namespace {
 
 constexpr uint64_t kNameCap = 16;
+
+// ConFrameBuilder::TYPE_MASS_ABS_TOL. 0 stands for no mass.
+bool same_mass(double a, double b) {
+    return (a > 0.0) == (b > 0.0) && std::abs(a - b) <= 1e-8;
+}
 
 bool copy_fit(const std::string& src, char* dst) {
     if (src.size() >= kNameCap) {
@@ -19,66 +26,12 @@ bool copy_fit(const std::string& src, char* dst) {
 
 }  // namespace
 
-extern "C" int rc_chemfiles_scan(
-    chemfiles::Frame* frame,
-    uint32_t* sym_of,
-    char names[][kNameCap],
-    double* masses,
-    uint32_t max_kinds,
-    uint32_t* n_kinds,
-    uint32_t* any_extra,
-    uint32_t* any_props
-) {
-    if (frame == nullptr || sym_of == nullptr || names == nullptr || masses == nullptr
-        || n_kinds == nullptr || any_extra == nullptr || any_props == nullptr) {
-        return 1;
-    }
-    *n_kinds = 0;
-    *any_extra = 0;
-    *any_props = 0;
-    uint32_t kinds = 0;
-    uint32_t index = 0;
-    for (const chemfiles::Atom& atom : *frame) {
-        const std::string& name = atom.name();
-        const std::string& type_name = atom.type();
-        const std::string& symbol = !type_name.empty() ? type_name : (!name.empty() ? name : "X");
-        if (name != symbol || (!type_name.empty() && type_name != symbol)) {
-            *any_extra = 1;
-        }
-        if (atom.charge() != 0.0 || atom.properties().size() != 0) {
-            *any_props = 1;
-        }
-        uint32_t kind = kinds;
-        for (uint32_t seen = 0; seen < kinds; ++seen) {
-            if (symbol == names[seen]) {
-                kind = seen;
-                break;
-            }
-        }
-        if (kind == kinds) {
-            if (kinds >= max_kinds || !copy_fit(symbol, names[kinds])) {
-                return 3;
-            }
-            masses[kinds] = 1.0;
-            kinds += 1;
-        }
-        const bool canonical = name == type_name;
-        const double mass = atom.mass();
-        if (mass > 0.0 && (masses[kind] == 1.0 || canonical)) {
-            masses[kind] = mass;
-        }
-        sym_of[index] = kind;
-        index += 1;
-    }
-    *n_kinds = kinds;
-    return 0;
-}
-
 // One slice of a frame. `sym_of` is local to the slice (length end-begin).
-// Callers merge the small kind tables. Same rejection rules as the full scan.
-// `canonical_mass[k]` is 1 when an atom with name == type and a positive
-// mass set kind k's mass. The slice mass then replaces any earlier one, as
-// in the full scan; otherwise it only fills a mass still at 1.0.
+// Callers merge the small kind tables. A kind is one symbol with one mass, as
+// line 9 of a .con file holds one mass per type. An atom without a positive
+// mass gets a kind with mass 0, which the caller resolves.
+// `canonical[k]` is 1 when an atom of kind k has name == type.
+// Status 3 asks for the per-atom walk: a symbol or the table is too large.
 extern "C" int rc_chemfiles_classify_range(
     chemfiles::Frame* frame,
     uint64_t begin,
@@ -86,14 +39,14 @@ extern "C" int rc_chemfiles_classify_range(
     uint32_t* sym_of,
     char names[][kNameCap],
     double* masses,
-    uint8_t* canonical_mass,
+    uint8_t* canonical,
     uint32_t max_kinds,
     uint32_t* n_kinds,
     uint32_t* any_extra,
     uint32_t* any_props
 ) {
     if (frame == nullptr || sym_of == nullptr || names == nullptr || masses == nullptr
-        || canonical_mass == nullptr || n_kinds == nullptr || any_extra == nullptr
+        || canonical == nullptr || n_kinds == nullptr || any_extra == nullptr
         || any_props == nullptr || begin > end || end > frame->size()) {
         return 1;
     }
@@ -112,9 +65,10 @@ extern "C" int rc_chemfiles_classify_range(
         if (atom.charge() != 0.0 || atom.properties().size() != 0) {
             *any_props = 1;
         }
+        const double mass = atom.mass() > 0.0 ? atom.mass() : 0.0;
         uint32_t kind = kinds;
         for (uint32_t seen = 0; seen < kinds; ++seen) {
-            if (symbol == names[seen]) {
+            if (same_mass(mass, masses[seen]) && symbol == names[seen]) {
                 kind = seen;
                 break;
             }
@@ -123,17 +77,12 @@ extern "C" int rc_chemfiles_classify_range(
             if (kinds >= max_kinds || !copy_fit(symbol, names[kinds])) {
                 return 3;
             }
-            masses[kinds] = 1.0;
-            canonical_mass[kinds] = 0;
+            masses[kinds] = mass;
+            canonical[kinds] = 0;
             kinds += 1;
         }
-        const bool canonical = name == type_name;
-        const double mass = atom.mass();
-        if (mass > 0.0 && (masses[kind] == 1.0 || canonical)) {
-            masses[kind] = mass;
-        }
-        if (mass > 0.0 && canonical) {
-            canonical_mass[kind] = 1;
+        if (name == type_name) {
+            canonical[kind] = 1;
         }
         sym_of[index - begin] = kind;
     }
