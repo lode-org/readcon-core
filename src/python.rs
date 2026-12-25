@@ -6936,17 +6936,31 @@ fn warn_unwritten_major(py: Python<'_>, asked: u32) -> PyResult<()> {
     PyErr::warn(py, &category, &text, 1)
 }
 
+/// The first major in `start..stop` of a `read_con` result that no file gets.
+fn unwritten_major_in(
+    py: Python<'_>,
+    list: &Bound<'_, ConFrameList>,
+    start: usize,
+    stop: Option<usize>,
+) -> Option<u32> {
+    let borrowed = list.borrow();
+    let cache = lock_attached(py, &borrowed.cache);
+    let end = stop.unwrap_or(cache.len()).min(cache.len());
+    cache[start.min(end)..end]
+        .iter()
+        .flatten()
+        .find_map(|frame| {
+            let frame = shared(frame.bind(py)).ok()?;
+            frame.unwritten_major.then_some(frame.spec_version)
+        })
+}
+
 /// [`warn_unwritten_major`] once for all frames of a write, before the file
 /// is touched. Only a frame that Python has seen can have that choice, so a
 /// `read_con` result builds none here.
 fn warn_unwritten_majors(py: Python<'_>, frames: &Bound<'_, PyAny>) -> PyResult<()> {
     let asked = if let Ok(list) = frames.cast::<ConFrameList>() {
-        let borrowed = list.borrow();
-        let cache = lock_attached(py, &borrowed.cache);
-        cache.iter().flatten().find_map(|frame| {
-            let frame = shared(frame.bind(py)).ok()?;
-            frame.unwritten_major.then_some(frame.spec_version)
-        })
+        unwritten_major_in(py, list, 0, None)
     } else {
         let mut asked = None;
         for item in frames.try_iter()? {
@@ -7036,8 +7050,10 @@ fn write_con_string(
     start: usize,
     stop: Option<usize>,
 ) -> PyResult<String> {
-    if frames.cast::<ConFrameList>().is_ok() {
-        warn_unwritten_majors(py, frames)?;
+    if let Ok(list) = frames.cast::<ConFrameList>()
+        && let Some(asked) = unwritten_major_in(py, list, start, stop)
+    {
+        warn_unwritten_major(py, asked)?;
     }
     if let Some(text) = write_list_string(py, frames, precision, canonical, start, stop)? {
         return Ok(text);
