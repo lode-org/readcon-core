@@ -170,7 +170,7 @@ for =cargo build --release= in step 3.
 
 | Workflow | File | Trigger | Purpose |
 |---------------------------+----------------------------+--------------------+--------------------------------------------------|
-| Prek | =ci_prek.yml= | push, PR | =prek run -a= (whitespace, ruff, taplo, codespell) |
+| Prek | =policy.yml= | push, PR | =prek run -a= (whitespace, ruff, taplo, codespell) |
 | Documentation | =ci_docs.yml= | push, PR | =pixi r -e docs docbld= then lychee on HTML |
 | C/C++ dist | =ci_cxx.yml= | push, PR | CMake/Meson/pkg-config without cbindgen |
 | Python wheels | =python_wheels.yml= | =v*= tag, PR | Build wheels for 5 platforms, publish to PyPI |
