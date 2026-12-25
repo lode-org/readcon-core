@@ -30,11 +30,23 @@ int main(void) {
     free_rkr_frame_builder(ok);
     free_rkr_frame(frame);
 
+    RKRConFrameBuilder *isotopes = builder();
+    CHECK(isotopes != NULL);
+    CHECK(rkr_frame_add_atom(isotopes, "H", 0.0, 0.0, 0.0, false, 0, 1.0) ==
+          RKR_STATUS_SUCCESS);
+    CHECK(rkr_frame_add_atom(isotopes, "H", 1.0, 0.0, 0.0, false, 1, 2.0) ==
+          RKR_STATUS_SUCCESS);
+    frame = rkr_frame_builder_build(&isotopes);
+    CHECK(frame != NULL);
+    CHECK(isotopes == NULL);
+    free_rkr_frame(frame);
+
+    /* One atom without a mass beside an atom of the same symbol that has one. */
     RKRConFrameBuilder *bad = builder();
     CHECK(bad != NULL);
     CHECK(rkr_frame_add_atom(bad, "H", 0.0, 0.0, 0.0, false, 0, 1.0) ==
           RKR_STATUS_SUCCESS);
-    CHECK(rkr_frame_add_atom(bad, "H", 1.0, 0.0, 0.0, false, 1, 2.0) ==
+    CHECK(rkr_frame_add_atom(bad, "H", 1.0, 0.0, 0.0, false, 1, 0.0) ==
           RKR_STATUS_SUCCESS);
     CHECK(rkr_frame_builder_build(&bad) == NULL);
     CHECK(bad == NULL);
