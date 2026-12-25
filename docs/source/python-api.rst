@@ -283,7 +283,8 @@ or a nudged elastic band (NEB), and returns ``None`` when every frame names the 
 ``frames[0]``. A single frame checks that its ids are unique.
 ``minimum_image_displacements`` returns a ``float64`` array of shape
 ``(N, 3)`` in ``reference`` order. The cell and the periodic flags are the
-reference frame's.
+reference frame's. Each row goes to the closest periodic image, in a cell of
+any shape.
 
 Duplicate ids, a missing or extra id, and a symbol mismatch fail in both
 modes. ``strict=True`` also requires the masses (within ``1e-8``) and the
