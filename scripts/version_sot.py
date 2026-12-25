@@ -142,6 +142,8 @@ _SKIP_PARTS = {
     "docs",
     ".venv",
     "work",
+    # scripts/scratch.sh: another gate can delete its archive during a walk.
+    "scratch",
 }
 
 

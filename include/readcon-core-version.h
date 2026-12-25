@@ -5,10 +5,10 @@
  * https://cog.readthedocs.io/en/latest/
  */
 /* [[[cog exec(open("scripts/cog_inline.py").read()); emit_c_version(cog)]]] */
-#define READCON_CORE_VERSION "0.27.3"
+#define READCON_CORE_VERSION "0.27.4"
 #define READCON_CORE_VERSION_MAJOR 0
 #define READCON_CORE_VERSION_MINOR 27
-#define READCON_CORE_VERSION_PATCH 3
+#define READCON_CORE_VERSION_PATCH 4
 /* [[[end]]] */
 
 #endif

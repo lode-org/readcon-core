@@ -5,6 +5,35 @@ All notable changes to this project will be documented in this file. See [conven
 
 <!-- towncrier release notes start -->
 
+## v0.27.4 - 2026-12-25
+
+### Bugfixes
+
+- A frame can hold H and D together. `ConFrameBuilder::build`, and with it
+  `ConFrame.from_ase` and every write of a built frame, gives each mass of a
+  symbol its own type block instead of returning `MassMismatch`. The symbol
+  stays `H`, so the blocks need no newer reader. `MassMismatch` now means that
+  one atom of a symbol has no positive mass while another has one.
+
+  `reorder_like`, `write_coords` and the ASE `readcon-con` writer no longer
+  give an atom the mass of an earlier atom with the same symbol.
+- `ConFrame.from_ase` stores the energy of the attached calculator. It used to
+  drop it without a warning. The forces are stored as the calculator returns
+  them: an atom held by a constraint used to get a force of 0. A calculation
+  that fails now gives a `RuntimeWarning`.
+- `minimum_image_displacements` and `minimum_image_delta` return the shortest
+  image when all three axes are periodic. They rounded each fraction, which is
+  the shortest image only in a cell with perpendicular vectors. In a hexagonal
+  or a primitive cubic cell about a quarter of random pairs came out too long,
+  in a strongly slanted cell nearly all. A cube or an orthorhombic cell gives
+  the same numbers as before.
+
+### Improved Documentation
+
+- The manual links to its public dashboard, usage figures and citations and
+  lets readers display one sentence per line.
+
+
 ## v0.27.3 - 2026-12-23
 
 ### Features
@@ -2404,6 +2433,7 @@ All notable changes to this project will be documented in this file. See [conven
 - (**version**) v0.1.0 - (fd6972a) - *HaoZeke*
 
 <!-- [[[cog exec(open("scripts/cog_inline.py").read()); emit_changelog_links(cog)]]] -->
+[v0.27.4]: https://github.com/lode-org/readcon-core/compare/v0.27.3...v0.27.4
 [v0.27.3]: https://github.com/lode-org/readcon-core/compare/v0.27.2...v0.27.3
 [v0.27.2]: https://github.com/lode-org/readcon-core/compare/v0.27.1...v0.27.2
 [v0.27.1]: https://github.com/lode-org/readcon-core/compare/v0.27.0...v0.27.1

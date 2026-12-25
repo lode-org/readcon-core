@@ -105,3 +105,15 @@ def test_a_sheared_slab_is_shorter_than_the_unreduced_rounding():
     disp = np.asarray(readcon.minimum_image_displacements(reference, other))
     assert disp[0, 2] == pytest.approx(-0.26009)
     assert np.linalg.norm(disp[0]) < 1.1
+
+
+def test_a_hexagonal_cell_gives_the_shorter_neighbour():
+    reference, other = _pair(
+        (5.0, 5.0, 9.0),
+        (90.0, 90.0, 120.0),
+        [(1.841, 2.095, 8.839)],
+        [(-3.327, 1.988, 0.028)],
+    )
+    disp = np.asarray(readcon.minimum_image_displacements(reference, other))
+    # Rounding each fraction gives 3.876.
+    assert np.linalg.norm(disp[0]) == pytest.approx(2.484, abs=1e-3)

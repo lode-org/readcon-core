@@ -57,6 +57,39 @@ entry is a 0-based ``atom_data`` index pair (optionally with chemfiles-style
 order). It enables tools such as chemfiles selection (``bonds:`` / ``angles:`` /
 ``is_bonded``) when the library is built with ``--features chemfiles``.
 
+.. _isotopes:
+
+Can H and D share a frame?
+--------------------------
+
+Yes. Line 9 holds one mass per type, so each isotope is a type of its own.
+The types repeat the element symbol. The header and the blocks of HDO are:
+
+::
+
+    3
+    1 1 1
+    15.995 1.008 2.014
+    O
+    Coordinates of Component 1
+    0.0 0.0 0.1173 0 0
+    H
+    Coordinates of Component 2
+    0.0 0.7572 -0.4692 0 1
+    H
+    Coordinates of Component 3
+    0.0 -0.7672 -0.4692 0 2
+
+The builder makes these blocks from the mass of each atom. The symbol stays
+``H`` because eOn and ASE look up the element by that symbol and take the mass
+from line 9. The blocks need no newer reader. A program that reads only
+version 3, such as eOn 3.7.1, still needs ``frame.spec_version = 3`` before the
+write.
+
+Masses within ``1e-8`` of each other are one type. A mass of 0 beside a positive
+mass of the same symbol is a missing mass, and the build returns
+``MassMismatch``.
+
 How do I select atoms (and optional bonds) on a CON frame?
 ----------------------------------------------------------
 
@@ -337,7 +370,7 @@ How do I convert between ASE and ``con``?
     ase_list = readcon.read_con_as_ase("trajectory.con")
 
 The conversion preserves ``atom_id`` (via a custom per-atom array),
-velocities, forces (via SinglePointCalculator), masses, and
+velocities, energy and forces (via SinglePointCalculator), masses, and
 constraints (FixAtoms).
 
 Why both ``readcon-core.h`` and ``metatensor.h`` / ``readcon-metatensor.h``?

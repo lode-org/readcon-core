@@ -234,9 +234,11 @@ Velocity data is written automatically when
 Use =ConFrameBuilder= to construct frames programmatically. The
 =atom_id= parameter (6th argument to =add_atom=) is the original atom
 index -- the position of this atom in your input before type-based
-grouping. The builder groups atoms by symbol automatically, but
+grouping. The builder groups atoms by symbol and mass automatically, but
 preserves each atom's =atom_id= so the original ordering can be
-reconstructed.
+reconstructed. Isotopes of one element, such as H and D, are separate
+blocks with the same symbol, see
+[[file:faq.org::#isotopes][the question on isotopes]].
 
 #+begin_src rust
 use readcon_core::types::ConFrameBuilder;
@@ -530,7 +532,7 @@ A hold on every axis is =FixAtoms=. A hold on some axes is
 =FixCartesian= with that mask, for example a Pt(100) adatom held in z
 only. The mask round-trips.
 
-A geometry write of one species and sequential ids uses =write_coords=.
+A geometry write of one species, one mass and sequential ids uses =write_coords=.
 Custom ids, velocities, and =append=True= go through =write_con=.
 
 * Python
@@ -717,12 +719,12 @@ output = readcon.write_con_string(frames, precision=17)
 
 ** ASE Atoms conversion
 
-/Added in v0.4.0.  atom_id, velocity, mass, forces, and per-axis
+/Added in v0.4.0.  atom_id, velocity, mass, energy, forces, and per-axis
 fixed-mask transfer are preserved.
 
 Convert between =ConFrame= and ASE =Atoms= objects.  ASE MUST be
 installed (it is an optional dependency).  The conversion preserves
-atom_id (via a custom per-atom array), velocities, forces, masses,
+atom_id (via a custom per-atom array), velocities, energy, forces, masses,
 and per-axis fixed masks.
 
 #+begin_src python
@@ -784,6 +786,39 @@ frame_back = readcon.ConFrame.from_ase(ase_atoms)
 assert frame_back.has_velocities
 assert frame_back.atoms[0].fixed == frames[0].atoms[0].fixed
 #+end_src
+
+*** Energy and forces in ASE roundtrips
+
+=from_ase()= stores the energy and the forces of the attached calculator,
+and =to_ase()= returns them in a =SinglePointCalculator=.  The stored
+values are the calculator's own, before ASE applies constraints, so an
+atom held by =FixAtoms= keeps its force in the file.  After =to_ase()=,
+=get_forces()= is zero for that atom and
+=get_forces(apply_constraint=False)= gives the stored force.
+
+#+begin_src python
+import readcon
+from ase import Atoms
+from ase.calculators.singlepoint import SinglePointCalculator
+
+atoms = Atoms("H2", [[0, 0, 0], [0, 0, 0.74]], cell=[10, 10, 10], pbc=True)
+atoms.calc = SinglePointCalculator(
+    atoms, energy=-1.25, forces=[[0, 0, 0.5], [0, 0, -0.5]]
+)
+frame = readcon.ConFrame.from_ase(atoms)
+back = readcon.read_con_string(readcon.write_con_string([frame]))[0]
+assert back.energy == -1.25
+assert back.to_ase().get_potential_energy() == -1.25
+#+end_src
+
+A calculator with no result for the current positions computes one.  A
+=SinglePointCalculator= can't, so after a move the frame has no energy
+and no forces.  A calculation that fails gives a =RuntimeWarning=.
+Stress, charges and magnetic moments are not stored.
+
+eOn takes the energy and forces of a file as the result at those
+positions and does not evaluate its own potential there.  Set
+=atoms.calc = None= before =from_ase()= to write only a geometry.
 
 ** Roundtrip test pattern
 

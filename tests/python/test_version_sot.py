@@ -309,8 +309,8 @@ def test_lockstep_gate_does_not_backtrack_or_cross_tables():
     assert "pixi.lock" not in result.stdout + result.stderr
 
 
-def test_marker_files_ignores_venv_and_work_cog_markers():
-    """A CI virtualenv and a work tree are not package cog sources.
+def test_marker_files_ignores_venv_work_and_scratch_cog_markers():
+    """A CI virtualenv, a work tree and a scratch archive are not cog sources.
 
     ``marker_files`` walks the checkout, and a third-party METADATA file
     can contain a cog start marker. Those trees are not version pins.
@@ -321,6 +321,7 @@ def test_marker_files_ignores_venv_and_work_cog_markers():
     planted = (
         ROOT / ".venv" / "lib" / "x" / "METADATA",
         ROOT / "work" / "METADATA",
+        ROOT / "build" / "scratch" / "test-marker-files" / "Cargo.toml.orig",
     )
     for path in planted:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -339,6 +340,7 @@ def test_marker_files_ignores_venv_and_work_cog_markers():
                 parent = parent.parent
     assert ".venv/lib/x/METADATA" not in found
     assert "work/METADATA" not in found
+    assert "build/scratch/test-marker-files/Cargo.toml.orig" not in found
     assert "pyproject.toml" in found
 
 

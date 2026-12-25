@@ -2662,6 +2662,12 @@ impl PyConFrame {
     }
 
     /// Create a ConFrame from an ASE Atoms object.
+    ///
+    /// The energy and the forces of an attached calculator are stored as the
+    /// calculator returns them, without the changes that ASE constraints
+    /// make. A calculator that has no result for the current positions is
+    /// asked to compute it. A calculation that fails raises a
+    /// ``RuntimeWarning``, and the frame has no value for it.
     #[staticmethod]
     fn from_ase(py: Python<'_>, ase_atoms: &Bound<'_, PyAny>) -> PyResult<Self> {
         pyconframe_from_ase(py, ase_atoms)
@@ -3445,6 +3451,17 @@ fn frame_from_arrays(
         return Err("positions, masses and cell disagree".to_string());
     }
     let shared: std::sync::Arc<str> = std::sync::Arc::from(symbol);
+    let mut natms_per_type: Vec<usize> = Vec::new();
+    let mut masses_per_type: Vec<f64> = Vec::new();
+    for &mass in masses {
+        match (natms_per_type.last_mut(), masses_per_type.last()) {
+            (Some(count), Some(&run)) if !ConFrameBuilder::masses_differ(mass, run) => *count += 1,
+            _ => {
+                natms_per_type.push(1);
+                masses_per_type.push(mass);
+            }
+        }
+    }
     let mut atom_data = Vec::with_capacity(n);
     for i in 0..n {
         let base = i * 3;
@@ -3466,9 +3483,9 @@ fn frame_from_arrays(
             boxl: [cell[0], cell[1], cell[2]],
             angles: [cell[3], cell[4], cell[5]],
             postbox_header: ["0 0".to_string(), "0 0".to_string()],
-            natm_types: 1,
-            natms_per_type: vec![n],
-            masses_per_type: vec![masses[0]],
+            natm_types: natms_per_type.len(),
+            natms_per_type,
+            masses_per_type,
             spec_version: 2,
             metadata: crate::types::FrameMeta::from_map(metadata),
             sections: Vec::new(),
@@ -4034,8 +4051,9 @@ fn write_columns(
 /// Write coordinates from contiguous arrays.
 ///
 /// `positions` is `(frames, atoms, 3)`, `masses` is `(frames, atoms)` and
-/// `cell` is `(frames, 6)` with lengths then angles. The GIL is released
-/// while the file is formatted.
+/// `cell` is `(frames, 6)` with lengths then angles. Each run of equal
+/// masses is one type block of `symbol`. The GIL is released while the
+/// file is formatted.
 #[pyfunction]
 #[pyo3(signature = (path, positions, masses, cell, symbol="Cu"))]
 fn write_coords(
@@ -7672,6 +7690,49 @@ fn py_bool_mask(obj: &Bound<'_, PyAny>) -> PyResult<[bool; 3]> {
     Ok([values[0], values[1], values[2]])
 }
 
+/// The unconstrained `energy` or `forces` of the attached calculator.
+///
+/// `None` without a calculator, and when the calculator has no such result
+/// for the current positions. Any other failure warns, because the frame is
+/// then written without a value the caller may expect.
+fn ase_calculator_value<'py, T>(
+    py: Python<'py>,
+    ase_atoms: &Bound<'py, PyAny>,
+    quantity: &str,
+    convert: impl FnOnce(&Bound<'py, PyAny>) -> PyResult<T>,
+) -> PyResult<Option<T>> {
+    if ase_atoms
+        .getattr("calc")
+        .map_or(true, |calc| calc.is_none())
+    {
+        return Ok(None);
+    }
+    let getter = match quantity {
+        "energy" => "get_potential_energy",
+        _ => "get_forces",
+    };
+    let kwargs = [("apply_constraint", false)].into_py_dict(py)?;
+    let value = match ase_atoms.call_method(getter, (), Some(&kwargs)) {
+        Ok(value) if value.is_none() => return Ok(None),
+        Ok(value) => convert(&value),
+        Err(err) => Err(err),
+    };
+    match value {
+        Ok(value) => Ok(Some(value)),
+        // ASE's PropertyNotImplementedError.
+        Err(err) if err.is_instance_of::<pyo3::exceptions::PyNotImplementedError>(py) => Ok(None),
+        Err(err) if err.is_instance_of::<pyo3::exceptions::PyException>(py) => {
+            let message = format!("from_ase stores no {quantity}: {err}");
+            py.import("warnings")?.call_method1(
+                "warn",
+                (message, py.get_type::<pyo3::exceptions::PyRuntimeWarning>()),
+            )?;
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn pyconframe_from_ase(py: Python<'_>, ase_atoms: &Bound<'_, PyAny>) -> PyResult<PyConFrame> {
     // Extract symbols
     let symbols: Vec<String> = ase_atoms.call_method0("get_chemical_symbols")?.extract()?;
@@ -7796,17 +7857,24 @@ fn pyconframe_from_ase(py: Python<'_>, ase_atoms: &Bound<'_, PyAny>) -> PyResult
         .as_ref()
         .is_some_and(|vels| vels.iter().any(|v| v.iter().any(|&c| c != 0.0)));
 
-    // Extract forces from ASE (via calculator results, None if no calculator)
-    let forces: Option<Vec<Vec<f64>>> = ase_atoms
-        .call_method0("get_forces")
-        .ok()
-        .and_then(|f| {
-            if f.is_none() {
-                return None;
-            }
-            f.call_method0("tolist").ok()
-        })
-        .and_then(|f| f.extract().ok());
+    // The calculator's own values, before ASE applies constraints. The fixed
+    // mask is stored too, so `to_ase` can zero a held component again, but a
+    // zero in the file could not give the force back.
+    let forces: Option<Vec<Vec<f64>>> = ase_calculator_value(py, ase_atoms, "forces", |forces| {
+        forces.call_method0("tolist")?.extract()
+    })?;
+    let energy = ase_calculator_value(py, ase_atoms, "energy", |energy| {
+        // NumPy scalars and one-element arrays have `item`, a float does not.
+        let energy: f64 = match energy.call_method0("item") {
+            Ok(item) => item.extract()?,
+            Err(_) => energy.extract()?,
+        };
+        if energy.is_finite() {
+            Ok(energy)
+        } else {
+            Err(PyValueError::new_err(format!("the energy is {energy}")))
+        }
+    })?;
 
     let has_forces = forces.as_ref().is_some_and(|frc| !frc.is_empty());
 
@@ -7875,6 +7943,9 @@ fn pyconframe_from_ase(py: Python<'_>, ase_atoms: &Bound<'_, PyAny>) -> PyResult
         ]
         .into_py_dict(py)?,
     )?;
+    if let Some(energy) = energy {
+        metadata.set_item(meta::ENERGY, energy)?;
+    }
     let snaps: Vec<AtomSnap> = atoms.iter().map(snap_from_datum).collect();
     let meta = py_metadata_to_json_map(metadata.as_any())?;
     let inner = frame_for_storage(
@@ -8545,8 +8616,9 @@ fn frame_for_compute<'a>(
 /// Minimum-image displacement of each reference atom toward the atom in
 /// `other` with the same `atom_id`. Shape `(N, 3)`, reference order.
 ///
-/// The cell and the periodic flags are the reference frame's. An open
-/// axis is not wrapped through the full inverse of that cell.
+/// The cell and the periodic flags are the reference frame's. Each row
+/// goes to the closest periodic image, in a cell of any shape. The images
+/// are taken along the periodic lattice vectors only.
 #[pyfunction]
 #[pyo3(signature = (reference, other, *, strict=true))]
 fn minimum_image_displacements<'py>(
