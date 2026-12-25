@@ -8616,8 +8616,9 @@ fn frame_for_compute<'a>(
 /// Minimum-image displacement of each reference atom toward the atom in
 /// `other` with the same `atom_id`. Shape `(N, 3)`, reference order.
 ///
-/// The cell and the periodic flags are the reference frame's. An open
-/// axis is not wrapped through the full inverse of that cell.
+/// The cell and the periodic flags are the reference frame's. Each row
+/// goes to the closest periodic image, in a cell of any shape. The images
+/// are taken along the periodic lattice vectors only.
 #[pyfunction]
 #[pyo3(signature = (reference, other, *, strict=true))]
 fn minimum_image_displacements<'py>(
