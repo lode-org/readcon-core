@@ -370,7 +370,7 @@ How do I convert between ASE and ``con``?
     ase_list = readcon.read_con_as_ase("trajectory.con")
 
 The conversion preserves ``atom_id`` (via a custom per-atom array),
-velocities, forces (via SinglePointCalculator), masses, and
+velocities, energy and forces (via SinglePointCalculator), masses, and
 constraints (FixAtoms).
 
 Why both ``readcon-core.h`` and ``metatensor.h`` / ``readcon-metatensor.h``?
