@@ -519,9 +519,25 @@ assert list(back.arrays["atom_id"]) == [1]
 A read walks =iter_con(stream=True)= unless the slice needs a length, in
 which case it uses =count_frames= and =ConTrajectory=. A geometry file
 with no per-axis constraint is built from =read_coords=. Each frame keeps
-its own element order, so a later frame stored oxygen-first stays
-oxygen-first and each atom keeps that element's mass. Velocities, forces,
-and a per-axis mask use the frame objects.
+its own line 2, so every image has its own energy, =info=, periodic flags
+and cell vectors. It also keeps its own element order, so a later frame
+stored oxygen-first stays oxygen-first and each atom keeps that element's
+mass. Velocities, forces, a per-axis mask, and units other than Angstrom,
+eV and amu use the frame objects.
+
+A write stores the energy and the forces that =atoms.calc= already has for
+the current positions. It starts no calculation, so call
+=atoms.get_forces()= first when the file should have them. A calculator
+that lacks ASE's =calculation_required= or =get_property= cannot say what
+it has, so a write asks it for both values. For a file that
+is only a starting geometry for another program, set =atoms.calc = None=:
+eOn, for one, uses the energy and the forces of a file that has both.
+
+The energy of a file is a result of =atoms.calc= and is not in
+=atoms.info=, so =ase convert -i readcon-con in.con out.extxyz= writes it.
+A file without a =pbc= key is periodic in all three directions
+(=CON-cell.3=). ASE's own =eon= reader gives such a file no periodic
+direction.
 
 Column 5 is the per-atom array =atom_id=. A read sets
 =atoms.arrays["atom_id"]=. A write puts that array back into column 5.
@@ -532,8 +548,10 @@ A hold on every axis is =FixAtoms=. A hold on some axes is
 =FixCartesian= with that mask, for example a Pt(100) adatom held in z
 only. The mask round-trips.
 
-A geometry write of one species, one mass and sequential ids uses =write_coords=.
-Custom ids, velocities, and =append=True= go through =write_con=.
+A geometry write of one species, one mass and sequential ids uses =write_coords=,
+which stores the energy, =info=, periodic flags and cell vectors of each
+image as well. Custom ids, constraints, forces, velocities, and
+=append=True= go through =write_con=.
 
 * Python
 

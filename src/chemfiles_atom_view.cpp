@@ -24,6 +24,24 @@ bool copy_fit(const std::string& src, char* dst) {
     return true;
 }
 
+// A type such as `1` in a LAMMPS file is a number of the force field.
+bool is_type_number(const std::string& text) {
+    return !text.empty() && text.find_first_not_of("0123456789") == std::string::npos;
+}
+
+// The CON symbol: the type, or the name when the type is missing or is only
+// a number. Rust has the same rule in `con_symbol`.
+const std::string& con_symbol(const std::string& name, const std::string& type_name) {
+    static const std::string kMissing = "X";
+    if (name.empty()) {
+        return type_name.empty() ? kMissing : type_name;
+    }
+    if (type_name.empty() || (is_type_number(type_name) && !is_type_number(name))) {
+        return name;
+    }
+    return type_name;
+}
+
 }  // namespace
 
 // One slice of a frame. `sym_of` is local to the slice (length end-begin).
@@ -58,7 +76,7 @@ extern "C" int rc_chemfiles_classify_range(
         const chemfiles::Atom& atom = (*frame)[static_cast<size_t>(index)];
         const std::string& name = atom.name();
         const std::string& type_name = atom.type();
-        const std::string& symbol = !type_name.empty() ? type_name : (!name.empty() ? name : "X");
+        const std::string& symbol = con_symbol(name, type_name);
         if (name != symbol || (!type_name.empty() && type_name != symbol)) {
             *any_extra = 1;
         }
@@ -104,15 +122,13 @@ extern "C" int rc_chemfiles_matches(
         || end > frame->size()) {
         return 1;
     }
-    static const std::string kMissing = "X";
     for (uint64_t index = begin; index < end; ++index) {
         const chemfiles::Atom& atom = (*frame)[static_cast<size_t>(index)];
         const std::string& name = atom.name();
         const std::string& type_name = atom.type();
-        const std::string& sym =
-            !type_name.empty() ? type_name : (!name.empty() ? name : kMissing);
+        const std::string& sym = con_symbol(name, type_name);
         const double found = atom.mass();
-        if (sym != symbol || name != sym || atom.charge() != 0.0
+        if (sym != symbol || name != sym || (!type_name.empty() && type_name != sym) || atom.charge() != 0.0
             || atom.properties().size() != 0 || (found > 0.0 && found != mass)) {
             *bad = 1;
             return 0;

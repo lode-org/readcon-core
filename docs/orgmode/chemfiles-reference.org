@@ -79,7 +79,8 @@ chemfiles does not convert energies.
 |---|---|
 | Cell vectors | Rows of =lattice_vectors=; lengths and angles on lines 3 and 4. A frame without a cell has no =lattice_vectors= |
 | =pbc= of an extended XYZ comment line | =pbc=. An axis is periodic when its cell vector has a length and this property does not call it open |
-| Atom type and mass | A type block for each mass of a symbol, so H and D under =H= are two blocks =H=. An atom without a mass takes the mass of its symbol, or 1 when no atom has one |
+| Atom type | The symbol. A type that is only a number, as in LAMMPS files, gives way to the element (the chemfiles name). Without an element the number stays the symbol, and Python gives a =UserWarning= |
+| Mass | A type block for each mass of a symbol, so H and D under =H= are two blocks =H=. An atom without a mass takes the mass of its symbol, or 1 when no atom has one |
 | Velocities | =velocities= section |
 | Per-atom property =forces= or =force=, when every atom has it | =forces= section |
 | Frame property with a reserved key, such as =energy=, =time= or =converged= | That key, as a number or a boolean also when the file has it as text |

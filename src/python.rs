@@ -3459,6 +3459,7 @@ fn frame_from_arrays(
     masses: &[f64],
     cell: &[f64],
     symbol: &str,
+    mut metadata: BTreeMap<String, Value>,
 ) -> Result<ConFrame, String> {
     let n = masses.len();
     if positions.len() != n * 3 || cell.len() != 6 || n == 0 {
@@ -3488,7 +3489,8 @@ fn frame_from_arrays(
             i as u64,
         ));
     }
-    let mut metadata = BTreeMap::new();
+    metadata.remove(meta::CON_SPEC_PATCH);
+    metadata.remove(meta::SECTIONS);
     metadata.insert(meta::CON_SPEC_MINOR.to_string(), serde_json::json!(1));
     metadata.insert(meta::CON_SPEC_VERSION.to_string(), serde_json::json!(2));
     Ok(ConFrame {
@@ -3574,15 +3576,18 @@ fn frame_from_arrays(
 /// coordinate block moved into NumPy. Per-frame cell, masses, column 5, and
 /// the fixed mask travel beside that array. `species` is one `(symbol, count)`
 /// run-length list when every frame uses that element order, and one list per
-/// frame when a later frame does not. `parse_s`, `convert_s` and `copy_s`
-/// split the time.
+/// frame when a later frame does not. `metadata` is one dict per frame with
+/// the line-2 keys, except the version and the section list. It is `None`
+/// when no frame has such a key, and it can be `None` when the only such
+/// key is `units` with angstrom and eV. `parse_s`, `convert_s` and `copy_s` split
+/// the time.
 #[pyfunction]
 fn read_coords(py: Python<'_>, path: &str) -> PyResult<Py<PyDict>> {
     let path_owned = path.to_owned();
     let parse_start = std::time::Instant::now();
-    let columns = py
+    let (columns, metadata) = py
         .detach(|| {
-            crate::iterators::read_coord_columns(Path::new(&path_owned), None)
+            crate::iterators::read_coord_columns_with_metadata(Path::new(&path_owned), None)
                 .map_err(box_to_count_fail)
         })
         .map_err(count_fail_to_py)?;
@@ -3626,6 +3631,7 @@ fn read_coords(py: Python<'_>, path: &str) -> PyResult<Py<PyDict>> {
     dict.set_item("species", species)?;
     dict.set_item("has_section", has_section)?;
     dict.set_item("partial_fixed", partial_fixed)?;
+    dict.set_item("metadata", coord_metadata(py, metadata)?)?;
     dict.set_item("n_frames", n_frames)?;
     dict.set_item("n_atoms", n_atoms)?;
     dict.set_item("parse_s", parse_s)?;
@@ -3633,6 +3639,36 @@ fn read_coords(py: Python<'_>, path: &str) -> PyResult<Py<PyDict>> {
     let copy_s = copy_start.elapsed().as_secs_f64();
     dict.set_item("copy_s", copy_s)?;
     Ok(dict.unbind())
+}
+
+/// One dict per frame, or `None` when every dict is empty.
+fn coord_metadata(
+    py: Python<'_>,
+    metadata: Option<Vec<crate::types::FrameMeta>>,
+) -> PyResult<Option<Vec<Py<PyDict>>>> {
+    let maps: Vec<BTreeMap<String, Value>> = metadata
+        .unwrap_or_default()
+        .iter()
+        .map(|line| {
+            let mut map = line.to_map();
+            for key in [
+                meta::CON_SPEC_VERSION,
+                meta::CON_SPEC_MINOR,
+                meta::CON_SPEC_PATCH,
+                meta::SECTIONS,
+            ] {
+                map.remove(key);
+            }
+            map
+        })
+        .collect();
+    if maps.iter().all(BTreeMap::is_empty) {
+        return Ok(None);
+    }
+    maps.iter()
+        .map(|map| json_map_to_py_dict(py, map))
+        .collect::<PyResult<_>>()
+        .map(Some)
 }
 
 struct PackedColumns {
@@ -4066,10 +4102,12 @@ fn write_columns(
 ///
 /// `positions` is `(frames, atoms, 3)`, `masses` is `(frames, atoms)` and
 /// `cell` is `(frames, 6)` with lengths then angles. Each run of equal
-/// masses is one type block of `symbol`. The GIL is released while the
-/// file is formatted.
+/// masses is one type block of `symbol`. `metadata` is one dict per frame
+/// for line 2, for example `{"energy": -1.0, "pbc": [True, True, True]}`.
+/// The writer sets the version and the section list itself. The GIL is
+/// released while the file is formatted.
 #[pyfunction]
-#[pyo3(signature = (path, positions, masses, cell, symbol="Cu"))]
+#[pyo3(signature = (path, positions, masses, cell, symbol="Cu", metadata=None))]
 fn write_coords(
     py: Python<'_>,
     path: &str,
@@ -4077,6 +4115,7 @@ fn write_coords(
     masses: PyReadonlyArray2<'_, f64>,
     cell: PyReadonlyArray2<'_, f64>,
     symbol: &str,
+    metadata: Option<Vec<Bound<'_, PyAny>>>,
 ) -> PyResult<Py<PyDict>> {
     let copy_start = std::time::Instant::now();
     let shape = positions.dims();
@@ -4089,6 +4128,19 @@ fn write_coords(
     {
         return Err(PyValueError::new_err("positions, masses and cell disagree"));
     }
+    let mut metadata = match metadata {
+        Some(dicts) if dicts.len() != n_frames => {
+            return Err(PyValueError::new_err(format!(
+                "metadata has {} entries for {n_frames} frames",
+                dicts.len()
+            )));
+        }
+        Some(dicts) => dicts
+            .iter()
+            .map(py_metadata_to_json_map)
+            .collect::<PyResult<Vec<_>>>()?,
+        None => Vec::new(),
+    };
     let pos_owned = SharedColumn::from_array(
         positions.as_any(),
         "positions",
@@ -4117,6 +4169,10 @@ fn write_coords(
                 &mass_owned[m..m + n_atoms],
                 &cell_owned[c..c + 6],
                 &symbol_owned,
+                metadata
+                    .get_mut(index)
+                    .map(std::mem::take)
+                    .unwrap_or_default(),
             )?;
             frames.push(frame);
         }
@@ -10864,6 +10920,43 @@ fn read_pdb<'py>(
     ))
 }
 
+/// Says that a file has type numbers and no element. The numbers stay the
+/// symbols, because nothing in the file tells the element.
+fn warn_type_numbers(py: Python<'_>, frames: &[ConFrame]) -> PyResult<()> {
+    let mut numbers = std::collections::BTreeSet::new();
+    for frame in frames {
+        let mut start = 0;
+        for &count in &frame.header.natms_per_type {
+            // Every atom of a type block has the symbol of the first.
+            if let Some(atom) = frame.atom_data.get(start) {
+                let symbol: &str = atom.symbol.as_ref();
+                if !symbol.is_empty() && symbol.bytes().all(|byte| byte.is_ascii_digit()) {
+                    numbers.insert(symbol);
+                }
+            }
+            start += count;
+        }
+    }
+    if numbers.is_empty() {
+        return Ok(());
+    }
+    let shown: Vec<&str> = numbers.iter().copied().take(5).collect();
+    let more = if numbers.len() > shown.len() {
+        ", ..."
+    } else {
+        ""
+    };
+    let text = format!(
+        "the file has atom types {}{more} and no element for them, so these numbers are the \
+         symbols. Add an element column to the LAMMPS dump, or pass a file that has the \
+         elements as topology.",
+        shown.join(", "),
+    );
+    let text = std::ffi::CString::new(text).expect("no NUL in the message");
+    let category = py.get_type::<pyo3::exceptions::PyUserWarning>();
+    PyErr::warn(py, &category, &text, 1)
+}
+
 /// Read frames from a chemfiles-supported path (XYZ, PDB, GRO, …)
 /// into CON :class:`ConFrame` values.
 ///
@@ -10877,6 +10970,10 @@ fn read_pdb<'py>(
 /// ``n_threads`` of ``None`` or ``0`` keeps the machine worker count, capped
 /// at 8. ``1`` scans a frame of at least 65536 atoms on one worker. A larger
 /// count is capped at 64.
+///
+/// An atom gets its chemfiles type as symbol. A type that is only a number,
+/// as in LAMMPS files, gives way to the element column. Without an element
+/// the number stays, and a ``UserWarning`` says so.
 ///
 /// Raises ``RuntimeError`` if this wheel was built without chemfiles (install
 /// ``readcon-chemfiles``), ``OSError`` on I/O failure, ``ValueError`` on bad frames.
@@ -10902,6 +10999,7 @@ fn read_chemfiles(
             con_frames_from_trajectory_path_with_threads(Path::new(&path_owned), &opts, n_threads)
         })
         .map_err(chemfiles_err_to_py)?;
+    warn_type_numbers(py, &frames)?;
     // Move the frames. Cloning would box a coordinate triple per atom.
     frames
         .into_iter()
@@ -10919,6 +11017,7 @@ fn read_chemfiles_first(py: Python<'_>, path: &str) -> PyResult<PyConFrame> {
     let frame = py
         .detach(|| con_frame_from_trajectory_path(Path::new(&path_owned)))
         .map_err(chemfiles_err_to_py)?;
+    warn_type_numbers(py, std::slice::from_ref(&frame))?;
     PyConFrame::from_owned(py, frame)
 }
 
@@ -10930,6 +11029,7 @@ fn read_chemfiles_nth(py: Python<'_>, path: &str, index: usize) -> PyResult<PyCo
     let frame = py
         .detach(|| con_frame_from_trajectory_path_nth(Path::new(&path_owned), index))
         .map_err(chemfiles_err_to_py)?;
+    warn_type_numbers(py, std::slice::from_ref(&frame))?;
     PyConFrame::from_owned(py, frame)
 }
 
@@ -10963,6 +11063,7 @@ fn read_chemfiles_memory(
     let frames = py
         .detach(|| con_frames_from_memory_with(&data_owned, &format_owned, &opts))
         .map_err(chemfiles_err_to_py)?;
+    warn_type_numbers(py, &frames)?;
     frames
         .into_iter()
         .map(|frame| PyConFrame::from_owned(py, frame))

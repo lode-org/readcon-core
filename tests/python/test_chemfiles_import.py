@@ -5,6 +5,7 @@ Skips when the wheel is lean (has_chemfiles_support is False).
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -212,3 +213,79 @@ def test_hydrogen_and_deuterium_keep_their_masses(tmp_path: Path):
         ("H", 1.008),
         ("H", 2.014),
     ]
+
+
+def _lammps_dump(path: Path, columns: str, rows: list[str]) -> str:
+    path.write_text(
+        f"ITEM: TIMESTEP\n0\nITEM: NUMBER OF ATOMS\n{len(rows)}\n"
+        "ITEM: BOX BOUNDS pp pp pp\n0.0 10.0\n0.0 10.0\n0.0 10.0\n"
+        f"ITEM: ATOMS {columns}\n" + "\n".join(rows) + "\n",
+        encoding="utf-8",
+    )
+    return str(path)
+
+
+def test_an_element_column_names_the_atoms_of_numbered_types(tmp_path: Path):
+    dump = _lammps_dump(
+        tmp_path / "hdo.lammpstrj",
+        "id type element mass x y z",
+        ["1 1 O 15.999 5 5 5", "2 2 H 1.008 6 6 5", "3 3 H 2.014 4 6 5"],
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        (frame,) = readcon.read_chemfiles(dump)
+        first = readcon.read_chemfiles_first(dump)
+    for got in (frame, first):
+        assert [(atom.symbol, atom.mass) for atom in got.atoms] == [
+            ("O", 15.999),
+            ("H", 1.008),
+            ("H", 2.014),
+        ]
+    assert frame.select_atoms('type "3"') == [2]
+    assert frame.select_atoms("name H") == [1, 2]
+
+
+@pytest.mark.parametrize("element", [True, False])
+def test_a_wide_frame_of_numbered_types_is_the_same_at_every_thread_count(
+    tmp_path: Path, element: bool
+):
+    n = 70_000
+    if element:
+        rows = [f"{i + 1} {i % 2 + 1} {'HO'[i % 2]} 1 1 1" for i in range(n)]
+    else:
+        rows = [f"{i + 1} {i % 2 + 1} 1 1 1" for i in range(n)]
+    dump = _lammps_dump(
+        tmp_path / "wide.lammpstrj",
+        "id type element x y z" if element else "id type x y z",
+        rows,
+    )
+    expected = {"H", "O"} if element else {"1", "2"}
+    for threads in (1, 4):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            (frame,) = readcon.read_chemfiles(dump, n_threads=threads)
+        assert {atom.symbol for atom in frame.atoms} == expected
+
+
+def test_type_numbers_without_an_element_stay_and_warn(tmp_path: Path):
+    dump = _lammps_dump(
+        tmp_path / "typed.lammpstrj", "id type x y z", ["1 1 5 5 5", "2 2 6 6 5"]
+    )
+    text = Path(dump).read_text(encoding="utf-8")
+    for read in (
+        lambda: readcon.read_chemfiles(dump)[0],
+        lambda: readcon.read_chemfiles_first(dump),
+        lambda: readcon.read_chemfiles_nth(dump, 0),
+        lambda: readcon.read_chemfiles_memory(text, "LAMMPS")[0],
+    ):
+        with pytest.warns(UserWarning, match="atom types 1, 2 and no element") as seen:
+            frame = read()
+        assert len(seen) == 1
+        assert [atom.symbol for atom in frame.atoms] == ["1", "2"]
+
+    topology = tmp_path / "oh.xyz"
+    topology.write_text("2\n\nO 0 0 0\nH 0 0 0\n", encoding="utf-8")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        (frame,) = readcon.read_chemfiles(dump, topology=str(topology))
+    assert [atom.symbol for atom in frame.atoms] == ["O", "H"]
