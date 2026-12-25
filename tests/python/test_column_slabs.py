@@ -693,8 +693,8 @@ def _assert_section_error_parity(tmp_path: Path) -> None:
         ),
         "vel-empty.con": (
             _section_file(None, 1, ["Cu", "Velocities of Component 1", ""]),
-            readcon.InvalidVectorLength,
-            empty,
+            readcon.IncompleteFrame,
+            "file ended unexpectedly while reading atom data",
         ),
         "declared-vel-empty.con": (
             _section_file("velocities", 1, ["Cu", "Velocities of Component 1", ""]),
@@ -753,10 +753,11 @@ def _assert_section_error_parity(tmp_path: Path) -> None:
     for name, (payload, cls, message) in cases.items():
         path = tmp_path / name
         path.write_bytes(payload)
-        _assert_error_parity(path, cls, message, 0)
+        frame = int(cls is readcon.IncompleteFrame)
+        _assert_error_parity(path, cls, message, frame)
         gzip_path = tmp_path / f"{name}.gz"
         gzip_path.write_bytes(gzip.compress(payload, mtime=0))
-        _assert_error_parity(gzip_path, cls, message, 0)
+        _assert_error_parity(gzip_path, cls, message, frame)
 
 
 def _complete_section(section: str | None) -> list[str]:
@@ -784,7 +785,8 @@ def _framed_section(
 # Empty force row, empty velocity row, and a declared section that ends on
 # its label. Each one is built at frame 0 and frame 1. The old reader
 # reported IncompleteSection for the empty row and the previous line for
-# the short section.
+# the short section. An undeclared block with an empty row is not a velocity
+# block, so its blank line opens the next frame and the error is there.
 _SECTION_ERROR_CASES = (
     (
         "forces",
@@ -795,8 +797,8 @@ _SECTION_ERROR_CASES = (
     (
         None,
         ["Cu", "Velocities of Component 1", ""],
-        "InvalidVectorLength",
-        "expected 5 values on line, found 0",
+        "IncompleteFrame",
+        "file ended unexpectedly while reading atom data",
     ),
     (
         "energies",
@@ -828,12 +830,78 @@ def test_section_errors_match_read_con(
     cls = getattr(readcon, exc_name)
     label = section or "legacy-vel"
     payload = _framed_section(section, tail, frame)
+    frame += section is None
     path = tmp_path / f"{label}-f{frame}.con"
     path.write_bytes(payload)
     _assert_error_parity(path, cls, message, frame)
     gzip_path = tmp_path / f"{label}-f{frame}.con.gz"
     gzip_path.write_bytes(gzip.compress(payload, mtime=0))
     _assert_error_parity(gzip_path, cls, message, frame)
+
+
+def _rows(n_atoms: int, row: str) -> list[str]:
+    return [f"{row} 0 {atom}" for atom in range(n_atoms)]
+
+
+def test_legacy_velocities_longer_than_the_read_window(tmp_path: Path) -> None:
+    """A velocity block cut by the read window is still that frame's block."""
+    import readcon
+
+    path = tmp_path / "window.con"
+    for n_atoms in (60, 140, 200, 260, 400, 900):
+        frame = [
+            "title",
+            '{"con_spec_version":2,"energy":1.5}',
+            "10.0 10.0 10.0",
+            "90.0 90.0 90.0",
+            "",
+            "",
+            "1",
+            str(n_atoms),
+            "63.546",
+            "Cu",
+            "Coordinates of Component 1",
+            *_rows(n_atoms, "0.100000 0.200000 0.300000"),
+            "",
+            "Cu",
+            "Velocities of Component 1",
+            *_rows(n_atoms, "0.010000 0.020000 0.030000"),
+        ]
+        path.write_text("\n".join(frame * 3) + "\n")
+        expected = np.stack([frame.vel for frame in readcon.read_con(str(path))])
+        for threads in (1, 2, 4):
+            slabs = readcon.read_column_slabs(str(path), n_threads=threads)
+            np.testing.assert_array_equal(slabs["velocities"], expected)
+
+
+@pytest.mark.parametrize(
+    ("find", "replace"),
+    [
+        (b"seed", b"\xef\xbb\xbfseed"),
+        (b"\nCu\nEnergies", b"\n\xff\nEnergies"),
+        (b"0.010000 0 0", b"0.010000 0 0\x0c"),
+        (b"0.010000 0 0", b"\x0c"),
+        (b"0.010000 0 0\n", b"0.010000 0 0 7\r"),
+        (b"\nCu\nEnergies of Component 1\n0.010000 0 0\n", b"\n"),
+    ],
+    ids=["bom", "utf8-symbol", "ff-id", "ff-row", "cr-at-eof", "blank-at-eof"],
+)
+def test_bad_bytes_match_read_con(tmp_path: Path, find: bytes, replace: bytes) -> None:
+    """A byte the frame reader rejects is the same error here."""
+    import readcon
+
+    payload = _section_file("energies", 1, _complete_section("energies"))
+    assert payload.count(find) == 1
+    path = tmp_path / "bad.con"
+    path.write_bytes(payload.replace(find, replace))
+    with pytest.raises(readcon.ConError) as reader:
+        readcon.read_con(str(path), n_threads=1)
+    for threads in (1, 2, 4):
+        with pytest.raises(type(reader.value)) as slabs:
+            readcon.read_column_slabs(str(path), n_threads=threads)
+        assert str(slabs.value) == str(reader.value)
+        assert slabs.value.line == reader.value.line
+        assert slabs.value.frame_index == reader.value.frame_index
 
 
 def _assert_coord_error(path: Path, cls: type, message: str, line: int) -> None:

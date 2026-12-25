@@ -359,10 +359,9 @@ fn bare(positions: &mut [f64]) -> Slabs<'_> {
 }
 
 fn reader_rejects(bytes: &[u8]) {
-    let err = ConFrameIterator::from_bytes(bytes)
-        .next()
-        .expect("a frame")
-        .is_err();
+    // A block that is not a legacy velocity block is the next frame, so the
+    // error can be on frame 1.
+    let err = ConFrameIterator::from_bytes(bytes).any(|frame| frame.is_err());
     assert!(err, "the frame reader accepted a bad header");
 }
 

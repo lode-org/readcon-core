@@ -198,8 +198,13 @@ fn take_frame(buf: &[u8], eof: bool) -> Result<Option<(ConFrame, usize)>, ()> {
         return Ok(None);
     }
     let mut it = ConFrameIterator::from_bytes(text);
+    if !eof {
+        it.mark_prefix();
+    }
     match it.next_with_end() {
-        Some(Ok((frame, end))) if eof || settled(text, end) => Ok(Some((frame, end))),
+        Some(Ok((frame, end))) if eof || (settled(text, end) && !it.needs_more()) => {
+            Ok(Some((frame, end)))
+        }
         Some(Ok(_)) => Ok(None),
         Some(Err(_)) if eof => Err(()),
         Some(Err(_)) => Ok(None),
@@ -227,10 +232,13 @@ fn skip_frame(buf: &[u8], eof: bool) -> Result<Option<usize>, ()> {
         return Ok(None);
     }
     let mut it = ConFrameIterator::from_bytes(text);
+    if !eof {
+        it.mark_prefix();
+    }
     match it.forward() {
         Some(Ok(())) => {
             let end = it.byte_pos();
-            if eof || settled(text, end) {
+            if eof || (settled(text, end) && !it.needs_more()) {
                 Ok(Some(end))
             } else {
                 Ok(None)
@@ -1265,7 +1273,8 @@ fn parse_row(
 }
 
 fn scalar_row(line: &[u8], spec: u32) -> Result<f64, ()> {
-    let text = line_str(line)?;
+    // A form feed is part of the field (CON-file.4), so the row is not trimmed.
+    let text = std::str::from_utf8(line).map_err(|_| ())?;
     let (value, _, _) = crate::parser::parse_scalar_section_row(text, spec).map_err(|_| ())?;
     Ok(value)
 }
@@ -1508,6 +1517,9 @@ struct StockFrame {
 enum FrameErr {
     NotStock,
     Bad(crate::error::ParseError),
+    /// The frame ended, and the one after it does not parse. The line is
+    /// 1-based in the file.
+    Next(crate::error::ParseError, u32),
 }
 
 fn append_line(prefix: &mut Vec<u8>, header: &mut String, line: &[u8], in_header: bool) {
@@ -1518,6 +1530,14 @@ fn append_line(prefix: &mut Vec<u8>, header: &mut String, line: &[u8], in_header
             header.push_str(text);
             header.push('\n');
         }
+    }
+}
+
+/// The next line, or [`FrameErr::NotStock`] when the file ends.
+fn stock_line<R: Read>(lines: &mut LineIn<R>, scratch: &mut Vec<u8>) -> Result<(), FrameErr> {
+    match lines.next_line(scratch) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) | Err(()) => Err(FrameErr::NotStock),
     }
 }
 
@@ -1535,13 +1555,7 @@ fn read_stock_frame<R: Read>(
     let mut prefix = Vec::new();
     let mut header_text = String::new();
     append_line(&mut prefix, &mut header_text, seed, true);
-    let pull = |lines: &mut LineIn<R>, scratch: &mut Vec<u8>| -> Result<(), FrameErr> {
-        match lines.next_line(scratch) {
-            Ok(Some(_)) => Ok(()),
-            Ok(None) | Err(()) => Err(FrameErr::NotStock),
-        }
-    };
-    pull(lines, scratch)?;
+    stock_line(lines, scratch)?;
     let meta = scratch.clone();
     append_line(&mut prefix, &mut header_text, &meta, true);
     let Some(plan) = stock_plan(&meta) else {
@@ -1549,10 +1563,10 @@ fn read_stock_frame<R: Read>(
     };
     let spec = spec_of(&meta).map_err(|_| FrameErr::NotStock)?;
     for _ in 0..4 {
-        pull(lines, scratch)?;
+        stock_line(lines, scratch)?;
         append_line(&mut prefix, &mut header_text, scratch, true);
     }
-    pull(lines, scratch)?;
+    stock_line(lines, scratch)?;
     append_line(&mut prefix, &mut header_text, scratch, true);
     let types =
         crate::parser::parse_count_line(line_str(scratch).map_err(|_| FrameErr::NotStock)?, 1)
@@ -1561,7 +1575,7 @@ fn read_stock_frame<R: Read>(
     if natm_types == 0 {
         return Err(FrameErr::NotStock);
     }
-    pull(lines, scratch)?;
+    stock_line(lines, scratch)?;
     append_line(&mut prefix, &mut header_text, scratch, true);
     let counts = crate::parser::parse_count_line(
         line_str(scratch).map_err(|_| FrameErr::NotStock)?,
@@ -1582,7 +1596,7 @@ fn read_stock_frame<R: Read>(
     if expected.is_some_and(|want| want != n_atoms) {
         return Err(FrameErr::NotStock);
     }
-    pull(lines, scratch)?;
+    stock_line(lines, scratch)?;
     append_line(&mut prefix, &mut header_text, scratch, true);
     if crate::parser::parse_line_of_n_f64(
         line_str(scratch).map_err(|_| FrameErr::NotStock)?,
@@ -1590,6 +1604,12 @@ fn read_stock_frame<R: Read>(
     )
     .is_err()
     {
+        return Err(FrameErr::NotStock);
+    }
+    // The same header parse the frame reader uses. A box line that is not
+    // three floats is not this path. It runs before the rows, so a bad
+    // header is reported ahead of a bad row.
+    if header_of(header_text.as_bytes()).is_err() {
         return Err(FrameErr::NotStock);
     }
     let reserve = match atom_reserve(n_atoms, lines.row_budget()) {
@@ -1618,10 +1638,10 @@ fn read_stock_frame<R: Read>(
     let mut atom = 0usize;
     let mut default_id = 0u64;
     for (component, count) in counts.iter().enumerate() {
-        pull(lines, scratch)?;
+        stock_line(lines, scratch)?;
         append_line(&mut prefix, &mut header_text, scratch, false);
         let symbol = Arc::<str>::from(line_str(scratch).map_err(|_| FrameErr::NotStock)?.trim());
-        pull(lines, scratch)?;
+        stock_line(lines, scratch)?;
         append_line(&mut prefix, &mut header_text, scratch, false);
         let label = line_str(scratch).map_err(|_| FrameErr::NotStock)?;
         if !coord_label(label, component) {
@@ -1683,11 +1703,6 @@ fn read_stock_frame<R: Read>(
         }
     }
     if atom != n_atoms {
-        return Err(FrameErr::NotStock);
-    }
-    // The same header parse the frame reader uses. A box line that is not
-    // three floats is not this path.
-    if header_of(header_text.as_bytes()).is_err() {
         return Err(FrameErr::NotStock);
     }
     let sections = if plan.is_empty() {
@@ -1779,11 +1794,16 @@ fn atom_reserve(n_atoms: usize, max_rows: Option<usize>) -> Option<usize> {
     }
 }
 
-/// A blank line, then `Velocities of Component N`, after the coordinates.
+/// Lines of a frame that hold its cell: two of text, the box, the angles,
+/// and two more of text.
+const CELL_LINES: usize = 6;
+
+/// A blank line, then a complete legacy velocity block, after the coordinates.
 ///
-/// Returns whether that section was present. A following frame is put
-/// back. A blank that is not a velocity block is not stock. Rows are
-/// written when `dest` has a velocity slab and are not kept otherwise.
+/// Returns whether that block was present. A line of text is put back: it
+/// opens the next frame. The frame reader opens the block only when every
+/// label matches and every row has five fields. Otherwise the blank is line
+/// 1 of the next frame.
 fn read_velocity_section<R: Read>(
     lines: &mut LineIn<R>,
     scratch: &mut Vec<u8>,
@@ -1804,77 +1824,118 @@ fn read_velocity_section<R: Read>(
         lines.push_line(&line, raw);
         return Ok(false);
     }
-    let symbol_raw = match lines.next_line(scratch) {
+    let blank_line = lines.line_no;
+    let mut head = vec![scratch.clone()];
+    match lines.next_line(scratch) {
         Ok(None) => return Ok(false),
-        Ok(Some(raw)) => raw,
+        Ok(Some(_)) => head.push(scratch.clone()),
         Err(()) => return Err(FrameErr::NotStock),
-    };
+    }
     if matches!(line_kind(scratch), LineKind::Soft) {
-        let _ = symbol_raw;
         return match soft_rest(lines, scratch) {
             Ok(true) => Ok(false),
             Ok(false) | Err(()) => Err(FrameErr::NotStock),
         };
     }
-    let Some(total) = counted_atoms(counts) else {
-        return Err(FrameErr::NotStock);
+    match read_legacy_block(lines, scratch, counts, spec, dest, &mut head) {
+        Ok(()) => Ok(true),
+        Err(FrameErr::NotStock) => Err(next_frame_error(lines, scratch, head, blank_line)),
+        Err(error) => Err(error),
+    }
+}
+
+/// The block after its first symbol line, which is in `scratch`.
+///
+/// `NotStock` means there is no such block. A row of five fields that does
+/// not parse is an error only when the rest of the block is there. `head`
+/// keeps the first [`CELL_LINES`] lines from the blank on.
+fn read_legacy_block<R: Read>(
+    lines: &mut LineIn<R>,
+    scratch: &mut Vec<u8>,
+    counts: &[usize],
+    spec: u32,
+    dest: Option<&FrameDest>,
+    head: &mut Vec<Vec<u8>>,
+) -> Result<(), FrameErr> {
+    let mut next = |lines: &mut LineIn<R>, scratch: &mut Vec<u8>| {
+        stock_line(lines, scratch)?;
+        if head.len() < CELL_LINES {
+            head.push(scratch.clone());
+        }
+        Ok(())
     };
-    let mut pending = Some(scratch.clone());
-    let mut section_atom = 0usize;
+    let mut atom = 0usize;
+    let mut bad = None;
     for (component, count) in counts.iter().enumerate() {
-        if pending.is_none() {
-            match lines.next_line(scratch) {
-                Ok(Some(_)) => {}
-                Ok(None) | Err(()) => return Err(FrameErr::NotStock),
-            }
+        if component > 0 {
+            next(lines, scratch)?;
         }
-        pending = None;
-        match lines.next_line(scratch) {
-            Ok(Some(_)) => {}
-            Ok(None) | Err(()) => return Err(FrameErr::NotStock),
-        }
-        let label = line_str(scratch).map_err(|_| FrameErr::NotStock)?;
-        if !section_label(label, "Velocities", component) {
-            // A component label that is not velocities is the same
-            // `IncompleteSection` the frame reader reports. `NotStock`
-            // would read every following row into one buffer first.
-            if crate::parser::line_has_component_label(label) {
-                return Err(FrameErr::Bad(crate::error::ParseError::IncompleteSection(
-                    "velocities".into(),
-                )));
-            }
+        let symbol = std::str::from_utf8(scratch).map_err(|_| FrameErr::NotStock)?;
+        if symbol.trim_start().starts_with('{') {
             return Err(FrameErr::NotStock);
         }
-        if !rows_fit(section_atom, *count, total) {
+        next(lines, scratch)?;
+        let label = line_str(scratch).map_err(|_| FrameErr::NotStock)?;
+        if !section_label(label, "Velocities", component) {
             return Err(FrameErr::NotStock);
         }
         for _ in 0..*count {
-            match lines.next_line(scratch) {
-                Ok(Some(_)) => {}
-                Ok(None) | Err(()) => return Err(FrameErr::NotStock),
+            next(lines, scratch)?;
+            if !crate::parser::has_five_utf8_tokens(scratch) {
+                return Err(FrameErr::NotStock);
             }
-            // An empty line is a row of no fields. `parse_vector_row_at`
-            // reports that as `IncompleteFrame`, and rewriting it would
-            // name the section instead of the missing values.
-            empty_vector_row(scratch)?;
-            let xyz = match crate::parser::parse_vector_row_at(scratch, 0, spec) {
-                Ok(((xyz, _, _), _)) => xyz,
-                // NotStock would drop the line and the caller would read
-                // the rest of the file into one buffer before reporting it.
-                Err(error) => return Err(section_row_err(error, "velocities")),
-            };
-            if let Some(dest) = dest {
-                let ptr = dest.velocities.ok_or(FrameErr::NotStock)?;
-                write_xyz(ptr, section_atom, xyz);
+            match crate::parser::parse_vector_row_at(scratch, 0, spec) {
+                Ok(((xyz, _, _), _)) => {
+                    if let Some(dest) = dest {
+                        write_xyz(dest.velocities.ok_or(FrameErr::NotStock)?, atom, xyz);
+                    }
+                }
+                Err(error) if bad.is_none() => bad = Some((error, lines.line_no)),
+                Err(_) => {}
             }
-            section_atom += 1;
+            atom += 1;
         }
     }
-    let _ = symbol_raw;
-    if section_atom != total {
-        return Err(FrameErr::NotStock);
+    match bad {
+        Some((error, line)) => {
+            // The scan stops here, so the cursor names the bad row.
+            lines.line_no = line;
+            Err(FrameErr::Bad(error))
+        }
+        None => Ok(()),
     }
-    Ok(true)
+}
+
+/// The frame reader's error for a frame that opens with `head`.
+///
+/// `head` starts on file line `first`. Its cell lines settle the error
+/// without the rest of the file. An error that more lines could change is
+/// [`FrameErr::NotStock`], unless the file ends here.
+fn next_frame_error<R: Read>(
+    lines: &mut LineIn<R>,
+    scratch: &mut Vec<u8>,
+    mut head: Vec<Vec<u8>>,
+    first: u32,
+) -> FrameErr {
+    while head.len() < CELL_LINES {
+        match lines.next_line(scratch) {
+            Ok(Some(_)) => head.push(scratch.clone()),
+            Ok(None) => break,
+            Err(()) => return FrameErr::NotStock,
+        }
+    }
+    let ended = head.len() < CELL_LINES;
+    let mut text = head.join(&b'\n');
+    text.push(b'\n');
+    let mut it = ConFrameIterator::from_bytes(&text);
+    it.follows_legacy_frame = true;
+    match it.next() {
+        Some(Err(error)) if ended || !needs_more_input(&error) => {
+            let line = it.error_line(&error).saturating_add(first - 1);
+            FrameErr::Next(error, line)
+        }
+        _ => FrameErr::NotStock,
+    }
 }
 
 /// `true` when every line still in `lines` is soft whitespace.
@@ -1954,6 +2015,13 @@ fn scan_stock_lines<R: Read>(src: R, budget: Option<u64>) -> Result<LineScan, Li
                             error,
                             line: lines.line_no,
                             frame: frames as u64,
+                        });
+                    }
+                    Err(FrameErr::Next(error, line)) => {
+                        return Err(LineFail::Row {
+                            error,
+                            line,
+                            frame: frames as u64 + 1,
                         });
                     }
                 }
@@ -2273,8 +2341,11 @@ fn read_declared_section<R: Read>(
     };
     let mut section_atom = 0usize;
     for (component, count) in counts.iter().enumerate() {
-        section_line(lines, scratch, section)?;
-        section_line(lines, scratch, section)?;
+        // The frame reader reports a file that ends here on the last line
+        // before a whitespace tail, not on the line after it.
+        stock_line(lines, scratch)?;
+        std::str::from_utf8(scratch).map_err(|_| FrameErr::NotStock)?;
+        stock_line(lines, scratch)?;
         let found = line_str(scratch).map_err(|_| FrameErr::NotStock)?;
         if !section_label(found, label, component) {
             return Err(FrameErr::NotStock);
@@ -2304,7 +2375,12 @@ fn read_declared_section<R: Read>(
                     write_xyz(ptr, section_atom, xyz);
                 }
             } else {
-                let text = line_str(scratch).map_err(|_| FrameErr::NotStock)?;
+                // Only the frame reader knows whether a carriage return here
+                // ends the last line of the file or is part of the id.
+                if scratch.last() == Some(&b'\r') {
+                    return Err(FrameErr::NotStock);
+                }
+                let text = std::str::from_utf8(scratch).map_err(|_| FrameErr::NotStock)?;
                 let value = match crate::parser::parse_scalar_section_row(text, spec) {
                     Ok((value, _, _)) => value,
                     Err(error) => return Err(FrameErr::Bad(error)),

@@ -5538,7 +5538,9 @@ fn try_paint_small_frame(path: &Path) -> Option<ColumnSlabPack> {
         return None;
     }
     let mut pos = 0usize;
-    let _user = next_small_line(bytes, &mut pos)?;
+    if next_small_line(bytes, &mut pos)?.starts_with('\u{feff}') {
+        return None;
+    }
     let meta_line = next_small_line(bytes, &mut pos)?;
     if trim_sp_tab(meta_line) != "{\"con_spec_version\":2}" {
         return None;
@@ -5582,7 +5584,7 @@ fn try_paint_small_frame(path: &Path) -> Option<ColumnSlabPack> {
     let mut default_id = 0u64;
     for (component, &count) in counts.iter().enumerate() {
         let symbol = trim_sp_tab(next_small_line(bytes, &mut pos)?);
-        if symbol.is_empty() {
+        if symbol.is_empty() || !symbol.bytes().all(|byte| byte.is_ascii_graphic()) {
             return None;
         }
         let label = next_small_line(bytes, &mut pos)?;

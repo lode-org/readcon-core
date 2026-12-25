@@ -277,9 +277,9 @@ def _write_coords(
 def _write_undeclared_energies(path: Path, n_atoms: int) -> None:
     """Coordinates, then an Energies block, with no sections list.
 
-    The metadata is ``{"con_spec_version":2}``. The frame reader reports
-    `IncompleteSection` on the Energies label and does not read the rows.
-    Buffering the file reads those rows.
+    The metadata is ``{"con_spec_version":2}``. The blank opens the next
+    frame, so the frame reader reports the Energies label as a bad box line
+    of frame 1 and does not read the rows. Buffering the file reads them.
     """
     header = (
         "large\n"
@@ -571,8 +571,8 @@ def test_column_slab_rss_stays_within_read_con(tmp_path: Path) -> None:
         _pair(spreads, count, 1, 1_000_000, kind="spread", margin_kb=0)
         _pair(spreads_gz, count, 1, 1_000_000, kind="spread", margin_kb=0)
     # No sections list, then an Energies block. The label is not
-    # velocities. Reading the energy rows after that label keeps the
-    # file beside the parse. The error is the label line.
+    # velocities, so the block is the start of frame 1. Reading the energy
+    # rows keeps the file beside the parse. The error is the label line.
     undeclared = tmp_path / "undeclared-energy.con"
     _write_undeclared_energies(undeclared, 1_000_000)
     undeclared_gz = tmp_path / "undeclared-energy.con.gz"
@@ -587,5 +587,5 @@ def test_column_slab_rss_stays_within_read_con(tmp_path: Path) -> None:
                 kind="err",
                 margin_kb=0,
                 expect_line=1_000_014,
-                expect_frame=0,
+                expect_frame=1,
             )

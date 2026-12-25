@@ -1034,7 +1034,7 @@ fn strip_line_cr(line: &[u8]) -> &[u8] {
 }
 
 #[inline]
-fn has_five_utf8_tokens(raw: &[u8]) -> bool {
+pub(crate) fn has_five_utf8_tokens(raw: &[u8]) -> bool {
     if raw.is_empty() {
         return false;
     }
