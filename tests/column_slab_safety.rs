@@ -1860,7 +1860,7 @@ fn each_section_order(mut visit: impl FnMut(&[&str])) {
         }
         heap(k - 1, names, visit);
         for i in 0..k - 1 {
-            if k % 2 == 0 {
+            if k.is_multiple_of(2) {
                 names.swap(i, k - 1);
             } else {
                 names.swap(0, k - 1);
@@ -1892,7 +1892,7 @@ fn every_declared_section_order_keeps_the_file_value() {
         assert!(reader.next().is_none(), "{order:?}");
         assert_frame_literals(&frame, order);
         fill_literals(&bytes, order, None);
-        if count % 4096 == 0 {
+        if count.is_multiple_of(4096) {
             let layout =
                 layout_bytes(&bytes).unwrap_or_else(|err| panic!("layout {order:?}: {err:?}"));
             fill_literals(
@@ -2685,5 +2685,31 @@ fn assert_omitted_energy_and_spread_rows_stay_zero() {
                 }
             }
         }
+    }
+}
+
+/// A read window can end inside an undeclared velocity block. The bytes so
+/// far look like a frame without velocities.
+#[test]
+fn a_velocity_block_longer_than_the_window_keeps_its_frame() {
+    for atoms in [60, 140, 200, 260, 400, 900] {
+        let rows = |row: &str| {
+            (0..atoms)
+                .map(|i| format!("{row} 0 {i}\n"))
+                .collect::<String>()
+        };
+        let frame = format!(
+            "title\n{{\"con_spec_version\":2,\"energy\":1.5}}\n10 10 10\n90 90 90\n\n\n1\n{atoms}\n1.0\nH\n\
+             Coordinates of Component 1\n{}\nH\nVelocities of Component 1\n{}",
+            rows("0.100000 0.200000 0.300000"),
+            rows("0.010000 0.020000 0.030000"),
+        );
+        let layout = layout_bytes(frame.repeat(3).as_bytes()).expect("layout");
+        assert!(layout.sections.velocities, "{atoms}");
+        assert_eq!(
+            layout.frame_offsets,
+            [0, frame.len(), 2 * frame.len()],
+            "{atoms}"
+        );
     }
 }
