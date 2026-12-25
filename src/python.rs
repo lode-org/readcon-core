@@ -6027,33 +6027,22 @@ fn compressed_probe_fail(
     path: &Path,
     threads: usize,
     shown: &str,
-    mut fail: crate::column_read::ProbeFail,
+    fail: crate::column_read::ProbeFail,
 ) -> Result<ColumnSlabPack, SlabFail> {
-    if fail.ragged {
-        return Err(SlabFail::Message(
-            "columns() needs the same atom count in every frame".to_string(),
-        ));
-    }
-    if let Some(located) = fail.located {
+    let prefix_len = match fail {
+        crate::column_read::ProbeFail::Located(located) => {
+            return Err(SlabFail::Reader(count_fail_located(&located)));
+        }
+        crate::column_read::ProbeFail::Tail { prefix_len } => prefix_len,
+    };
+    let mut window = Vec::new();
+    let mut prefix = std::io::Read::take(open_slab_reader(path)?, prefix_len);
+    std::io::Read::read_to_end(&mut prefix, &mut window)
+        .map_err(|err| boxed_reader_fail(Box::new(err)))?;
+    if let Some(located) = first_located_error(&window) {
         return Err(SlabFail::Reader(count_fail_located(&located)));
     }
-    if fail.window.is_empty() && fail.prefix_len > 0 {
-        let mut src = open_slab_reader(path)?;
-        {
-            let mut limited = std::io::Read::take(&mut src, fail.prefix_len);
-            std::io::Read::read_to_end(&mut limited, &mut fail.window)
-                .map_err(|err| boxed_reader_fail(Box::new(err)))?;
-        }
-        drop(src);
-    }
-    if let Some(mut located) = first_located_error(&fail.window) {
-        if fail.line_base > 0 {
-            located.line = located.line.saturating_add(fail.line_base);
-        }
-        located.frame_index = located.frame_index.saturating_add(fail.frame_base);
-        return Err(SlabFail::Reader(count_fail_located(&located)));
-    }
-    let _ = fail;
+    drop((prefix, window));
     buffered_compressed(path, threads, shown)
 }
 

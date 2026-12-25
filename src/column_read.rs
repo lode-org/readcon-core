@@ -425,24 +425,6 @@ fn section_subset(got: SectionFlags, sections: SectionFlags) -> bool {
         && ok(got.spreads, sections.spreads)
 }
 
-fn flags_from_names(names: &[String]) -> SectionFlags {
-    let mut flags = SectionFlags::default();
-    for name in names {
-        match name.as_str() {
-            "velocities" => flags.velocities = true,
-            "forces" => flags.forces = true,
-            "energies" => flags.energies = true,
-            "charges" => flags.charges = true,
-            "spins" => flags.spins = true,
-            "magmoms" => flags.magmoms = true,
-            "displacements" => flags.displacements = true,
-            "spreads" => flags.spreads = true,
-            _ => {}
-        }
-    }
-    flags
-}
-
 fn or_sections(union: &mut SectionFlags, got: SectionFlags) {
     union.velocities |= got.velocities;
     union.forces |= got.forces;
@@ -536,211 +518,13 @@ pub fn describe_section_gap(bytes: &[u8]) -> Option<String> {
     None
 }
 
-/// A stock scan of a complete or growing buffer.
-pub enum StockStep {
-    /// `bytes` ends inside a frame.
-    NeedMore,
-    /// Not a repeated stock coordinate file.
-    Pass,
-    /// A stock frame failed to paint. Do not allocate the other frames.
-    Rejected,
-    /// The reader accepts `bytes` as no frames.
-    Empty,
-    /// Frame bounds are known. One frame has not been painted yet.
-    Ready(StockPlan),
-}
-
-/// Offsets of a stock file [`try_stock`] has accepted.
-pub struct StockPlan {
-    pub n_frames: usize,
-    pub n_atoms: usize,
-    pub sections: SectionFlags,
-    pub offsets: Vec<usize>,
-    pub frames_end: usize,
-}
-
-/// Incremental stock scan. Paint a frame only after a later frame exists,
-/// so a one-frame file is not parsed into a scratch buffer and the slabs.
-#[derive(Default)]
-pub struct StockWalk {
-    parsed_end: usize,
-    offsets: Vec<usize>,
-    n_atoms: usize,
-    sections: SectionFlags,
-    pending_end: Option<usize>,
-    decided_pass: bool,
-    frames: usize,
-    discarded_lines: u32,
-    discarded_frames: usize,
-    ragged: bool,
-}
-
-impl StockWalk {
-    /// Continue the scan of `bytes`.
-    ///
-    /// `eof` is true when `bytes` is the whole decoded file. A `None` from
-    /// the frame skip is the end of the file only then; a short gzip window
-    /// also ends the cursor.
-    pub fn poll(&mut self, bytes: &[u8], eof: bool) -> StockStep {
-        if self.decided_pass {
-            return StockStep::Pass;
-        }
-        loop {
-            if self.parsed_end > bytes.len() {
-                self.decided_pass = true;
-                return StockStep::Pass;
-            }
-            let mut it = ConFrameIterator::from_bytes(&bytes[self.parsed_end..]);
-            match it.forward() {
-                None => {
-                    if !eof {
-                        return StockStep::NeedMore;
-                    }
-                    if crate::iterators::persistent_ids_declared(bytes) {
-                        self.decided_pass = true;
-                        return StockStep::Pass;
-                    }
-                    if let Some(end) = self.pending_end.take() {
-                        return StockStep::Ready(StockPlan {
-                            n_frames: 1,
-                            n_atoms: self.n_atoms,
-                            sections: self.sections,
-                            offsets: vec![0],
-                            frames_end: end,
-                        });
-                    }
-                    if self.frames == 0 {
-                        return StockStep::Empty;
-                    }
-                    return StockStep::Ready(StockPlan {
-                        n_frames: self.frames,
-                        n_atoms: self.n_atoms,
-                        sections: self.sections,
-                        offsets: self.offsets.clone(),
-                        frames_end: self.parsed_end,
-                    });
-                }
-                Some(Err(err)) => {
-                    if !eof && needs_more_input(&err) {
-                        return StockStep::NeedMore;
-                    }
-                    if self.frames == 0 {
-                        self.decided_pass = true;
-                        return StockStep::Pass;
-                    }
-                    return StockStep::Rejected;
-                }
-                Some(Ok(())) => {
-                    let end = self.parsed_end.saturating_add(it.byte_pos());
-                    if end <= self.parsed_end || end > bytes.len() {
-                        self.decided_pass = true;
-                        return StockStep::Pass;
-                    }
-                    let frame = &bytes[self.parsed_end..end];
-                    if self.frames == 0 {
-                        let header = match header_of(frame) {
-                            Ok(header) => header,
-                            Err(()) => {
-                                self.decided_pass = true;
-                                return StockStep::Pass;
-                            }
-                        };
-                        if !stock_metadata(header.prebox_header.metadata_line.as_bytes()) {
-                            self.decided_pass = true;
-                            return StockStep::Pass;
-                        }
-                        let Some(n_atoms) = counted_atoms(&header.natms_per_type) else {
-                            self.decided_pass = true;
-                            return StockStep::Pass;
-                        };
-                        if n_atoms == 0 {
-                            self.decided_pass = true;
-                            return StockStep::Pass;
-                        }
-                        self.n_atoms = n_atoms;
-                        self.sections = flags_from_names(&header.sections);
-                        self.pending_end = Some(end);
-                        self.parsed_end = end;
-                        self.frames = 1;
-                        continue;
-                    }
-                    if let Some(first_end) = self.pending_end.take() {
-                        if self.note_reject(&bytes[..first_end]) {
-                            return StockStep::Rejected;
-                        }
-                        self.offsets.push(0);
-                    }
-                    if self.note_reject(frame) {
-                        return StockStep::Rejected;
-                    }
-                    self.frames += 1;
-                    self.offsets.push(self.parsed_end);
-                    self.parsed_end = end;
-                }
-            }
-        }
-    }
-
-    fn note_reject(&mut self, frame: &[u8]) -> bool {
-        if let Ok(header) = header_of(frame) {
-            let Some(atoms) = counted_atoms(&header.natms_per_type) else {
-                self.ragged = true;
-                return true;
-            };
-            if atoms != self.n_atoms {
-                self.ragged = true;
-                return true;
-            }
-        }
-        stock_frame_accepts(frame, self.n_atoms, self.sections).is_err()
-    }
-
-    pub fn frames(&self) -> usize {
-        self.frames
-    }
-
-    pub fn discarded_lines(&self) -> u32 {
-        self.discarded_lines
-    }
-
-    pub fn ragged(&self) -> bool {
-        self.ragged
-    }
-
-    /// Drop frames the scan has already accepted.
-    ///
-    /// The first frame stays until a later frame exists, so a one-frame
-    /// file is still painted once. Offsets are absolute and are cleared;
-    /// [`Self::frames`] stays the count.
-    pub fn discard_parsed(&mut self, buf: &mut Vec<u8>) {
-        if self.pending_end.is_some() {
-            return;
-        }
-        let n = self.parsed_end.min(buf.len());
-        if n == 0 {
-            return;
-        }
-        self.discarded_lines += buf[..n].iter().filter(|byte| **byte == b'\n').count() as u32;
-        buf.drain(..n);
-        self.offsets.clear();
-        self.parsed_end = 0;
-        self.discarded_frames = self.frames;
-    }
-}
-
 /// Why [`probe_stock_reader`] stopped.
-pub struct ProbeFail {
-    pub window: Vec<u8>,
-    /// Decoded bytes from the start of the file through the failing line.
-    ///
-    /// `window` is empty until the caller reads this many bytes. Zero means
-    /// there is no prefix to load. A [`Self::located`] error is already
-    /// complete and the caller does not read the file again.
-    pub prefix_len: u64,
-    pub line_base: u32,
-    pub frame_base: u64,
-    pub ragged: bool,
-    pub located: Option<crate::error::LocatedParseError>,
+pub enum ProbeFail {
+    /// A frame failed to parse. The error has its line and frame.
+    Located(crate::error::LocatedParseError),
+    /// Whitespace the iterator rejects, after a real frame. The caller
+    /// reads `prefix_len` decoded bytes and asks the iterator.
+    Tail { prefix_len: u64 },
 }
 
 /// What a streaming scan decided without keeping the decoded file.
@@ -762,46 +546,7 @@ pub enum StockProbe {
 /// the bytes and uses `frame_atom_counts_differ`, which is the check the
 /// columns() message comes from.
 pub fn probe_stock_reader<R: Read>(src: R, budget: Option<u64>) -> Result<StockProbe, ProbeFail> {
-    match scan_stock_lines(src, budget) {
-        Ok(LineScan::Empty) => Ok(StockProbe::Empty),
-        Ok(LineScan::NotStock) => Ok(StockProbe::NotStock),
-        Ok(LineScan::Stock {
-            n_frames,
-            n_atoms,
-            sections,
-        }) => Ok(StockProbe::Stock {
-            n_frames,
-            n_atoms,
-            sections,
-        }),
-        Err(LineFail::Tail { prefix_len }) => Err(ProbeFail {
-            window: Vec::new(),
-            prefix_len,
-            line_base: 0,
-            frame_base: 0,
-            ragged: false,
-            located: None,
-        }),
-        Err(LineFail::Row { error, line, frame }) => Err(ProbeFail {
-            window: Vec::new(),
-            prefix_len: 0,
-            line_base: 0,
-            frame_base: 0,
-            ragged: false,
-            located: Some(crate::error::LocatedParseError::new(error, line, frame)),
-        }),
-    }
-}
-
-fn probe_fail(walk: &StockWalk, window: Vec<u8>) -> ProbeFail {
-    ProbeFail {
-        window,
-        prefix_len: 0,
-        line_base: walk.discarded_lines(),
-        frame_base: walk.discarded_frames as u64,
-        ragged: walk.ragged(),
-        located: None,
-    }
+    scan_stock_lines(src, budget)
 }
 
 /// Paint a stock coordinate file from a reader into `slabs`.
@@ -1277,30 +1022,6 @@ fn scalar_row(line: &[u8], spec: u32) -> Result<f64, ()> {
     let text = std::str::from_utf8(line).map_err(|_| ())?;
     let (value, _, _) = crate::parser::parse_scalar_section_row(text, spec).map_err(|_| ())?;
     Ok(value)
-}
-
-/// What a line scan decided. Ragged files are [`LineScan::NotStock`] so the
-/// caller still runs `frame_atom_counts_differ`.
-enum LineScan {
-    Empty,
-    NotStock,
-    Stock {
-        n_frames: usize,
-        n_atoms: usize,
-        sections: SectionFlags,
-    },
-}
-
-enum LineFail {
-    /// A coordinate row failed. The error already has its line and frame.
-    Row {
-        error: crate::error::ParseError,
-        line: u32,
-        frame: u64,
-    },
-    /// Whitespace the iterator rejects, after a real frame. The caller
-    /// reads `prefix_len` decoded bytes and asks the iterator.
-    Tail { prefix_len: u64 },
 }
 
 enum LineKind {
@@ -1935,7 +1656,7 @@ fn soft_rest<R: Read>(lines: &mut LineIn<R>, scratch: &mut Vec<u8>) -> Result<bo
     }
 }
 
-fn scan_stock_lines<R: Read>(src: R, budget: Option<u64>) -> Result<LineScan, LineFail> {
+fn scan_stock_lines<R: Read>(src: R, budget: Option<u64>) -> Result<StockProbe, ProbeFail> {
     let mut lines = LineIn::new(src, budget);
     let mut scratch = Vec::with_capacity(128);
     let mut frames = 0usize;
@@ -1948,7 +1669,7 @@ fn scan_stock_lines<R: Read>(src: R, budget: Option<u64>) -> Result<LineScan, Li
         let raw = match lines.next_line(&mut scratch) {
             Ok(Some(raw)) => raw,
             Ok(None) => break,
-            Err(()) => return Ok(LineScan::NotStock),
+            Err(()) => return Ok(StockProbe::NotStock),
         };
         match line_kind(&scratch) {
             // A trim-empty line is not another frame when the rest is ASCII
@@ -1958,11 +1679,11 @@ fn scan_stock_lines<R: Read>(src: R, budget: Option<u64>) -> Result<LineScan, Li
             LineKind::Soft | LineKind::Hard => match lines.rest_is_ascii_whitespace() {
                 Ok(true) => break,
                 Ok(false) if matches!(line_kind(&scratch), LineKind::Hard) && frames > 0 => {
-                    return Err(LineFail::Tail {
+                    return Err(ProbeFail::Tail {
                         prefix_len: lines.emitted,
                     });
                 }
-                Ok(false) | Err(()) => return Ok(LineScan::NotStock),
+                Ok(false) | Err(()) => return Ok(StockProbe::NotStock),
             },
             LineKind::Text => {
                 let seed = scratch.clone();
@@ -1987,33 +1708,33 @@ fn scan_stock_lines<R: Read>(src: R, budget: Option<u64>) -> Result<LineScan, Li
                             || frame.ids != ids
                             || frame.sections != sections
                         {
-                            return Ok(LineScan::NotStock);
+                            return Ok(StockProbe::NotStock);
                         }
                         frames += 1;
                     }
-                    Err(FrameErr::NotStock) => return Ok(LineScan::NotStock),
+                    Err(FrameErr::NotStock) => return Ok(StockProbe::NotStock),
                     Err(FrameErr::Bad(error)) => {
-                        return Err(LineFail::Row {
+                        return Err(ProbeFail::Located(crate::error::LocatedParseError::new(
                             error,
-                            line: lines.line_no,
-                            frame: frames as u64,
-                        });
+                            lines.line_no,
+                            frames as u64,
+                        )));
                     }
                     Err(FrameErr::Next(error, line)) => {
-                        return Err(LineFail::Row {
+                        return Err(ProbeFail::Located(crate::error::LocatedParseError::new(
                             error,
                             line,
-                            frame: frames as u64 + 1,
-                        });
+                            frames as u64 + 1,
+                        )));
                     }
                 }
             }
         }
     }
     if frames == 0 {
-        Ok(LineScan::Empty)
+        Ok(StockProbe::Empty)
     } else {
-        Ok(LineScan::Stock {
+        Ok(StockProbe::Stock {
             n_frames: frames,
             n_atoms,
             sections,
@@ -3385,35 +3106,6 @@ pub fn fill_bytes_threaded_in_place(
     fill_bytes_threaded_writing(
         bytes, n_frames, n_atoms, sections, threads, offsets, frames_end, slabs,
     )
-}
-
-/// Paint one stock frame into a scratch slab. `Err` is a bad row or a
-/// section shape this header did not name.
-fn stock_frame_accepts(frame: &[u8], n_atoms: usize, sections: SectionFlags) -> Result<(), ()> {
-    let n3 = n_atoms.saturating_mul(3);
-    let mut positions = vec![0.0; n3];
-    let mut velocities = sections.velocities.then(|| vec![0.0; n3]);
-    let mut forces = sections.forces.then(|| vec![0.0; n3]);
-    let mut energies = sections.energies.then(|| vec![0.0; n_atoms]);
-    let mut charges = sections.charges.then(|| vec![0.0; n_atoms]);
-    let mut spins = sections.spins.then(|| vec![0.0; n_atoms]);
-    let mut magmoms = sections.magmoms.then(|| vec![0.0; n3]);
-    let mut displacements = sections.displacements.then(|| vec![0.0; n3]);
-    let mut spreads = sections.spreads.then(|| vec![0.0; n3]);
-    let mut slabs = Slabs {
-        positions: &mut positions,
-        velocities: velocities.as_deref_mut(),
-        forces: forces.as_deref_mut(),
-        energies: energies.as_deref_mut(),
-        charges: charges.as_deref_mut(),
-        spins: spins.as_deref_mut(),
-        magmoms: magmoms.as_deref_mut(),
-        displacements: displacements.as_deref_mut(),
-        spreads: spreads.as_deref_mut(),
-    };
-    let raw = raw_slabs(&mut slabs);
-    paint_standard_frame(frame, n_atoms, sections, frame_dest(raw, 0, n_atoms))?;
-    Ok(())
 }
 
 /// Paint a stock file straight into `slabs`. No second coordinate column.
