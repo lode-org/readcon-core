@@ -249,9 +249,11 @@ Building frames from data
 Use ``ConFrameBuilder`` to construct frames programmatically. The
 ``atom_id`` parameter (6th argument to ``add_atom``) is the original atom
 index -- the position of this atom in your input before type-based
-grouping. The builder groups atoms by symbol automatically, but
+grouping. The builder groups atoms by symbol and mass automatically, but
 preserves each atom's ``atom_id`` so the original ordering can be
-reconstructed.
+reconstructed. Isotopes of one element, such as H and D, are separate
+blocks with the same symbol, see
+:doc:`faq`.
 
 .. code:: rust
 
@@ -555,7 +557,7 @@ A hold on every axis is ``FixAtoms``. A hold on some axes is
 ``FixCartesian`` with that mask, for example a Pt(100) adatom held in z
 only. The mask round-trips.
 
-A geometry write of one species and sequential ids uses ``write_coords``.
+A geometry write of one species, one mass and sequential ids uses ``write_coords``.
 Custom ids, velocities, and ``append=True`` go through ``write_con``.
 
 Python

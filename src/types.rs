@@ -4005,8 +4005,8 @@ impl ConFrame {
 
 /// A builder for constructing `ConFrame` objects from in-memory data.
 ///
-/// Atoms are accumulated and grouped by symbol on [`ConFrameBuilder::build`]
-/// to compute the header fields (`natm_types`, `natms_per_type`,
+/// Atoms are accumulated and grouped by symbol and mass on
+/// [`ConFrameBuilder::build`] to compute the header fields (`natm_types`, `natms_per_type`,
 /// `masses_per_type`). CON cannot represent an interleaved type layout, so
 /// insertion order is not preserved; [`AtomDatum::atom_id`] is the recovery
 /// path, and [`ConFrameBuilder::build_with_permutation`] returns the
@@ -4194,9 +4194,14 @@ impl ConFrameBuilder {
     /// Absolute mass difference allowed between atoms of the same CON type.
     ///
     /// CON line 9 stores one mass per type. [`Self::build_with_permutation`]
-    /// rejects a later atom of an already-seen symbol whose mass differs
-    /// from the first of that type by more than this value.
+    /// opens another type block with the same symbol for an atom whose mass
+    /// differs by more than this value, so H and D can share a frame.
     pub const TYPE_MASS_ABS_TOL: f64 = 1e-8;
+
+    /// Whether two masses of one symbol need separate type blocks.
+    pub(crate) fn masses_differ(a: f64, b: f64) -> bool {
+        (a - b).abs() > Self::TYPE_MASS_ABS_TOL
+    }
 
     /// Creates a new builder with the given cell dimensions and angles.
     ///
@@ -4798,9 +4803,8 @@ impl ConFrameBuilder {
     }
 
     /// Updates the mass of an existing atom. CON line 9 stores one mass
-    /// per type. [`Self::build`] keeps the first-encountered mass for a
-    /// symbol and returns [`crate::error::ParseError::MassMismatch`] if
-    /// later atoms of that symbol disagree.
+    /// per type. [`Self::build`] gives each mass of a symbol its own type
+    /// block, see [`Self::TYPE_MASS_ABS_TOL`].
     pub fn set_atom_mass(
         &mut self,
         i: usize,
@@ -5544,21 +5548,23 @@ impl ConFrameBuilder {
 
     /// Consumes the builder and produces a `ConFrame`.
     ///
-    /// CON groups atoms by type (symbol, first-encounter order) so the
+    /// CON groups atoms by type (symbol and mass, first-encounter order) so the
     /// returned frame's `atom_data` order is not the insertion order.
     /// `atom_id` (column 5) is the recovery path for the original index.
     /// Use [`Self::build_with_permutation`] when a parallel array must
     /// be remapped with the insertion-to-grouped index map.
     ///
-    /// Atoms of the same symbol must share one mass (CON line 9). A
-    /// mismatch beyond [`Self::TYPE_MASS_ABS_TOL`] returns
-    /// [`crate::error::ParseError::MassMismatch`].
+    /// CON line 9 stores one mass per type. Isotopes of one element are
+    /// separate types that repeat the symbol: HDO is `O`, `H` at 1.008 and
+    /// `H` at 2.014.
     ///
     /// # Errors
     ///
     /// Returns [`crate::error::ParseError::MassMismatch`] when two atoms
-    /// share a symbol and their masses differ by more than
-    /// [`Self::TYPE_MASS_ABS_TOL`]. Returns
+    /// share a symbol, their masses differ by more than
+    /// [`Self::TYPE_MASS_ABS_TOL`], and one of the masses is not a positive
+    /// finite number. A mass left at 0 is a missing mass, not an isotope.
+    /// Returns
     /// [`crate::error::ParseError::UnsupportedVersion`] when
     /// [`Self::spec_version`] named a major above [`crate::CON_SPEC_VERSION`].
     pub fn build(self) -> Result<ConFrame, crate::error::ParseError> {
@@ -5568,7 +5574,7 @@ impl ConFrameBuilder {
     /// Consumes the builder and produces a `ConFrame` plus the
     /// insertion-to-grouped index map.
     ///
-    /// CON groups atoms by type (symbol, first-encounter order). The
+    /// CON groups atoms by type (symbol and mass, first-encounter order). The
     /// returned `Vec<usize>` has length `N` (insertion count) and
     /// `perm[i]` is the index of insertion-`i` in the built
     /// `frame.atom_data`. Insertion order is not preserved; `atom_id`
@@ -5576,9 +5582,8 @@ impl ConFrameBuilder {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::error::ParseError::MassMismatch`] when two atoms
-    /// share a symbol and their masses differ by more than
-    /// [`Self::TYPE_MASS_ABS_TOL`]. CON line 9 stores one mass per type.
+    /// Returns [`crate::error::ParseError::MassMismatch`] under the rule of
+    /// [`Self::build`].
     ///
     /// Returns [`crate::error::ParseError::NonFiniteValue`] when a cell
     /// length or angle is NaN or infinite. The message names the field
@@ -5607,7 +5612,7 @@ impl ConFrameBuilder {
             major => major,
         };
         // Single-pass grouping: assign each atom a type index in encounter
-        // order and bucket its position. The buckets preserve per-symbol
+        // order and bucket its position. The buckets preserve per-type
         // input order so the final flatten yields atoms grouped by type.
         let n = self.symbols.len();
         let mut type_order: Vec<String> = Vec::new();
@@ -5618,10 +5623,26 @@ impl ConFrameBuilder {
         for i in 0..n {
             let symbol = &self.symbols[i];
             let mass = self.masses[i];
-            let idx = match type_order.iter().position(|s| s == symbol) {
+            let mut same_symbol = None;
+            let known = (0..type_order.len()).find(|&t| {
+                if type_order[t] != *symbol {
+                    return false;
+                }
+                same_symbol.get_or_insert(type_masses[t]);
+                !Self::masses_differ(mass, type_masses[t])
+            });
+            let idx = match known {
                 Some(idx) => {
-                    let first = type_masses[idx];
-                    if (mass - first).abs() > Self::TYPE_MASS_ABS_TOL {
+                    type_counts[idx] += 1;
+                    idx
+                }
+                None => {
+                    // An unset mass is 0. Writing it as an isotope would
+                    // hide the caller's omission.
+                    let is_mass = |m: f64| m.is_finite() && m > 0.0;
+                    if let Some(first) = same_symbol
+                        && !(is_mass(first) && is_mass(mass))
+                    {
                         return Err(crate::error::ParseError::MassMismatch {
                             symbol: symbol.clone(),
                             first_mass: first,
@@ -5629,10 +5650,6 @@ impl ConFrameBuilder {
                             atom_index: i,
                         });
                     }
-                    type_counts[idx] += 1;
-                    idx
-                }
-                None => {
                     type_order.push(symbol.clone());
                     type_counts.push(1);
                     type_masses.push(mass);
@@ -5643,7 +5660,7 @@ impl ConFrameBuilder {
             buckets[idx].push(i);
         }
 
-        // One Arc<str> per type so all atoms of the same symbol share storage.
+        // One Arc<str> per type so all atoms of a type share storage.
         let type_symbols: Vec<Arc<str>> =
             type_order.iter().map(|s| Arc::from(s.as_str())).collect();
 
@@ -6571,10 +6588,39 @@ mod tests {
     }
 
     #[test]
-    fn test_build_mass_mismatch_h_vs_d_same_symbol() {
+    fn test_build_gives_each_isotope_a_type_block() {
         let mut builder = ConFrameBuilder::new([10.0, 10.0, 10.0], [90.0, 90.0, 90.0]);
         builder.add_atom("H", 0.0, 0.0, 0.0, [false; 3], 0, 1.008);
         builder.add_atom("H", 1.0, 0.0, 0.0, [false; 3], 1, 2.014);
+        builder.add_atom("O", 2.0, 0.0, 0.0, [false; 3], 2, 15.999);
+        builder.add_atom("H", 3.0, 0.0, 0.0, [false; 3], 3, 1.008 + 1e-9);
+        let (frame, perm) = builder.build_with_permutation().unwrap();
+        assert_eq!(perm, vec![0, 2, 3, 1]);
+        assert_eq!(frame.header.natm_types, 3);
+        assert_eq!(frame.header.natms_per_type, vec![2, 1, 1]);
+        assert_eq!(frame.header.masses_per_type, vec![1.008, 2.014, 15.999]);
+        let atoms: Vec<_> = frame
+            .atom_data
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.symbol.to_string(), a.atom_id, frame.masses.get_f64(i)))
+            .collect();
+        assert_eq!(
+            atoms,
+            vec![
+                ("H".to_string(), 0, 1.008),
+                ("H".to_string(), 3, 1.008),
+                ("H".to_string(), 1, 2.014),
+                ("O".to_string(), 2, 15.999),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_build_mass_mismatch_when_a_mass_is_missing() {
+        let mut builder = ConFrameBuilder::new([10.0, 10.0, 10.0], [90.0, 90.0, 90.0]);
+        builder.add_atom("H", 0.0, 0.0, 0.0, [false; 3], 0, 1.008);
+        builder.add_atom("H", 1.0, 0.0, 0.0, [false; 3], 1, 0.0);
         let err = builder.build_with_permutation().unwrap_err();
         match err {
             crate::error::ParseError::MassMismatch {
@@ -6585,13 +6631,13 @@ mod tests {
             } => {
                 assert_eq!(symbol, "H");
                 assert!((first_mass - 1.008).abs() < 1e-12);
-                assert!((found_mass - 2.014).abs() < 1e-12);
+                assert_eq!(found_mass, 0.0);
                 assert_eq!(atom_index, 1);
             }
             other => panic!("expected MassMismatch, got {other:?}"),
         }
         let mut builder = ConFrameBuilder::new([10.0, 10.0, 10.0], [90.0, 90.0, 90.0]);
-        builder.add_atom("H", 0.0, 0.0, 0.0, [false; 3], 0, 1.008);
+        builder.add_atom("H", 0.0, 0.0, 0.0, [false; 3], 0, 0.0);
         builder.add_atom("H", 1.0, 0.0, 0.0, [false; 3], 1, 2.014);
         assert!(matches!(
             builder.build(),
