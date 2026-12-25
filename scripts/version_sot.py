@@ -5,7 +5,9 @@ cogapp: https://cog.readthedocs.io/en/latest/
 
 from __future__ import annotations
 
+import os
 import re
+from collections.abc import Iterator
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,24 +35,35 @@ def generated_targets() -> list[tuple[str, str]]:
     ]
 
 
+def _scanned_files() -> Iterator[Path]:
+    """Files below ROOT, without entering a directory in ``_SKIP_PARTS``.
+
+    Before Python 3.12, ``Path.rglob`` raises when a directory is removed
+    between its listing and the visit. ``os.walk`` passes over it, and a
+    pruned ``build`` keeps the scratch of a running package out of the walk.
+    """
+    for base, dirs, names in os.walk(ROOT):
+        dirs[:] = [name for name in dirs if name not in _SKIP_PARTS]
+        for name in names:
+            if name not in _SKIP_PARTS:
+                yield Path(base, name)
+
+
 def marker_files() -> list[str]:
     """Tracked and untracked sources with in-place cogapp markers.
 
     Generator inputs under ``scripts/cog/`` are applied with ``-o`` and are
     not part of this list.
     """
-    skip_parts = _SKIP_PARTS | {"docs"}
     found: list[str] = []
-    for path in ROOT.rglob("*"):
+    for path in _scanned_files():
         if not path.is_file():
             continue
         rel = path.relative_to(ROOT)
         if rel.parts[:2] == ("scripts", "cog"):
             continue
-        if any(part in skip_parts for part in rel.parts):
-            continue
         # docs/orgmode is authored text; markers live in package files.
-        # The skip above drops all of docs/, which is intentional.
+        # _SKIP_PARTS drops all of docs/, which is intentional.
         try:
             text = path.read_text(encoding="utf-8")
         except (UnicodeDecodeError, OSError):
@@ -138,6 +151,7 @@ _SKIP_PARTS = {
     "target",
     ".pixi",
     "bbdir",
+    "build",
     "builddir",
     "docs",
     ".venv",
@@ -399,11 +413,9 @@ def _wrap_structural_errors(rel: str, text: str, version: str) -> list[str]:
 def cargo_lock_entries() -> list[tuple[Path, str]]:
     """``(lockfile, version)`` for each readcon-core package entry."""
     entries: list[tuple[Path, str]] = []
-    for path in sorted(ROOT.rglob("Cargo.lock")):
-        rel = path.relative_to(ROOT)
-        if any(part in _SKIP_PARTS for part in rel.parts):
-            continue
-        rel_posix = rel.as_posix()
+    locks = (path for path in _scanned_files() if path.name == "Cargo.lock")
+    for path in sorted(locks):
+        rel_posix = path.relative_to(ROOT).as_posix()
         text = path.read_text(encoding="utf-8")
         found = _LOCK_ENTRY.findall(text)
         if (rel_posix in _REQUIRED_LOCKS or 'name = "readcon-core"' in text) and len(
