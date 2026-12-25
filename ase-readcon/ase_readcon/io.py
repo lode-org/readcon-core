@@ -230,7 +230,11 @@ def _ase_units(units) -> bool:
     units = units or {}
     return all(
         str(units.get(quantity, unit)).lower() == unit
-        for quantity, unit in (("length", "angstrom"), ("energy", "ev"), ("mass", "amu"))
+        for quantity, unit in (
+            ("length", "angstrom"),
+            ("energy", "ev"),
+            ("mass", "amu"),
+        )
     )
 
 
