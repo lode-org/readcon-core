@@ -1047,14 +1047,16 @@ unsafe fn owned_view<'py, T: numpy::Element, D: ndarray::Dimension>(
     writeable: bool,
 ) -> PyResult<Bound<'py, numpy::PyArray<T, D>>> {
     use numpy::PyArrayDescrMethods;
-    use numpy::npyffi::{NPY_ARRAY_WRITEABLE, NpyTypes, PY_ARRAY_API, PyArrayObject, npy_intp};
+    use numpy::npyffi::{
+        NPY_ARRAY_WRITEABLE, NpyTypes, PY_ARRAY_API, PyArrayObject, get_type_object, npy_intp,
+    };
     let py = owner.py();
     let shape: Vec<npy_intp> = dims.slice().iter().map(|&d| d as npy_intp).collect();
     let flags = if writeable { NPY_ARRAY_WRITEABLE } else { 0 };
     unsafe {
         let ptr = PY_ARRAY_API.PyArray_NewFromDescr(
             py,
-            PY_ARRAY_API.get_type_object(py, NpyTypes::PyArray_Type),
+            get_type_object(py, NpyTypes::PyArray_Type),
             T::get_dtype(py).into_dtype_ptr(),
             shape.len() as std::os::raw::c_int,
             shape.as_ptr() as *mut npy_intp,
