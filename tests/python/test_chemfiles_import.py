@@ -255,7 +255,9 @@ def test_a_wide_frame_of_numbered_types_is_the_same_at_every_thread_count(
     else:
         rows = [f"{i + 1} {i % 2 + 1} 1 1 1" for i in range(n)]
     dump = _lammps_dump(
-        tmp_path / "wide.lammpstrj", "id type element x y z" if element else "id type x y z", rows
+        tmp_path / "wide.lammpstrj",
+        "id type element x y z" if element else "id type x y z",
+        rows,
     )
     expected = {"H", "O"} if element else {"1", "2"}
     for threads in (1, 4):
