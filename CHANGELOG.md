@@ -21,6 +21,12 @@ All notable changes to this project will be documented in this file. See [conven
   drop it without a warning. The forces are stored as the calculator returns
   them: an atom held by a constraint used to get a force of 0. A calculation
   that fails now gives a `RuntimeWarning`.
+- `minimum_image_displacements` and `minimum_image_delta` return the shortest
+  image when all three axes are periodic. They rounded each fraction, which is
+  the shortest image only in a cell with perpendicular vectors. In a hexagonal
+  or a primitive cubic cell about a quarter of random pairs came out too long,
+  in a strongly slanted cell nearly all. A cube or an orthorhombic cell gives
+  the same numbers as before.
 
 ### Improved Documentation
 
