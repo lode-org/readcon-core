@@ -3445,6 +3445,17 @@ fn frame_from_arrays(
         return Err("positions, masses and cell disagree".to_string());
     }
     let shared: std::sync::Arc<str> = std::sync::Arc::from(symbol);
+    let mut natms_per_type: Vec<usize> = Vec::new();
+    let mut masses_per_type: Vec<f64> = Vec::new();
+    for &mass in masses {
+        match (natms_per_type.last_mut(), masses_per_type.last()) {
+            (Some(count), Some(&run)) if !ConFrameBuilder::masses_differ(mass, run) => *count += 1,
+            _ => {
+                natms_per_type.push(1);
+                masses_per_type.push(mass);
+            }
+        }
+    }
     let mut atom_data = Vec::with_capacity(n);
     for i in 0..n {
         let base = i * 3;
@@ -3466,9 +3477,9 @@ fn frame_from_arrays(
             boxl: [cell[0], cell[1], cell[2]],
             angles: [cell[3], cell[4], cell[5]],
             postbox_header: ["0 0".to_string(), "0 0".to_string()],
-            natm_types: 1,
-            natms_per_type: vec![n],
-            masses_per_type: vec![masses[0]],
+            natm_types: natms_per_type.len(),
+            natms_per_type,
+            masses_per_type,
             spec_version: 2,
             metadata: crate::types::FrameMeta::from_map(metadata),
             sections: Vec::new(),
@@ -4034,8 +4045,9 @@ fn write_columns(
 /// Write coordinates from contiguous arrays.
 ///
 /// `positions` is `(frames, atoms, 3)`, `masses` is `(frames, atoms)` and
-/// `cell` is `(frames, 6)` with lengths then angles. The GIL is released
-/// while the file is formatted.
+/// `cell` is `(frames, 6)` with lengths then angles. Each run of equal
+/// masses is one type block of `symbol`. The GIL is released while the
+/// file is formatted.
 #[pyfunction]
 #[pyo3(signature = (path, positions, masses, cell, symbol="Cu"))]
 fn write_coords(

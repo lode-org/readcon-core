@@ -65,13 +65,13 @@ class TestHelperDocstrings:
 
 
 class TestBuilderMassMismatch:
-    def test_write_raises_on_same_symbol_mass_disagreement(self):
+    def test_write_raises_when_one_mass_of_a_symbol_is_missing(self):
         frame = readcon.ConFrame(
             cell=[10.0, 10.0, 10.0],
             angles=[90.0, 90.0, 90.0],
             atoms=[
                 readcon.Atom(symbol="H", x=0.0, y=0.0, z=0.0, mass=1.008, atom_id=0),
-                readcon.Atom(symbol="H", x=1.0, y=0.0, z=0.0, mass=2.014, atom_id=1),
+                readcon.Atom(symbol="H", x=1.0, y=0.0, z=0.0, atom_id=1),
             ],
         )
         try:
