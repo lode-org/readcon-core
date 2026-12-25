@@ -853,9 +853,10 @@ write_frames_to_string(const std::vector<ConFrame> &frames);
 /**
  * @brief A builder for constructing ConFrame objects from in-memory data.
  *
- * Atoms are grouped by symbol in first-encounter order on build().
- * Recover insertion order from atom_id. build() throws if two atoms
- * share a symbol but disagree on mass.
+ * Atoms are grouped by symbol and mass in first-encounter order on
+ * build(), so H and D get a type block each. Recover insertion order
+ * from atom_id. build() throws if two atoms share a symbol and only one
+ * of them has a positive mass.
  *
  * Example:
  *

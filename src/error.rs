@@ -48,9 +48,9 @@ pub enum ParseError {
         len: usize,
     },
     /// Two atoms share a CON type (symbol) but their masses differ
-    /// beyond [`crate::types::ConFrameBuilder::TYPE_MASS_ABS_TOL`].
-    /// CON line 9 stores one mass per type, so the builder cannot
-    /// represent per-atom mass variation inside a type.
+    /// beyond [`crate::types::ConFrameBuilder::TYPE_MASS_ABS_TOL`], and one
+    /// of the masses is not a positive finite number. Two positive masses
+    /// are isotopes and get a type block each.
     MassMismatch {
         symbol: String,
         first_mass: f64,
@@ -132,7 +132,7 @@ impl fmt::Display for ParseError {
             } => {
                 write!(
                     f,
-                    "atoms of type {symbol} have inconsistent masses: first {first_mass}, atom {atom_index} has {found_mass} (CON stores one mass per type)"
+                    "atoms of type {symbol} have inconsistent masses: first {first_mass}, atom {atom_index} has {found_mass} (a mass must be positive to get its own type block)"
                 )
             }
             ParseError::Io(msg) => write!(f, "index read failed: {msg}"),
