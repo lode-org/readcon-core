@@ -76,7 +76,8 @@ benchmarks.
    ``maturin build --features python,chemfiles-from-sources,mimalloc-allocator --release``
    (pinned in ``asv.conf.json`` and ``benchmarks/workflow/requirements.txt``).
    ``ci_benchmark.yml`` pins rustc 1.91.1, the Actions by commit, uv 0.13.6,
-   Python 3.12.16, and the Ubuntu 22.04 cmake, gcc, and g++ package versions.
+   Python 3.12.16, the Ubuntu 22.04 cmake package, and gcc and g++ 11.4.0.
+   Base and head use the same compiler package.
 
 2. Fifteen main-vs-main repetitions of the base commit, on that runner, set a
    per-benchmark noise band. Each within-run ratio is median(later)/median(earlier).
