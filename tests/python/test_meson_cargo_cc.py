@@ -66,16 +66,16 @@ def test_extra_args_become_a_wrapper(tmp_path: Path) -> None:
 
 def test_android_links_the_ndk_runtime() -> None:
     module = _load()
-    assert module.cxx_link_args(["zstd"], ["zstd", "chemfiles"], "aarch64-linux-android") == [
-        "-Clink-arg=-lc++"
-    ]
+    assert module.cxx_link_args(
+        ["zstd"], ["zstd", "chemfiles"], "aarch64-linux-android"
+    ) == ["-Clink-arg=-lc++"]
 
 
 def test_androideabi_links_the_ndk_runtime() -> None:
     module = _load()
-    assert module.cxx_link_args(["zstd"], ["zstd", "chemfiles"], "armv7-linux-androideabi") == [
-        "-Clink-arg=-lc++"
-    ]
+    assert module.cxx_link_args(
+        ["zstd"], ["zstd", "chemfiles"], "armv7-linux-androideabi"
+    ) == ["-Clink-arg=-lc++"]
 
 
 def test_android_does_not_take_the_host_libstdcxx_dir() -> None:
@@ -87,13 +87,9 @@ def test_android_does_not_take_the_host_libstdcxx_dir() -> None:
         )
         is None
     )
+    assert module.host_libstdcxx_library_path("aarch64-linux-android", host, "") is None
     assert (
-        module.host_libstdcxx_library_path("aarch64-linux-android", host, "") is None
-    )
-    assert (
-        module.host_libstdcxx_library_path(
-            "x86_64-unknown-linux-gnu", host, "/opt/lib"
-        )
+        module.host_libstdcxx_library_path("x86_64-unknown-linux-gnu", host, "/opt/lib")
         == f"{host}:/opt/lib"
     )
 

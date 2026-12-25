@@ -61,7 +61,9 @@ mermaid.initialize({
 });
 """
 
-_MEERKAT_STATIC = str(Path(meerkat.__file__).resolve().parent / "sphinx_site" / "static")
+_MEERKAT_STATIC = str(
+    Path(meerkat.__file__).resolve().parent / "sphinx_site" / "static"
+)
 
 # Pre-generated crate RST under docs/source/crates/ (no sphinxcontrib-rust in CI)
 html_theme = "shibuya"
