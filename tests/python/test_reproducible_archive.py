@@ -764,7 +764,8 @@ class CallerEpochTest(unittest.TestCase):
             digest = _wrap_digest(repo)
             lib = repo / "src" / "lib.rs"
             lib.write_text(
-                lib.read_text(encoding="utf-8") + "\n// uncommitted edit after the pin\n",
+                lib.read_text(encoding="utf-8")
+                + "\n// uncommitted edit after the pin\n",
                 encoding="utf-8",
             )
             checked = _repo_script(repo, "check_cxx_wrap_pin.sh", None, env)
@@ -886,9 +887,7 @@ class UncommittedBumpHelperTest(unittest.TestCase):
                 fragment.unlink()
             new = _uncommitted_bump(repo)
             text = (repo / "CHANGELOG.md").read_text(encoding="utf-8")
-        self.assertRegex(
-            text, rf"(?m)^## v{re.escape(new)} - \d{{4}}-\d{{2}}-\d{{2}}$"
-        )
+        self.assertRegex(text, rf"(?m)^## v{re.escape(new)} - \d{{4}}-\d{{2}}-\d{{2}}$")
         self.assertNotIn("## Unreleased", text)
 
 

@@ -18,7 +18,9 @@ SCRIPT = ROOT / "scripts" / "check_release_artifacts.py"
 TOOLCHAIN = Path("/usr/local/rustup/toolchains/1.91.1-x86_64-unknown-linux-gnu/bin")
 # scripts/package-cxx.sh packages with cargo 1.88.0, and a PATH toolchain
 # overrides its RUSTUP_TOOLCHAIN.
-PACKAGER_TOOLCHAIN = Path("/usr/local/rustup/toolchains/1.88.0-x86_64-unknown-linux-gnu/bin")
+PACKAGER_TOOLCHAIN = Path(
+    "/usr/local/rustup/toolchains/1.88.0-x86_64-unknown-linux-gnu/bin"
+)
 _WINDOWS_TARGET = "x86_64-pc-windows-msvc"
 
 

@@ -244,7 +244,9 @@ def test_cxx_dist_jobs_install_rust_1_88_before_check_cxx_dist():
             # stays the default, so no step may name a default of its own.
             assert "rustup default" not in before, job
             installs = [
-                line for line in before.splitlines() if "dtolnay/rust-toolchain@" in line
+                line
+                for line in before.splitlines()
+                if "dtolnay/rust-toolchain@" in line
             ]
             assert not installs or not RUST_1_88_INSTALL.search(installs[-1]), job
     assert {"ci_cxx.yml:cxx-dist", "build_test.yml:btest_rust"} <= set(checked)
