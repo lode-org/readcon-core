@@ -2717,8 +2717,8 @@ O 3.0 2.0 1.0 0.875 0.1875 -2.5
 
     #[cfg(all(feature = "mimalloc-allocator", not(feature = "static_system_alloc")))]
     fn mimalloc_mallocs() -> u64 {
-        let stats = mimalloc::MiMalloc::stats_json().expect("mimalloc stats");
-        let text = stats.to_str().expect("stats utf-8");
+        let stats = mimalloc::stats_json().expect("mimalloc stats");
+        let text = stats.as_c_str().to_str().expect("stats utf-8");
         // Count every `"count":N` under the process stats. The snapshot itself
         // allocates, so callers subtract two snapshots.
         let mut total = 0u64;
