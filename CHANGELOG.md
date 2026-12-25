@@ -72,8 +72,8 @@ All notable changes to this project will be documented in this file. See [conven
 
 - readcon-core requires Rust 1.91.1, and its CI, Meson and pixi toolchains use
   1.91.1.
-  The cxx packager stays on 1.88.0 so the slim cxx archive keeps its recorded
-  digest.
+  The cxx packager stays on 1.88.0.
+  The wrap records the digest of this tree.
 
 
 ## v0.27.3 - 2026-12-23

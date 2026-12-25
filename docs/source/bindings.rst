@@ -879,7 +879,7 @@ CMake FetchContent
     FetchContent_Declare(
       readcon-core
       URL https://github.com/lode-org/readcon-core/releases/download/v0.27.4/readcon-core-cxx-0.27.4.tar.gz
-      URL_HASH SHA256=a76f6e5261194aa48febd4c284ba9aaff906afe1a4a6d71a54da43215c0a8f3b
+      URL_HASH SHA256=8bed7ba04a3c88a7760ac316f4e5721c58c3e42835ef57991f81107c05c4e1c4
     )
     FetchContent_MakeAvailable(readcon-core)
     target_link_libraries(my_app PRIVATE readcon-core::shared)
