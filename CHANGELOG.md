@@ -1048,39 +1048,6 @@ All notable changes to this project will be documented in this file. See [conven
   hold returns `IncompleteFrame` or `InvalidVectorLength`. It does not reserve
   that declared count up front. A frame skip returns the same error when the
   declared atom count would overflow `usize`.
-- A per-type atom count that overflows `usize` is rejected before a
-  coordinate or section row is written into a slab. `usize::MAX` plus a
-  later count used to wrap, and a caller that passed the wrapped total
-  wrote past the allocation. `read_con` still reports the parse error for
-  that row.
-- A declared energies or forces file is streamed into the slabs. The
-  text is not kept beside them. A velocity row that does not parse is
-  that parse error, and the rest of the file is not read into one buffer.
-- A velocity blank of VT, NBSP, or NEL is streamed with the other blanks.
-  Those lines used to miss the stock reader, and the decoded file stayed
-  beside the slabs.
-- The same three characters after a finished velocity frame are a tail,
-  not another frame. The stock reader stops there. It does not read the
-  decoded file again to paint the slabs.
-- A declared charges or spreads file is streamed into the slabs. A
-  negative spread is the same `ValidationError` the frame reader raises,
-  and the rest of the file is not held beside the slabs.
-- An empty force or velocity row is `InvalidVectorLength` (expected 5,
-  found 0), the same error as an empty coordinate row. A declared
-  section that ends at EOF reports the missing line, not the last line
-  that was present. Both hold on a later frame as well as the first.
-- One plain coordinate frame is streamed, and its ids and fixed flags are
-  written into the output columns. Holding the text and a parsed frame, or
-  a separate id column, sat about 30 MB over `read_con` at 40_000 atoms and
-  about 45 MB at 99_999, and a few MB over at 100_000 and 120_000. A file
-  of more than one frame under 100_000 atoms still fills in place.
-- A single coordinate frame under 700 KiB is filled from the frame
-  reader's row parser. The column scanner is not entered, so a frame of
-  a few thousand atoms stays at or under `read_con`.
-- An Energies block after coordinates, with no `sections` list, is
-  `IncompleteSection` on the label line. The rows after that label are
-  not read. Reading them used to keep about 26 MB over `read_con` at
-  1_000_000 atoms.
 - Positions stored in a dtype other than float64 are converted from the rows
   that were read. The reader does not allocate the declared atom count before
   the first row.
