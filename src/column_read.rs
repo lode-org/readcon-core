@@ -1628,12 +1628,9 @@ fn read_stock_frame<R: Read>(
     // the ids and fixed values into the caller's buffers instead.
     let remember = dest.is_some() && direct.is_none();
     if remember {
-        // A capacity in (16 KiB, 512 KiB] lands on a mimalloc medium or
-        // large page. A large page is 4 MiB and faults a huge page of its
-        // own. Ask for just over 512 KiB so the column is a singleton.
-        let _ = flags.try_reserve_exact(singleton_count(reserve, 1));
-        let _ = ids.try_reserve_exact(singleton_count(reserve, 8));
-        let _ = sym_index.try_reserve_exact(singleton_count(reserve, 4));
+        let _ = flags.try_reserve_exact(reserve);
+        let _ = ids.try_reserve_exact(reserve);
+        let _ = sym_index.try_reserve_exact(reserve);
     }
     let mut atom = 0usize;
     let mut default_id = 0u64;
@@ -1764,21 +1761,6 @@ fn checked_atom_total(counts: &[usize]) -> Option<usize> {
         return None;
     }
     Some(total)
-}
-
-/// Element count whose byte size is not a mimalloc medium or large page.
-///
-/// `(16 KiB, 512 KiB]` is that range on mimalloc v3: medium pages are 512
-/// KiB and large pages are 4 MiB. One column in that range faults a
-/// transparent huge page. A request just past 512 KiB is a singleton.
-pub(crate) fn singleton_count(count: usize, elem: usize) -> usize {
-    let elem = elem.max(1);
-    let bytes = count.saturating_mul(elem);
-    if bytes > 16 * 1024 && bytes <= 512 * 1024 {
-        (512 * 1024 + 4096_usize).div_ceil(elem).max(count)
-    } else {
-        count
-    }
 }
 
 /// Capacity to reserve before the rows are read.

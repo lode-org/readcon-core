@@ -5379,16 +5379,6 @@ fn column_slab_threads() -> usize {
     crate::column_read::column_slab_threads()
 }
 
-fn cap_for<T>(count: usize) -> usize {
-    crate::column_read::singleton_count(count, std::mem::size_of::<T>())
-}
-
-fn sized_column<T: Clone>(count: usize, zero: T) -> Vec<T> {
-    let mut values = Vec::with_capacity(cap_for::<T>(count));
-    values.resize(count, zero);
-    values
-}
-
 /// Largest text this path parses itself.
 ///
 /// A 10_000-atom coordinate frame is about 400 KiB. A 40_000-atom frame
@@ -5575,9 +5565,9 @@ fn try_paint_small_frame(path: &Path) -> Option<ColumnSlabPack> {
         return None;
     }
     let n3 = n_atoms.saturating_mul(3);
-    let mut positions = sized_column(n3, 0.0);
-    let mut fixed = sized_column(n3, 0.0);
-    let mut ids = sized_column(n_atoms, 0u64);
+    let mut positions = vec![0.0; n3];
+    let mut fixed = vec![0.0; n3];
+    let mut ids = vec![0u64; n_atoms];
     let mut symbols = Vec::with_capacity(natm_types);
     let mut runs = Vec::with_capacity(natm_types);
     let mut atom = 0usize;
@@ -5632,7 +5622,7 @@ fn try_paint_small_frame(path: &Path) -> Option<ColumnSlabPack> {
     {
         return None;
     }
-    let mut masses = Vec::with_capacity(cap_for::<f64>(n_atoms));
+    let mut masses = Vec::with_capacity(n_atoms);
     for (&count, &mass) in counts.iter().zip(masses_per_type.iter()) {
         for _ in 0..count {
             masses.push(mass);
@@ -5641,7 +5631,7 @@ fn try_paint_small_frame(path: &Path) -> Option<ColumnSlabPack> {
     if masses.len() != n_atoms {
         return None;
     }
-    let mut atomic_numbers = Vec::with_capacity(cap_for::<u64>(n_atoms));
+    let mut atomic_numbers = Vec::with_capacity(n_atoms);
     let mut written = 0usize;
     for &(index, count) in &runs {
         let symbol = symbols.get(index as usize)?;
@@ -5684,126 +5674,6 @@ fn try_paint_small_frame(path: &Path) -> Option<ColumnSlabPack> {
     })
 }
 
-#[inline(always)]
-fn copy_into_f64_3<'py>(
-    py: Python<'py>,
-    values: Vec<f64>,
-    d0: usize,
-    d1: usize,
-    d2: usize,
-) -> PyResult<Bound<'py, PyArray3<f64>>> {
-    if values.len() != d0.saturating_mul(d1).saturating_mul(d2) {
-        return Err(PyValueError::new_err(
-            "column slabs: shape does not match the values",
-        ));
-    }
-    // `PyArray_Zeros` lives on pages `read_con` already faults. The
-    // ndarray constructor does not.
-    let array = PyArray3::<f64>::zeros(py, (d0, d1, d2), false);
-    unsafe {
-        std::ptr::copy_nonoverlapping(values.as_ptr(), array.data(), values.len());
-    }
-    Ok(array)
-}
-
-#[inline(always)]
-fn copy_into_f64_2<'py>(
-    py: Python<'py>,
-    values: Vec<f64>,
-    d0: usize,
-    d1: usize,
-) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    if values.len() != d0.saturating_mul(d1) {
-        return Err(PyValueError::new_err(
-            "column slabs: shape does not match the values",
-        ));
-    }
-    let array = PyArray2::<f64>::zeros(py, (d0, d1), false);
-    unsafe {
-        std::ptr::copy_nonoverlapping(values.as_ptr(), array.data(), values.len());
-    }
-    Ok(array)
-}
-
-#[inline(always)]
-fn copy_into_u64_2<'py>(
-    py: Python<'py>,
-    values: Vec<u64>,
-    d0: usize,
-    d1: usize,
-) -> PyResult<Bound<'py, PyArray2<u64>>> {
-    if values.len() != d0.saturating_mul(d1) {
-        return Err(PyValueError::new_err(
-            "column slabs: shape does not match the values",
-        ));
-    }
-    let array = PyArray2::<u64>::zeros(py, (d0, d1), false);
-    unsafe {
-        std::ptr::copy_nonoverlapping(values.as_ptr(), array.data(), values.len());
-    }
-    Ok(array)
-}
-
-/// Publish one coordinate frame without the column scanner's array helpers.
-///
-/// Those helpers sit past a page boundary `read_con` does not cross.
-#[inline(never)]
-fn publish_coord_frame(py: Python<'_>, packed: ColumnSlabPack) -> PyResult<Py<PyDict>> {
-    let dict = PyDict::new(py);
-    dict.set_item("n_frames", packed.n_frames)?;
-    dict.set_item("n_atoms", packed.n_atoms)?;
-    dict.set_item(
-        "positions",
-        copy_into_f64_3(py, packed.positions, packed.n_frames, packed.n_atoms, 3)?,
-    )?;
-    dict.set_item("velocities", py.None())?;
-    dict.set_item("forces", py.None())?;
-    dict.set_item("energies", py.None())?;
-    dict.set_item("charges", py.None())?;
-    dict.set_item("spins", py.None())?;
-    dict.set_item("magmoms", py.None())?;
-    dict.set_item("displacements", py.None())?;
-    dict.set_item("spreads", py.None())?;
-    dict.set_item(
-        "masses",
-        copy_into_f64_2(py, packed.masses, packed.n_frames, packed.n_atoms)?,
-    )?;
-    dict.set_item(
-        "fixed",
-        copy_into_f64_3(py, packed.fixed, packed.n_frames, packed.n_atoms, 3)?,
-    )?;
-    dict.set_item(
-        "cell",
-        copy_into_f64_2(py, packed.cell, packed.n_frames, 6)?,
-    )?;
-    dict.set_item(
-        "atom_ids",
-        copy_into_u64_2(py, packed.ids, packed.n_frames, packed.n_atoms)?,
-    )?;
-    dict.set_item(
-        "atomic_numbers",
-        copy_into_u64_2(py, packed.atomic_numbers, packed.n_frames, packed.n_atoms)?,
-    )?;
-    let interned: Vec<Py<PyAny>> = packed
-        .symbols
-        .iter()
-        .map(|symbol| PyString::intern(py, symbol).into_any().unbind())
-        .collect();
-    let mut items = Vec::with_capacity(packed.n_atoms);
-    for &(index, count) in &packed.runs {
-        let symbol = interned
-            .get(index as usize)
-            .ok_or_else(|| PyValueError::new_err("column slabs: symbol index is out of range"))?;
-        for _ in 0..count {
-            items.push(symbol.clone_ref(py));
-        }
-    }
-    let row = PyList::new(py, items)?;
-    let symbols = PyList::new(py, [row])?;
-    dict.set_item("symbols", symbols)?;
-    Ok(dict.unbind())
-}
-
 /// Rectangular CON columns, painted into slabs.
 ///
 /// `positions` and every section any frame carries match `read_con` on a
@@ -5842,23 +5712,6 @@ fn read_column_slabs(py: Python<'_>, path: &str, n_threads: Option<usize>) -> Py
             column_slabs_from_path(Path::new(&path_owned), threads)
         })
         .map_err(slab_fail_to_py)?;
-    // The copy into `PyArray_Zeros` is only for a few thousand atoms.
-    // A 40_000-atom frame already owns bumped columns. Copying those
-    // into a fresh buffer faults a huge page.
-    if packed.n_frames == 1
-        && !packed.runs.is_empty()
-        && packed.n_atoms <= 10_000
-        && packed.velocities.is_none()
-        && packed.forces.is_none()
-        && packed.energies.is_none()
-        && packed.charges.is_none()
-        && packed.spins.is_none()
-        && packed.magmoms.is_none()
-        && packed.displacements.is_none()
-        && packed.spreads.is_none()
-    {
-        return publish_coord_frame(py, packed);
-    }
     let dict = PyDict::new(py);
     let n_frames = packed.n_frames;
     let n_atoms = packed.n_atoms;
@@ -5913,44 +5766,38 @@ fn read_column_slabs(py: Python<'_>, path: &str, n_threads: Option<usize>) -> Py
         .iter()
         .map(|symbol| PyString::intern(py, symbol).into_any().unbind())
         .collect();
-    let symbols = PyList::empty(py);
-    if packed.n_frames == 1 && !packed.runs.is_empty() {
-        let row = PyList::empty(py);
-        for &(index, count) in &packed.runs {
-            let symbol = interned.get(index as usize).ok_or_else(|| {
-                PyValueError::new_err("column slabs: symbol index is out of range")
-            })?;
-            for _ in 0..count {
-                row.append(symbol.clone_ref(py))?;
-            }
+    // Each row is made at its final length. A list that grows by `append`
+    // keeps up to an eighth of its size unused.
+    let row = |index: &[u32]| -> PyResult<Bound<'_, PyList>> {
+        if index.iter().any(|&at| at as usize >= interned.len()) {
+            return Err(PyValueError::new_err(
+                "column slabs: symbol index is out of range",
+            ));
         }
-        symbols.append(row)?;
-        dict.set_item("symbols", symbols)?;
-        return Ok(dict.unbind());
-    }
-    let row_of = |start: usize| -> PyResult<Bound<'_, PyList>> {
-        let row = PyList::empty(py);
-        let end = start + packed.n_atoms;
-        for index in &packed.symbol_index[start..end] {
-            let symbol = interned.get(*index as usize).ok_or_else(|| {
-                PyValueError::new_err("column slabs: symbol index is out of range")
-            })?;
-            row.append(symbol.clone_ref(py))?;
-        }
-        Ok(row)
+        PyList::new(py, index.iter().map(|&at| &interned[at as usize]))
     };
-    if packed.n_frames > 0 {
-        if packed.symbols_shared {
-            for _ in 0..packed.n_frames {
-                symbols.append(row_of(0)?)?;
-            }
-        } else {
-            let mut start = 0usize;
-            for _ in 0..packed.n_frames {
-                symbols.append(row_of(start)?)?;
-                start += packed.n_atoms;
+    let symbols = PyList::empty(py);
+    if packed.runs.is_empty() {
+        for frame in 0..n_frames {
+            let start = if packed.symbols_shared {
+                0
+            } else {
+                frame * n_atoms
+            };
+            symbols.append(row(&packed.symbol_index[start..start + n_atoms])?)?;
+        }
+    } else {
+        // One frame, whose symbols are held as component runs.
+        let first = packed.runs[0].0;
+        let names = PyList::new(py, std::iter::repeat_n(&interned[first as usize], n_atoms))?;
+        let mut at = packed.runs[0].1;
+        for &(index, count) in &packed.runs[1..] {
+            for _ in 0..count {
+                names.set_item(at, &interned[index as usize])?;
+                at += 1;
             }
         }
+        symbols.append(names)?;
     }
     dict.set_item("symbols", symbols)?;
     Ok(dict.unbind())
@@ -6427,10 +6274,10 @@ fn paint_one_coordinate(
 ) -> Result<ColumnSlabPack, SlabFail> {
     let n3 = n_atoms.saturating_mul(3);
     let mut positions = vec![0.0; n3];
-    let mut fixed = sized_column(n3, 0.0);
-    let mut ids = sized_column(n_atoms, 0u64);
-    let mut masses = Vec::with_capacity(cap_for::<f64>(n_atoms));
-    let mut atomic_numbers = Vec::with_capacity(cap_for::<u64>(n_atoms));
+    let mut fixed = vec![0.0; n3];
+    let mut ids = vec![0u64; n_atoms];
+    let mut masses = Vec::with_capacity(n_atoms);
+    let mut atomic_numbers = Vec::with_capacity(n_atoms);
     let mismatch = || {
         SlabFail::Message(format!(
             "column fill failed for {shown}: stock paint did not match the scan"
@@ -6662,11 +6509,11 @@ fn finish_pack(painted: PaintedPack, shown: &str) -> Result<ColumnSlabPack, Slab
     }
     let n3 = n_frames.saturating_mul(n_atoms).saturating_mul(3);
     let n1 = n_frames.saturating_mul(n_atoms);
-    let mut masses = Vec::with_capacity(cap_for::<f64>(n1));
+    let mut masses = Vec::with_capacity(n1);
     let mut cell = Vec::with_capacity(n_frames.saturating_mul(6));
-    let mut fixed = Vec::with_capacity(cap_for::<f64>(n3));
-    let mut ids = Vec::with_capacity(cap_for::<u64>(n1));
-    let mut atomic_numbers = Vec::with_capacity(cap_for::<u64>(n1));
+    let mut fixed = Vec::with_capacity(n3);
+    let mut ids = Vec::with_capacity(n1);
+    let mut atomic_numbers = Vec::with_capacity(n1);
     for frame in 0..n_frames {
         let header_at = columns.header_index[frame] as usize;
         let (boxl, angles, frame_masses) = {
@@ -6680,7 +6527,7 @@ fn finish_pack(painted: PaintedPack, shown: &str) -> Result<ColumnSlabPack, Slab
                     "column fill failed for {shown}: header type counts do not match masses"
                 )));
             }
-            let mut frame_masses = Vec::with_capacity(cap_for::<f64>(n_atoms));
+            let mut frame_masses = Vec::with_capacity(n_atoms);
             for (&count, &mass) in header
                 .natms_per_type
                 .iter()
