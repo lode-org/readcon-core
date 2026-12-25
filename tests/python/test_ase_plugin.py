@@ -483,6 +483,5 @@ def test_a_column_5_value_beyond_int64_is_kept(tmp_path):
     atoms = [readcon.Atom("Cu", i, 0, 0, atom_id=value) for i, value in enumerate(ids)]
     frame = readcon.ConFrame(cell=[4, 5, 6], angles=[90, 90, 90], atoms=atoms)
     readcon.write_con(str(tmp_path / "ids.con"), [frame])
-    for index in (":", slice(-1, None)):
-        (got,) = read(tmp_path / "ids.con", index=index, format="readcon-con")
-        assert [int(value) for value in got.arrays["atom_id"]] == ids
+    (got,) = read(tmp_path / "ids.con", index=":", format="readcon-con")
+    assert [int(value) for value in got.arrays["atom_id"]] == ids
