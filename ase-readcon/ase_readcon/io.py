@@ -171,6 +171,9 @@ def _read_bulk(path: str):
     masses = np.asarray(data["masses"])
     cell = np.asarray(data["cell"])
     atom_ids = np.asarray(data["atom_ids"])
+    if atom_ids.size == 0 or atom_ids.max() <= np.iinfo(np.int64).max:
+        # ASE's extended XYZ writer has no unsigned columns.
+        atom_ids = atom_ids.astype(np.int64)
     fixed = np.asarray(data["fixed"])
     n_frames = int(data["n_frames"])
     n_atoms = int(data["n_atoms"])
@@ -207,15 +210,15 @@ def _read_bulk(path: str):
             numbers=np.array(frame_numbers, dtype=int, copy=True),
             positions=positions[index],
             cell=_cell_matrix(cell[index], cell_matrix, vectors),
-            pbc=meta.get("pbc", False),
+            # CON-cell.3: a missing key is periodic in all three directions.
+            pbc=meta.get("pbc", True),
             masses=mass_row if mass_row is not None else masses[index],
             constraint=FixAtoms(indices=held) if held.size else None,
         )
-        atoms.set_array(
-            "atom_id", np.array(atom_ids[index], dtype=np.uint64, copy=True)
-        )
+        atoms.set_array("atom_id", np.array(atom_ids[index], copy=True))
         for key, value in meta.items():
-            if key not in _RESERVED:
+            # The energy goes to the calculator, see _frame_to_atoms.
+            if key not in _RESERVED and key != "energy":
                 atoms.info[key] = value
         if meta.get("energy") is not None:
             atoms.calc = SinglePointCalculator(atoms, energy=meta["energy"])
@@ -342,8 +345,8 @@ def _stored_results(atoms):
 
 def _add_info(meta: dict, atoms: Atoms) -> None:
     """Add ``atoms.info`` to the line-2 keys. A key that is there stays."""
-    # A read leaves the energy in info as well. When the calculator has an
-    # energy for other positions, the one in info is as old.
+    # The caller may keep the energy in info as well. When the calculator has
+    # an energy for other positions, the one in info is as old.
     stale = "energy" in (getattr(atoms.calc, "results", None) or {})
     for key, value in atoms.info.items():
         if key in _RESERVED or key in meta or (key == "energy" and stale):
@@ -394,8 +397,11 @@ def _batch_geometry(images):
 def _frame_to_atoms(frame) -> Atoms:
     atoms = frame.to_ase()
     info = atoms.info
+    # to_ase() gives the energy to the calculator and to info. ASE's extended
+    # XYZ writer refuses a result that is in both.
+    info.pop("energy", None)
     for key, value in dict(frame.metadata).items():
-        if key not in info:
+        if key not in info and key != "energy":
             info[key] = value
     return atoms
 

@@ -558,6 +558,12 @@ it has, so a write asks it for both values. For a file that
 is only a starting geometry for another program, set ``atoms.calc = None``:
 eOn, for one, uses the energy and the forces of a file that has both.
 
+The energy of a file is a result of ``atoms.calc`` and is not in
+``atoms.info``, so ``ase convert -i readcon-con in.con out.extxyz`` writes it.
+A file without a ``pbc`` key is periodic in all three directions
+(``CON-cell.3``). ASE's own ``eon`` reader gives such a file no periodic
+direction.
+
 Column 5 is the per-atom array ``atom_id``. A read sets
 ``atoms.arrays["atom_id"]``. A write puts that array back into column 5.
 When the array is absent the atoms are numbered ``0 .. n-1``. ASE tags are
