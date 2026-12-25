@@ -2717,21 +2717,19 @@ O 3.0 2.0 1.0 0.875 0.1875 -2.5
 
     #[cfg(all(feature = "mimalloc-allocator", not(feature = "static_system_alloc")))]
     fn mimalloc_mallocs() -> u64 {
+        // mimalloc 3 keeps malloc_count on the thread heap until collect.
+        mimalloc::collect(false);
         let stats = mimalloc::stats_json().expect("mimalloc stats");
-        let text = stats.as_c_str().to_str().expect("stats utf-8");
-        // Count every `"count":N` under the process stats. The snapshot itself
-        // allocates, so callers subtract two snapshots.
-        let mut total = 0u64;
-        for chunk in text.split("\"count\":") {
-            let digits: String = chunk
-                .chars()
-                .skip_while(|c| c.is_whitespace())
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if let Ok(value) = digits.parse::<u64>() {
-                total += value;
-            }
-        }
-        total
+        let rest = stats
+            .as_str()
+            .split_once("\"malloc_count\":")
+            .expect("mimalloc stats have no malloc_count")
+            .1;
+        let digits: String = rest
+            .chars()
+            .skip_while(|c| c.is_whitespace())
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        digits.parse().expect("malloc_count is not a number")
     }
 }
