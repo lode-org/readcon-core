@@ -317,7 +317,10 @@ def test_a_mass_of_one_in_the_file_is_kept(tmp_path: Path):
         ["1 1 O 1.0 5 5 5", "2 2 H 1.0 6 6 5"],
     )
     (frame,) = readcon.read_chemfiles(dump)
-    assert [(atom.symbol, atom.mass) for atom in frame.atoms] == [("O", 1.0), ("H", 1.0)]
+    assert [(atom.symbol, atom.mass) for atom in frame.atoms] == [
+        ("O", 1.0),
+        ("H", 1.0),
+    ]
 
 
 def test_types_without_an_element_keep_the_mass_one(tmp_path: Path):
@@ -326,7 +329,10 @@ def test_types_without_an_element_keep_the_mass_one(tmp_path: Path):
     )
     with pytest.warns(UserWarning, match="no element"):
         (frame,) = readcon.read_chemfiles(dump)
-    assert [(atom.symbol, atom.mass) for atom in frame.atoms] == [("8", 1.0), ("1", 1.0)]
+    assert [(atom.symbol, atom.mass) for atom in frame.atoms] == [
+        ("8", 1.0),
+        ("1", 1.0),
+    ]
 
 
 @pytest.mark.parametrize("mass", [None, 1.0])
