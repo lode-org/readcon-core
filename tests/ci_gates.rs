@@ -254,9 +254,12 @@ INIT
 /// Runs the manylinux Rust setup with `image_rustc` as the only Rust of the
 /// image, if any.
 #[cfg(unix)]
-fn run_clib_rust_setup(index: usize, image_rustc: Option<&str>) -> std::process::Output {
-    let root = std::env::temp_dir().join(format!("clib-rust-setup-{}-{index}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+fn run_clib_rust_setup(image_rustc: Option<&str>) -> std::process::Output {
+    let scratch = tempfile::Builder::new()
+        .prefix("clib-rust-setup-")
+        .tempdir()
+        .unwrap();
+    let root = scratch.path().to_path_buf();
     let (image_bin, tools) = (root.join("image"), root.join("tools"));
     fs::create_dir_all(&image_bin).unwrap();
     fs::create_dir_all(&tools).unwrap();
@@ -270,7 +273,7 @@ fn run_clib_rust_setup(index: usize, image_rustc: Option<&str>) -> std::process:
     for name in ["sh", "cat", "mkdir", "chmod", "grep"] {
         std::os::unix::fs::symlink(host_tool(name), tools.join(name)).unwrap();
     }
-    let out = Command::new(host_tool("bash"))
+    Command::new(host_tool("bash"))
         .arg("-c")
         .arg(format!("set -euo pipefail\n{}", clib_rust_setup()))
         .env_clear()
@@ -281,17 +284,15 @@ fn run_clib_rust_setup(index: usize, image_rustc: Option<&str>) -> std::process:
             format!("{}:{}", image_bin.display(), tools.display()),
         )
         .output()
-        .expect("run the manylinux Rust setup");
-    let _ = fs::remove_dir_all(&root);
-    out
+        .expect("run the manylinux Rust setup")
 }
 
 #[cfg(unix)]
 #[test]
 fn manylinux_clib_packages_only_with_the_library_toolchain() {
     let library = cargo_field("rust-version");
-    for (index, image_rustc) in [None, Some(library.as_str())].into_iter().enumerate() {
-        let out = run_clib_rust_setup(index, image_rustc);
+    for image_rustc in [None, Some(library.as_str())] {
+        let out = run_clib_rust_setup(image_rustc);
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
             out.status.success() && stdout.contains(&format!("rustc {library} ")),
@@ -301,7 +302,7 @@ fn manylinux_clib_packages_only_with_the_library_toolchain() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let out = run_clib_rust_setup(2, Some("1.80.0"));
+    let out = run_clib_rust_setup(Some("1.80.0"));
     assert!(
         !out.status.success(),
         "the manylinux job packages with an image rustc 1.80.0:\n{}",
