@@ -7,7 +7,7 @@
 ;; ox-rst can mix with the built-in Org and change the export, so
 ;; packages live in a directory that holds only ox-rst.
 (defvar readcon-export-elpa
-  (expand-file-name ".readcon-export-elpa" (or (getenv "TMPDIR") "/tmp"))
+  (expand-file-name ".readcon-export-elpa" temporary-file-directory)
   "Private package directory for the docs export.")
 (setq package-user-dir readcon-export-elpa)
 (when (file-directory-p package-user-dir)

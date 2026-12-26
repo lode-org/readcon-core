@@ -22,6 +22,8 @@ All notable changes to this project will be documented in this file. See [conven
 
 ### Bugfixes
 
+- The docs export keeps its private ox-rst directory in the temporary directory Emacs already uses.
+
 - The rlib consumer test takes its pyo3 version from Cargo.toml, so
   the offline consumer build uses the pyo3 this crate already fetched.
 
