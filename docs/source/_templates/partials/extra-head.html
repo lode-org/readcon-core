@@ -1,3 +1,24 @@
+{% if pagename in ("search", "genindex", "py-modindex") %}
+  {% include "components/meta-opengraph.html" %}
+{% endif %}
+<meta name="twitter:image" content="{{ (meta.cover or meta.image)|e }}">
+{% if pagename == "index" %}
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="readcon-core documentation">
+<meta name="twitter:image:alt" content="readcon-core documentation">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareSourceCode",
+  "name": "readcon-core",
+  "description": "Read and write eOn CON files, check the simulation cell and work with atomic positions and velocities from Python, C or Rust.",
+  "url": "https://lode-org.github.io/readcon-core/",
+  "image": "https://lode-org.github.io/readcon-core/_static/preview.png",
+  "codeRepository": "https://github.com/lode-org/readcon-core"
+}
+</script>
+{% endif %}
 <meta name="theme-color" content="#4f46e5" media="(prefers-color-scheme: light)" />
 <meta name="theme-color" content="#1e1b4b" media="(prefers-color-scheme: dark)" />
 <meta name="color-scheme" content="light dark" />
