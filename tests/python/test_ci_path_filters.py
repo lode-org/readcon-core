@@ -258,7 +258,10 @@ def test_a_failed_wheel_job_keeps_its_wheels_and_stops_the_publish():
     upload = wheels.partition("name: wheels-${{ matrix.variant }}")[0]
     assert upload.rstrip().endswith("if: ${{ !cancelled() }}\n        with:")
     assert "needs: [sdist, wheels]" in publish
-    assert "    if: startsWith(github.ref, 'refs/tags/v')\n" in publish
+    assert (
+        "    if: ${{ github.event.action != 'closed' && startsWith(github.ref, 'refs/tags/v') }}\n"
+        in publish
+    )
 
 
 def test_release_branch_pushes_build_wheels_before_the_tag():
