@@ -1,7 +1,7 @@
 """ASV timing of ``readcon.read_con`` on a plain CON path.
 
-One warmup is outside the sample. asv repeats the call. The file is the
-same 32-atom frame repeated, which is the shape of the 100k-frame read.
+One warmup is outside the sample. asv repeats the call. The file is a
+32-atom frame with small shifts per copy, the shape of the 100k-frame read.
 """
 
 from __future__ import annotations
@@ -30,7 +30,8 @@ BODY = "".join(
     f"{(atom * 3 + 2) % 10000 / 1000:.8f} 0 {atom}\n"
     for atom in range(32)
 )
-FRAME = HEADER + BODY + "\n"
+# The blank line is the first header line of the frame.
+FRAME = "\n" + HEADER + BODY
 
 
 def _path(n_frames: int) -> str:
@@ -40,7 +41,7 @@ def _path(n_frames: int) -> str:
     from frames_guard import write_distinct_copies
 
     path = bench_file("path-read", ".con")
-    write_distinct_copies(path, "\n" + FRAME, n_frames)
+    write_distinct_copies(path, FRAME, n_frames)
     return str(path)
 
 

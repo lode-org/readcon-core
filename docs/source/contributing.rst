@@ -255,13 +255,14 @@ Two-workflow pattern for safe PR comments:
    The timing upper bound is the wider of the two. The timing lower bound
    uses the reciprocal when it is smaller. The false-slowdown budget is 0.01,
    split across the timing rows in this comparison. Memory keeps the within-run
-   bound, widened by one allocator granule over the median base peak.
+   bound, widened by one allocator granule over the median base peak. Growth
+   from a peak of 0 is a slowdown when it is more than one granule.
    Base vs head wall time is ``asv continuous --interleave-rounds``
    (no ``--quick``). Memory peaks are ``ray_*`` benchmarks
    (``asv_bench_memray``). Tool versions are pinned in
    ``benchmarks/workflow/requirements.txt`` and ``asv.conf.json``.
    ``ci_benchmark.yml`` also pins rustc 1.88.0, Actions commits, uv 0.13.6,
-   Python 3.12.16, and exact cmake/gcc/g++ packages.
+   Python 3.12.16, the cmake package, and gcc and g++ 11.4.0.
    The job writes ``results/comparison.txt`` and
    ``results/row-bounds.txt`` (benchmark, within upper, between upper, upper).
 

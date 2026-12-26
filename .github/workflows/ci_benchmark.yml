@@ -45,15 +45,17 @@ jobs:
         with:
           version: "0.13.6"
 
-      - name: Install exact build tools
+      # Ubuntu removes an old revision of gcc-11 when it publishes a fix, so
+      # the pin names the compiler version and takes the served revision.
+      - name: Install pinned build tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             'cmake=3.22.1-1ubuntu1.22.04.2' \
             'gcc=4:11.2.0-1ubuntu1' \
             'g++=4:11.2.0-1ubuntu1' \
-            'gcc-11=11.4.0-1ubuntu1~22.04.3' \
-            'g++-11=11.4.0-1ubuntu1~22.04.3' \
+            'gcc-11=11.4.0-*' \
+            'g++-11=11.4.0-*' \
             'make=4.3-4.1build1'
 
       - name: Install pinned benchmark tools
@@ -61,6 +63,9 @@ jobs:
           uv venv .venv
           uv pip install --python .venv/bin/python -r benchmarks/workflow/requirements.txt
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Test the noise band and the comparison
+        run: .venv/bin/python -m unittest benchmarks/workflow/test_pr_bench.py
 
       - name: Run ASV via Snakemake
         run: |
