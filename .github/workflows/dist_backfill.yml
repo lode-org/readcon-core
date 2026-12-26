@@ -90,7 +90,6 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix }}
     runs-on: ${{ matrix.runner }}
-    container: ${{ matrix.container && matrix.container.image || null }}
     env:
       BUILD_MANIFEST_NAME: target/distrib/${{ join(matrix.targets, '-') }}-dist-manifest.json
     steps:
@@ -101,27 +100,6 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.tag }}
           submodules: recursive
-      - name: Install Rust non-interactively if not already installed
-        if: ${{ matrix.container }}
-        run: |
-          set -euo pipefail
-          if ! command -v rustup >/dev/null 2>&1; then
-            arch="$(uname -m)"
-            case "$arch" in
-              x86_64) triple=x86_64-unknown-linux-gnu; sha=20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c ;;
-              aarch64) triple=aarch64-unknown-linux-gnu; sha=e3853c5a252fca15252d07cb23a1bdd9377a8c6f3efa01531109281ae47f841c ;;
-              *) echo "unsupported arch $arch" >&2; exit 1 ;;
-            esac
-            curl --proto '=https' --tlsv1.2 -sSf -o rustup-init \
-              "https://static.rust-lang.org/rustup/archive/1.28.2/${triple}/rustup-init"
-            echo "${sha}  rustup-init" | sha256sum -c -
-            chmod +x rustup-init
-            ./rustup-init -y --no-modify-path --default-toolchain 1.91.1
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          else
-            rustup toolchain install 1.91.1 --profile minimal --no-self-update
-            rustup default 1.91.1
-          fi
       - name: Install Rust 1.91.1
         uses: dtolnay/rust-toolchain@fb7dfc7c8b9dca345b1e79d24cccb47b5bbd5de6 # 1.91.1
       - name: Install dist

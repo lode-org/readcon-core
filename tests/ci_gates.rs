@@ -366,16 +366,11 @@ fn release_jobs_that_run_cargo_pin_1_91_1() {
             }
         }
         assert!(
-            !text.contains("if command -v cargo > /dev/null 2>&1; then\n            exit 0\n"),
-            "{rel} leaves a container on its image cargo"
+            !text
+                .lines()
+                .any(|line| line.trim_start().starts_with("container:")),
+            "{rel} builds in a container, which dist-workspace.toml does not name"
         );
-        let container = between(
-            &text,
-            "if ! command -v rustup >/dev/null 2>&1; then",
-            "      - name: Install dist",
-        );
-        assert!(container.contains("--default-toolchain 1.91.1"));
-        assert!(container.contains("rustup default 1.91.1"));
     }
 }
 
