@@ -51,7 +51,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// leaves this at zero. A test reads it after `read_column_slabs`.
 static COLUMN_FILL_STAGING_COPIES: AtomicUsize = AtomicUsize::new(0);
 
-/// How many staging copies [`commit_fill`] has made since the last reset.
+/// How many staging copies `commit_fill` has made since the last reset.
 pub fn column_fill_staging_copies() -> usize {
     COLUMN_FILL_STAGING_COPIES.load(Ordering::Relaxed)
 }
@@ -252,8 +252,8 @@ fn skip_frame(buf: &[u8], eof: bool) -> Result<Option<usize>, ()> {
 
 fn read_more(src: &mut impl Read, buf: &mut Vec<u8>, eof: &mut bool) -> Result<(), ()> {
     let start = buf.len();
-    // Fill the spare capacity. Growing by a fixed 8 KB was one read per
-    // chunk even when the window already had room for the next frame.
+    // Fill the spare capacity, so a window with room for the next frame
+    // takes one read instead of one per 8 KB chunk.
     let spare = buf.capacity().saturating_sub(start);
     let want = if spare >= READ_CHUNK {
         spare
@@ -1821,8 +1821,8 @@ fn paint_stock_lines<R: Read>(
         }
         let seed = scratch.clone();
         let dest = frame_dest(raw, seen, n_atoms);
-        // Frame 0 included. `None` used to write every atom of the file
-        // into a slab sized for the caller's count, then compare.
+        // Frame 0 included, so a frame whose count is not the caller's is
+        // refused before any row is written into the slab.
         let frame = read_stock_frame(
             &mut lines,
             &seed,
@@ -2690,7 +2690,7 @@ fn frame_spans(bytes: &[u8]) -> Result<Vec<(usize, usize)>, ()> {
 }
 
 fn header_of(bytes: &[u8]) -> Result<FrameHeader, ()> {
-    // The header lines only. Parsing the atom body here kept a second
+    // The header lines only. Parsing the atom body here keeps a second
     // coordinate column alive beside the slab on a million-atom frame.
     let text = std::str::from_utf8(bytes).map_err(|_| ())?;
     let mut lines = text.lines();

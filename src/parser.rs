@@ -4285,11 +4285,11 @@ where
     else {
         return false;
     };
-    // Keep a reservation that covers the whole frame so the next
-    // species group does not allocate a second positions buffer.
     if !block.plain {
         note_not_sequential_plain();
     }
+    // Keep a reservation that covers the whole frame so the next
+    // species group does not allocate a second positions buffer.
     if pos_flat.is_empty() && block.xyz.capacity() >= pos_flat.capacity() {
         *pos_flat = block.xyz;
     } else {

@@ -5365,7 +5365,9 @@ fn column_fill_staging_copies() -> usize {
 ///
 /// A plain stock file of more than one frame under 100_000 atoms reports
 /// 1. A single frame is streamed, and a compressed file or a larger frame
-/// reports 0.
+/// reports 0. Plain coordinate frames that repeat the first frame's header,
+/// symbols, ids, and fixed flags are read in the pass that paints the first
+/// frame and also report 0.
 #[pyfunction]
 fn column_plain_inplace_fills() -> usize {
     crate::column_read::column_plain_inplace_fills()
