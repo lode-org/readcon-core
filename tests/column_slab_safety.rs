@@ -1711,8 +1711,7 @@ Coordinates of Component 1
 }
 
 fn assert_frame_literals(frame: &ConFrame, order: &[&str]) {
-    for atom in 0..2 {
-        let got = &frame.atom_data[atom];
+    for (atom, got) in frame.atom_data[..2].iter().enumerate() {
         assert_eq!(
             got.charge(),
             Some(scalar_of("charges", atom)),
