@@ -1,0 +1,7 @@
+{
+  "projectTitle": "readcon-core",
+  "description": "Reference implementation of the versioned .con/.convel formats with multi-language bindings.",
+  "rules": [
+    "Python package is readcon; Rust crate is readcon-core."
+  ]
+}
