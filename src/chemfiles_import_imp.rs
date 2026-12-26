@@ -760,6 +760,26 @@ fn c_view(
     }
 }
 
+/// The CON symbol of a chemfiles atom: its type, or its name when the type is
+/// missing or is only a number. LAMMPS files number the types of the force
+/// field, and the element of such an atom is its name.
+fn con_symbol<'a>(name: &'a [u8], atomic_type: &'a [u8]) -> &'a [u8] {
+    if name.is_empty() {
+        if atomic_type.is_empty() {
+            return b"X";
+        }
+        return atomic_type;
+    }
+    if atomic_type.is_empty() || (is_type_number(atomic_type) && !is_type_number(name)) {
+        return name;
+    }
+    atomic_type
+}
+
+fn is_type_number(text: &[u8]) -> bool {
+    !text.is_empty() && text.iter().all(u8::is_ascii_digit)
+}
+
 fn intern_kind(kinds: &mut Vec<ImportedKind>, symbol: &[u8], mass: f64, canonical: bool) -> usize {
     let known = kinds.iter().position(|kind| {
         (kind.mass > 0.0) == (mass > 0.0)
@@ -779,11 +799,18 @@ fn intern_kind(kinds: &mut Vec<ImportedKind>, symbol: &[u8], mass: f64, canonica
     kinds.len() - 1
 }
 
+/// The mass chemfiles has for an element, or 1.0 when it knows none. A LAMMPS
+/// dump without a mass column leaves the atoms without one.
+fn standard_mass(symbol: &str) -> f64 {
+    let mass = chemfiles::Atom::new(symbol).mass();
+    if mass > 0.0 { mass } else { 1.0 }
+}
+
 /// Gives the atoms without a mass the mass of another atom of their symbol.
 ///
 /// An atom whose name is its type comes first, because chemfiles took its
-/// mass from the periodic table. With no mass for the symbol it is 1.0. The
-/// kinds keep the order in which their first atom occurs.
+/// mass from the periodic table. With no mass for the symbol it is
+/// [`standard_mass`]. The kinds keep the order in which their first atom occurs.
 fn fill_missing_masses(kinds: &mut Vec<ImportedKind>, sym_of: &mut [u32]) {
     while let Some(empty) = kinds.iter().position(|kind| kind.mass == 0.0) {
         let same = |kind: &ImportedKind| kind.mass > 0.0 && kind.symbol == kinds[empty].symbol;
@@ -792,7 +819,7 @@ fn fill_missing_masses(kinds: &mut Vec<ImportedKind>, sym_of: &mut [u32]) {
             .position(|kind| same(kind) && kind.canonical)
             .or_else(|| kinds.iter().position(same));
         let Some(source) = source else {
-            kinds[empty].mass = 1.0;
+            kinds[empty].mass = standard_mass(&kinds[empty].symbol);
             continue;
         };
         let (kept, gone) = (empty.min(source), empty.max(source));
@@ -840,17 +867,15 @@ fn parallel_uniform(
     if !atomic_type.is_empty() && name != atomic_type {
         return Ok(None);
     }
-    let symbol_bytes = if !atomic_type.is_empty() {
-        atomic_type
-    } else if !name.is_empty() {
-        name
-    } else {
-        b"X".as_slice()
-    };
+    let symbol_bytes = con_symbol(name, atomic_type);
     if symbol_bytes.len() >= 15 {
         return Ok(None);
     }
-    let stored_mass = if mass > 0.0 { mass } else { 1.0 };
+    let stored_mass = if mass > 0.0 {
+        mass
+    } else {
+        standard_mass(std::str::from_utf8(symbol_bytes).unwrap_or("X"))
+    };
     let mut symbol_c = vec![0u8; symbol_bytes.len() + 1];
     symbol_c[..symbol_bytes.len()].copy_from_slice(symbol_bytes);
     let threads = super::chemfiles_scan_threads(n_threads).min(n.max(1));
@@ -1276,13 +1301,7 @@ fn import_geometry(
             c_view(handle, index, &mut name_buf, &mut type_buf)?;
         let name = &name_buf[..name_end];
         let atomic_type = &type_buf[..type_end];
-        let symbol = if !atomic_type.is_empty() {
-            atomic_type
-        } else if !name.is_empty() {
-            name
-        } else {
-            b"X".as_slice()
-        };
+        let symbol = con_symbol(name, atomic_type);
         let mass = if mass > 0.0 { mass } else { 0.0 };
         let kind = intern_kind(&mut kinds, symbol, mass, name == atomic_type);
         let display_differs = !name.is_empty() && name != symbol;
@@ -1683,6 +1702,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_type_number_gives_way_to_the_name() {
+        assert_eq!(con_symbol(b"H", b"2"), b"H");
+        assert_eq!(con_symbol(b"H1", b"H"), b"H");
+        assert_eq!(con_symbol(b"", b"2"), b"2");
+        assert_eq!(con_symbol(b"7", b"2"), b"2");
+        assert_eq!(con_symbol(b"H", b""), b"H");
+        assert_eq!(con_symbol(b"", b""), b"X");
+        // The walk per atom and the threaded scan have the same rule. The
+        // first atom has no number, so the scan meets one in the middle.
+        let mut frame = Frame::new();
+        for index in 0..65_536 {
+            let mut atom = Atom::new("H");
+            if index == 9 {
+                atom.set_atomic_type("2");
+            }
+            frame.add_atom(&atom, [index as f64, 0.0, 0.0], None);
+        }
+        let con = con_frame_from_chemfiles(&frame).unwrap();
+        assert_eq!(con.header.natms_per_type.len(), 1);
+        assert_eq!(con.atom_data[9].symbol.as_ref(), "H");
+        assert_eq!(con.header.metadata[CHEMFILES_ATOM_TYPES_KEY][9], "2");
+    }
+
     /// HDO: chemfiles has two atoms H with their own masses.
     fn half_heavy_water(velocity: Option<[f64; 3]>, charge: f64) -> Frame {
         let mut frame = Frame::new();
@@ -1740,6 +1783,10 @@ mod tests {
         );
         assert_eq!(
             resolve(vec![kind(0.0, true)], vec![0, 0]),
+            (vec![1.008], vec![0, 0])
+        );
+        assert_eq!(
+            resolve(vec![kind(1.0, false), kind(0.0, true)], vec![0, 1]),
             (vec![1.0], vec![0, 0])
         );
     }

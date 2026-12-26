@@ -51,6 +51,7 @@ on:
       - 'requirements-version.txt'
       - '.github/workflows/ci_python.yml'
   pull_request:
+    types: [opened, synchronize, reopened, closed]
     branches: [main, develop]
     paths:
       - 'src/**'
@@ -95,9 +96,18 @@ on:
       - '.github/workflows/ci_python.yml'
   workflow_dispatch:
 
+# A new push to a pull request cancels its older run, and so does closing or
+# merging it: that run joins the group and starts no job. The group takes the
+# number, because github.ref names the target branch after a merge.
+# A run on main or a tag is never cancelled.
 concurrency:
-  group: python-tests-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: >-
+    python-tests-${{
+    github.event_name == 'pull_request' &&
+    format('refs/pull/{0}/merge', github.event.pull_request.number)
+    || github.ref != 'refs/heads/main' && github.ref
+    || github.run_id }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
   contents: read
@@ -105,6 +115,7 @@ permissions:
 jobs:
   pytest:
     name: pytest (${{ matrix.features }})
+    if: github.event.action != 'closed'
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
@@ -168,6 +179,7 @@ jobs:
 
   pytest-free-threaded:
     name: pytest free-threaded (${{ matrix.python-version }})
+    if: github.event.action != 'closed'
     runs-on: ubuntu-22.04
     env:
       # Free-threaded builds still start with the GIL unless this is set.

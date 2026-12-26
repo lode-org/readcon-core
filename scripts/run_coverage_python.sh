@@ -15,7 +15,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/scratch.sh"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 OUT="${1:-python_lcov.info}"
-FEATURES="${READCON_PY_FEATURES:-python,chemfiles,race-hooks}"
+FEATURES="${READCON_PY_FEATURES:-python,chemfiles,race-hooks,zstd}"
 
 # Drop only real build caches (sccache), not the llvm-cov rustc wrapper.
 unset SCCACHE_GHA_ENABLED || true
@@ -86,6 +86,40 @@ if ! compgen -G "${PROF_GLOB}"/*.profraw > /dev/null 2>&1 \
    && ! compgen -G "${ROOT}/target"/*.profraw > /dev/null 2>&1; then
   echo "    no profraw yet; probing import flush" >&2
   python -c 'import readcon; print("readcon", readcon.__file__)'
+fi
+
+# clang and rustc can emit different raw profile versions in one tree
+# (clang-20 writes version 10; rustc stable LLVM 23 writes version 11).
+# llvm-profdata aborts the whole merge when any file disagrees, so the
+# src/python.rs report is lost. Keep only profiles this llvm-profdata reads.
+host_triple="$(rustc -vV | awk '/^host:/{print $2}')"
+profdata="$(rustc --print sysroot)/lib/rustlib/${host_triple}/bin/llvm-profdata"
+if [[ -x "$profdata" ]]; then
+  prof_keep="$(scratch_dir)"
+  python3 - "$profdata" "$prof_keep" "$PROF_GLOB" "$ROOT/target" <<'PY'
+import subprocess, sys
+from pathlib import Path
+profdata, keep_dir, *roots = sys.argv[1:]
+seen = set()
+for root in roots:
+    base = Path(root)
+    if not base.exists():
+        continue
+    for prof in base.rglob("*.profraw"):
+        if prof in seen:
+            continue
+        seen.add(prof)
+        out = Path(keep_dir) / "one.profdata"
+        merged = subprocess.run(
+            [profdata, "merge", "-sparse", str(prof), "-o", str(out)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if merged.returncode != 0:
+            print(f"    dropping incompatible profraw {prof.name}", file=sys.stderr)
+            prof.unlink(missing_ok=True)
+PY
+  rm -rf "$prof_keep"
 fi
 
 # Full report then filter to src/python.rs (rustc regex has no lookaround)

@@ -3,6 +3,16 @@
 
 (require 'package)
 (add-to-list 'package-archives '("melpa" . "https://melpa.org/packages/") t)
+;; Keep the Org that ships with this Emacs. An Org installed beside
+;; ox-rst can mix with the built-in Org and change the export, so
+;; packages live in a directory that holds only ox-rst.
+(defvar readcon-export-elpa
+  (expand-file-name ".readcon-export-elpa" (or (getenv "TMPDIR") "/tmp"))
+  "Private package directory for the docs export.")
+(setq package-user-dir readcon-export-elpa)
+(when (file-directory-p package-user-dir)
+  (dolist (dir (directory-files package-user-dir t "\\`org-"))
+    (delete-directory dir t)))
 (package-initialize)
 
 (unless (package-installed-p 'ox-rst)
@@ -59,8 +69,35 @@
   ;; Org 9.3 exports code blocks with tab indentation; docs/source uses spaces.
   (setq-default indent-tabs-mode nil))
 
+;; Load ox-rst from source so a byte-compiled copy from another Org
+;; cannot change the RST.
+(let ((oxrst (locate-library "ox-rst")))
+  (when (and oxrst (string-suffix-p ".elc" oxrst))
+    (let ((src (concat (substring oxrst 0 -1))))
+      (when (file-readable-p src)
+        (load src nil t)))))
 (require 'ox-rst)
 (require 'ox-publish)
+
+;; Org 9.8 stores some property values as deferred vectors.  When an
+;; older ox-rst or a mismatched Org accessor returns those vectors
+;; unchanged, export fails with wrong-type-argument characterp.
+(when (fboundp 'org-element-properties-resolve)
+  (defun readcon-resolve-deferred-tree (tree)
+    "Resolve every deferred Org property in TREE."
+    (org-element-map tree t
+      (lambda (node)
+        (org-element-properties-resolve node t)
+        nil)
+      nil t t t)
+    (when (consp tree)
+      (org-element-properties-resolve tree t))
+    tree)
+
+  (defun readcon-parse-buffer-resolved (orig &rest args)
+    "Parse the buffer and resolve deferred Org properties."
+    (readcon-resolve-deferred-tree (apply orig args)))
+  (advice-add 'org-element-parse-buffer :around 'readcon-parse-buffer-resolved))
 
 ;; Prefer Sphinx-friendly RST (no auto section numbers; titles from #+title)
 (setq org-export-with-section-numbers nil)

@@ -3599,7 +3599,8 @@ fn frame_from_arrays(
 /// run-length list when every frame uses that element order, and one list per
 /// frame when a later frame does not. `metadata` is one dict per frame with
 /// the line-2 keys, except the version and the section list. It is `None`
-/// when no frame has such a key. `parse_s`, `convert_s` and `copy_s` split
+/// when no frame has such a key, and it can be `None` when the only such
+/// key is `units` with angstrom and eV. `parse_s`, `convert_s` and `copy_s` split
 /// the time.
 #[pyfunction]
 fn read_coords(py: Python<'_>, path: &str) -> PyResult<Py<PyDict>> {
@@ -6935,17 +6936,31 @@ fn warn_unwritten_major(py: Python<'_>, asked: u32) -> PyResult<()> {
     PyErr::warn(py, &category, &text, 1)
 }
 
+/// The first major in `start..stop` of a `read_con` result that no file gets.
+fn unwritten_major_in(
+    py: Python<'_>,
+    list: &Bound<'_, ConFrameList>,
+    start: usize,
+    stop: Option<usize>,
+) -> Option<u32> {
+    let borrowed = list.borrow();
+    let cache = lock_attached(py, &borrowed.cache);
+    let end = stop.unwrap_or(cache.len()).min(cache.len());
+    cache[start.min(end)..end]
+        .iter()
+        .flatten()
+        .find_map(|frame| {
+            let frame = shared(frame.bind(py)).ok()?;
+            frame.unwritten_major.then_some(frame.spec_version)
+        })
+}
+
 /// [`warn_unwritten_major`] once for all frames of a write, before the file
 /// is touched. Only a frame that Python has seen can have that choice, so a
 /// `read_con` result builds none here.
 fn warn_unwritten_majors(py: Python<'_>, frames: &Bound<'_, PyAny>) -> PyResult<()> {
     let asked = if let Ok(list) = frames.cast::<ConFrameList>() {
-        let borrowed = list.borrow();
-        let cache = lock_attached(py, &borrowed.cache);
-        cache.iter().flatten().find_map(|frame| {
-            let frame = shared(frame.bind(py)).ok()?;
-            frame.unwritten_major.then_some(frame.spec_version)
-        })
+        unwritten_major_in(py, list, 0, None)
     } else {
         let mut asked = None;
         for item in frames.try_iter()? {
@@ -7035,8 +7050,10 @@ fn write_con_string(
     start: usize,
     stop: Option<usize>,
 ) -> PyResult<String> {
-    if frames.cast::<ConFrameList>().is_ok() {
-        warn_unwritten_majors(py, frames)?;
+    if let Ok(list) = frames.cast::<ConFrameList>()
+        && let Some(asked) = unwritten_major_in(py, list, start, stop)
+    {
+        warn_unwritten_major(py, asked)?;
     }
     if let Some(text) = write_list_string(py, frames, precision, canonical, start, stop)? {
         return Ok(text);
@@ -10942,6 +10959,43 @@ fn read_pdb<'py>(
     ))
 }
 
+/// Says that a file has type numbers and no element. The numbers stay the
+/// symbols, because nothing in the file tells the element.
+fn warn_type_numbers(py: Python<'_>, frames: &[ConFrame]) -> PyResult<()> {
+    let mut numbers = std::collections::BTreeSet::new();
+    for frame in frames {
+        let mut start = 0;
+        for &count in &frame.header.natms_per_type {
+            // Every atom of a type block has the symbol of the first.
+            if let Some(atom) = frame.atom_data.get(start) {
+                let symbol: &str = atom.symbol.as_ref();
+                if !symbol.is_empty() && symbol.bytes().all(|byte| byte.is_ascii_digit()) {
+                    numbers.insert(symbol);
+                }
+            }
+            start += count;
+        }
+    }
+    if numbers.is_empty() {
+        return Ok(());
+    }
+    let shown: Vec<&str> = numbers.iter().copied().take(5).collect();
+    let more = if numbers.len() > shown.len() {
+        ", ..."
+    } else {
+        ""
+    };
+    let text = format!(
+        "the file has atom types {}{more} and no element for them, so these numbers are the \
+         symbols. Add an element column to the LAMMPS dump, or pass a file that has the \
+         elements as topology.",
+        shown.join(", "),
+    );
+    let text = std::ffi::CString::new(text).expect("no NUL in the message");
+    let category = py.get_type::<pyo3::exceptions::PyUserWarning>();
+    PyErr::warn(py, &category, &text, 1)
+}
+
 /// Read frames from a chemfiles-supported path (XYZ, PDB, GRO, …)
 /// into CON :class:`ConFrame` values.
 ///
@@ -10955,6 +11009,10 @@ fn read_pdb<'py>(
 /// ``n_threads`` of ``None`` or ``0`` keeps the machine worker count, capped
 /// at 8. ``1`` scans a frame of at least 65536 atoms on one worker. A larger
 /// count is capped at 64.
+///
+/// An atom gets its chemfiles type as symbol. A type that is only a number,
+/// as in LAMMPS files, gives way to the element column. Without an element
+/// the number stays, and a ``UserWarning`` says so.
 ///
 /// Raises ``RuntimeError`` if this wheel was built without chemfiles (install
 /// ``readcon-chemfiles``), ``OSError`` on I/O failure, ``ValueError`` on bad frames.
@@ -10980,6 +11038,7 @@ fn read_chemfiles(
             con_frames_from_trajectory_path_with_threads(Path::new(&path_owned), &opts, n_threads)
         })
         .map_err(chemfiles_err_to_py)?;
+    warn_type_numbers(py, &frames)?;
     // Move the frames. Cloning would box a coordinate triple per atom.
     frames
         .into_iter()
@@ -10997,6 +11056,7 @@ fn read_chemfiles_first(py: Python<'_>, path: &str) -> PyResult<PyConFrame> {
     let frame = py
         .detach(|| con_frame_from_trajectory_path(Path::new(&path_owned)))
         .map_err(chemfiles_err_to_py)?;
+    warn_type_numbers(py, std::slice::from_ref(&frame))?;
     PyConFrame::from_owned(py, frame)
 }
 
@@ -11008,6 +11068,7 @@ fn read_chemfiles_nth(py: Python<'_>, path: &str, index: usize) -> PyResult<PyCo
     let frame = py
         .detach(|| con_frame_from_trajectory_path_nth(Path::new(&path_owned), index))
         .map_err(chemfiles_err_to_py)?;
+    warn_type_numbers(py, std::slice::from_ref(&frame))?;
     PyConFrame::from_owned(py, frame)
 }
 
@@ -11041,6 +11102,7 @@ fn read_chemfiles_memory(
     let frames = py
         .detach(|| con_frames_from_memory_with(&data_owned, &format_owned, &opts))
         .map_err(chemfiles_err_to_py)?;
+    warn_type_numbers(py, &frames)?;
     frames
         .into_iter()
         .map(|frame| PyConFrame::from_owned(py, frame))

@@ -12,8 +12,10 @@
 #   4. The committer date of the v$VERSION tag, when that tag exists.
 #   5. The committer date of HEAD.
 #
-# Git lookups mark ROOT as a safe.directory first. A manylinux container
-# mounts the checkout as another user, and git otherwise refuses it.
+# Git lookups mark ROOT as a safe.directory for that call. A manylinux
+# container mounts the checkout as another user, and git otherwise refuses
+# it. The setting stays on the command line, so a read-only global config
+# does not stop the lookup.
 # --fresh is how a release records a new pin. A later build of that
 # commit reads the pin, so a new committer date cannot move the archive.
 set -euo pipefail
@@ -73,45 +75,24 @@ if [[ "$fresh" -eq 0 ]]; then
     fi
 fi
 
-add_safe() {
-    local path="$1"
-    if git config --global --get-all safe.directory 2>/dev/null | grep -Fx -- "$path" >/dev/null; then
-        return 0
-    fi
-    git config --global --add safe.directory "$path"
+# safe.directory is passed with -c. Writing it with git config --global
+# fails when GIT_CONFIG_GLOBAL is /dev/null or otherwise not writable.
+safe_git() {
+    git -c "safe.directory=${ROOT}" -C "$ROOT" "$@"
 }
-
-mark_safe() {
-    local dir="$1"
-    local logical physical
-    if ! command -v git >/dev/null 2>&1; then
-        return 0
-    fi
-    if [[ ! -d "$dir" ]]; then
-        return 0
-    fi
-    logical="$(cd "$dir" && pwd -L)"
-    physical="$(cd "$dir" && pwd -P)"
-    add_safe "$logical"
-    if [[ "$physical" != "$logical" ]]; then
-        add_safe "$physical"
-    fi
-}
-
-mark_safe "$ROOT"
 
 version=""
 if [[ -f "$ROOT/VERSION" ]]; then
     version="$(tr -d '[:space:]' < "$ROOT/VERSION")"
 fi
 
-if [[ -n "$version" ]] && git -C "$ROOT" rev-parse --verify -q "refs/tags/v${version}^{}" >/dev/null; then
-    git -C "$ROOT" log -1 --format=%ct "v${version}^{}"
+if [[ -n "$version" ]] && safe_git rev-parse --verify -q "refs/tags/v${version}^{}" >/dev/null; then
+    safe_git log -1 --format=%ct "v${version}^{}"
     exit 0
 fi
 
-if git -C "$ROOT" rev-parse --verify -q HEAD >/dev/null; then
-    git -C "$ROOT" log -1 --format=%ct HEAD
+if safe_git rev-parse --verify -q HEAD >/dev/null; then
+    safe_git log -1 --format=%ct HEAD
     exit 0
 fi
 

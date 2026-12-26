@@ -41,8 +41,8 @@ All notable changes to this project will be documented in this file. See [conven
   A write lost the energy and the forces of the calculator, and for one element
   also `info`, the periodic flags, the direction of the cell vectors and the
   constraints of every image but the first.
-  A write stores the results the calculator already has and never starts a
-  calculation.
+  A write stores the results the calculator already has and starts no
+  calculation in an ASE `Calculator`.
 - A chemfiles import keeps every mass of a symbol. It used to give all atoms of
   a symbol one mass, so a structure with H and D came out with H alone or D
   alone. An atom without a mass takes the mass of its symbol, as before.
@@ -72,12 +72,55 @@ All notable changes to this project will be documented in this file. See [conven
   `UserWarning`, because such a file is version 4. `write_con` also no longer
   loses the first frame of a generator.
 
+- `scripts/source-date-epoch.sh` reads the commit date when the global git
+  config cannot be written. It marks the checkout as `safe.directory` on
+  each git lookup instead of saving that setting in the global config.
+
+- The Python coverage run builds readcon with the `zstd` feature, so the compressed extended XYZ tests can write `.zst` files.
+  The coverage environment `.venv-coverage-python` is ignored, and the release-rerun test copies an untracked directory instead of failing on it.
+- The cross-binding rewrite check starts Open MPI when it runs as root.
+
+- `ase convert` through the `ase-readcon` plugin turns a `.con` file into extended XYZ, also when it has an energy.
+  The plugin gives `atom_id` as signed integers, because ASE writes no unsigned ones.
+  It no longer repeats the energy in `atoms.info["energy"]`, which ASE's writer refuses.
+  Use `atoms.get_potential_energy()`.
+  `to_ase()` keeps both.
+
+- The `ase-readcon` plugin reads a file without a `pbc` key as periodic on every route, as the format says.
+  A read of the whole file gave no periodic direction, and a read of some frames gave three.
+
+- A chemfiles import of a LAMMPS dump with a type and an element column names the atoms by element.
+  It named them by type number.
+  Without an element the number stays the symbol, and Python gives a `UserWarning`.
+
+- A chemfiles import of a LAMMPS dump with an element column and no mass column gives each atom the standard mass of its element.
+  Every atom had mass 1.
+  A mass in the file still counts, also a mass of 1.
+  A dump with types alone still gives mass 1, because nothing in it tells the element.
+
+- Python `write_con_string` warns only about the frames it writes.
+  A slice of a `read_con` result warned about a frame outside that slice.
+
 ### Improved Documentation
 
 - The manual links to its public dashboard, usage figures and citations and
   lets readers display one sentence per line.
 
 ### Misc
+
+- The benchmark noise check accepts a memory peak of 0.
+  No change on a zero peak stays inside the band.
+  The path-read timing writes a valid file before it reads it.
+
+- The MPI bindings check uses the compiler wrappers of the chosen launcher.
+
+- The Python coverage report drops raw profiles that rustc's llvm-profdata cannot merge.
+  A profile from another LLVM version stopped the whole merge.
+
+- Closing or merging a pull request cancels its workflow runs.
+  The closed run starts no job.
+
+- The release dist archives are built on the runners without a container.
 
 - readcon-core requires Rust 1.91.1, and its CI, Meson and pixi toolchains use
   1.91.1.
