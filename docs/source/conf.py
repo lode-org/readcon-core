@@ -1,7 +1,6 @@
 from pathlib import Path
 
 import meerkat
-from meerkat.sphinx_discoverability import ecosystem_nav_links
 
 project = "readcon-core"
 copyright = "2025--present, LODE developers"
@@ -161,7 +160,61 @@ html_theme_options = {
                 },
             ],
         },
-        ecosystem_nav_links(exclude={"https://lode-org.github.io/readcon-core/"}),
+        {
+            "title": "Ecosystem",
+            "children": [
+                {
+                    "title": "eOn",
+                    "url": "https://eondocs.org",
+                    "summary": "Saddle-point search on PESs",
+                },
+                {
+                    "title": "rgpot",
+                    "url": "https://rgpot.rgoswami.me",
+                    "summary": "Potential evaluation toolkit",
+                },
+                {
+                    "title": "rgmin",
+                    "url": "https://omnipotentrpc.github.io/rgmin",
+                    "summary": "Minimizers",
+                },
+                {
+                    "title": "rgsaddle",
+                    "url": "https://omnipotentrpc.github.io/rgsaddle",
+                    "summary": "Saddle searches",
+                },
+                {
+                    "title": "cpmdc",
+                    "url": "https://cpmdc.rgoswami.me",
+                    "summary": "CPMD client",
+                },
+                {
+                    "title": "rgpycrumbs",
+                    "url": "https://rgpycrumbs.rgoswami.me",
+                    "summary": "CLI helpers for LODE / eOn workflows",
+                },
+                {
+                    "title": "minimage",
+                    "url": "https://lode-org.github.io/minimage",
+                    "summary": "Minimum-image distances",
+                },
+                {
+                    "title": "linkcell",
+                    "url": "https://docs.rs/linkcell",
+                    "summary": "Cell lists",
+                },
+                {
+                    "title": "readcon-db",
+                    "url": "https://lode-org.github.io/readcon-db",
+                    "summary": "mmap CON/convel corpus: indexes, xxHash3 match, multi-reader",
+                },
+                {
+                    "title": "readcon-ops",
+                    "url": "https://github.com/lode-org/readcon-ops",
+                    "summary": "CON operations",
+                },
+            ],
+        },
         {"title": "Spec", "url": "spec"},
         {"title": "Benchmarks", "url": "benchmarks"},
     ],
