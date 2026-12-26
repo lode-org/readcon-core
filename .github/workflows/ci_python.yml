@@ -202,16 +202,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends emacs-nox zstd gfortran zlib1g-dev libjpeg-dev libhdf5-dev libopenblas-dev pkg-config
           .venv/bin/python -m pip install maturin pytest numpy ase chemfiles 'MDAnalysis==2.11.0' 'h5py==3.16.0' 'cogapp==3.6.0' 'towncrier==26.9.0'
           .venv/bin/python -m pip install -e ase-readcon
-          # The rpds-py sdist that pip would build uses a PyO3 that refuses a
-          # free-threaded interpreter below 3.14, and that takes snakemake
-          # with it.
-          .venv/bin/python -m pip install --only-binary=:all: rpds-py
-          .venv/bin/python -m pip install 'snakemake==8.30.0'
-          # gemmi 0.7.5 publishes a 3.14t wheel. Its CMake asks for nanobind
-          # 2.x, but its build requirements allow nanobind 3, so a source
-          # build keeps nanobind below 3.
-          printf 'nanobind<3\n' > .venv/gemmi-build.txt
-          .venv/bin/python -m pip install --build-constraint .venv/gemmi-build.txt 'gemmi==0.7.5'
+          .venv/bin/python -m pip install 'snakemake==8.30.0' 'gemmi==0.7.5'
 
       - name: maturin develop
         env:
@@ -223,7 +214,7 @@ jobs:
         env:
           # extxyz-ng 0.0.2 publishes only a cp310-abi3 wheel. Pip on a
           # free-threaded interpreter rejects it, and loading that extension
-          # aborts the process. This job requires mmCIF.
+          # aborts the process.
           READCON_REQUIRE_ARMS: ${{ matrix.required-arms }}
         run: |
           test "$PYTHON_GIL" = 0

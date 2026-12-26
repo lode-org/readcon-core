@@ -226,15 +226,15 @@ jobs:
             -e CARGO_HTTP_TIMEOUT=120
             -e CMAKE_POLICY_VERSION_MINIMUM=3.5
 
-      # pyo3-ffi 0.29 refuses a free-threaded interpreter below 3.14.
-      # manylinux: auto already emits the cp314t wheel. The 2025.10.10-1
-      # image still has cp313t, which this crate cannot build.
+      # pyo3-ffi 0.29 requires >= 3.14 for free-threaded builds, and numpy
+      # publishes only manylinux_2_27/2_28 cp314t wheels, so a manylinux2014
+      # container cannot satisfy --only-binary :all: numpy.
       - name: Read a CON file with the installed free-threaded Python 3.14 wheel
         if: runner.os == 'Linux'
         run: |
           mkdir -p "$RUNNER_TEMP/cp314t-check"
           docker run --rm -i -v "$PWD:/src:ro" -v "$RUNNER_TEMP/cp314t-check:/runner-temp" \
-            quay.io/pypa/manylinux2014_${{ matrix.target }}:latest bash -seu <<'CHECK'
+            quay.io/pypa/manylinux_2_28_${{ matrix.target }}:2025.10.10-1 bash -seu <<'CHECK'
           /opt/python/cp314-cp314t/bin/python -m venv /runner-temp/check
           /runner-temp/check/bin/pip install --only-binary :all: numpy /src/dist/*-cp314-cp314t-*.whl
           /runner-temp/check/bin/python -I - <<'PYTHON'
