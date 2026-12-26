@@ -8316,7 +8316,8 @@ fn warn_unwritten_major(py: Python<'_>, asked: u32) -> PyResult<()> {
         crate::CON_SPEC_VERSION,
         crate::CON_SPEC_VERSION,
     );
-    let text = std::ffi::CString::new(text).expect("no NUL in the message");
+    let text =
+        std::ffi::CString::new(text).map_err(|err| PyValueError::new_err(err.to_string()))?;
     let category = py.get_type::<pyo3::exceptions::PyUserWarning>();
     PyErr::warn(py, &category, &text, 1)
 }
