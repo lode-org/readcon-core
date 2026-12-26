@@ -57,7 +57,8 @@ true when a frame carries velocities or another per-atom section.
 ``partial_fixed`` is true when a mask holds some axes only. ``metadata``
 is one dict per frame with the keys of line 2, for example ``energy`` and
 ``pbc``, without the version and the section list. It is ``None`` when no
-frame has such a key. The dict also carries ``n_frames``, ``n_atoms``, ``parse_s``, ``convert_s``, and
+frame has such a key. It can be ``None`` as well when the only such key is
+``units`` with angstrom and eV, which are the units of a file without that key. The dict also carries ``n_frames``, ``n_atoms``, ``parse_s``, ``convert_s``, and
 ``copy_s``. A file whose frames do not share one atom count raises
 ``ValueError``.
 
