@@ -232,6 +232,13 @@ def allowlist() -> dict[str, list[tuple[str, str]]]:
             ('self.assertNotIn("' + system_temp + '", text)', rejects),
             ('self.assertNotIn("' + agent + '", text)', rejects),
         ],
+        "scripts/meson_cargo_build.py": [
+            (
+                'with tempfile.TemporaryDirectory(prefix="meson-cargo-ar-") as tmp:',
+                "probes whether the archiver accepts deterministic mode; "
+                "the scratch directory is removed",
+            ),
+        ],
         "build.rs": [
             (
                 'let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());',

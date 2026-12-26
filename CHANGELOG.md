@@ -15,6 +15,11 @@ All notable changes to this project will be documented in this file. See [conven
 
 ### Bugfixes
 
+- The machine-path check accepts the archiver probe in the shared Meson
+  cargo helper.
+  That probe makes a scratch directory and removes it.
+  The helper stays the shared copy.
+
 - A Linux build with the `chemfiles` feature no longer stops with SIGFPE on the
   first chemfiles frame when LLD links it, including a C link of
   `libreadcon_core.a`.
