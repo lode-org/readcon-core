@@ -1058,7 +1058,7 @@ fn fill_species_pos_parallel(
                         }
                     }
                 }
-                let frames = if n_atoms == 0 { 0 } else { ids.len() / n_atoms };
+                let frames = ids.len().checked_div(n_atoms).unwrap_or(0);
                 let chunk = if pool.len() == 1 {
                     SpeciesChunk::Uniform {
                         symbol: pool.pop().unwrap_or_default(),

@@ -720,7 +720,7 @@ thread_local! {
 
 fn set_last_error(code: i32, message: &str, line: u32, frame_index: u64) {
     let cleaned = message.replace('\0', "");
-    let message = CString::new(cleaned).unwrap_or_else(|_| CString::new("error").unwrap());
+    let message = CString::new(cleaned).unwrap_or_else(|_| CString::from(c"error"));
     LAST_ERROR.with(|cell| {
         let mut slot = cell.borrow_mut();
         *slot = Some(LastErrorSlot {

@@ -479,7 +479,9 @@ fn build_ungrouped(
         let mass = set_scalar_value(&mut masses, n, i, snap.mass, dt.masses);
         id_buf[i] = snap.atom_id;
         if last_symbol.as_ref() == Some(&snap.symbol) {
-            *natms_per_type.last_mut().expect("type run") += 1;
+            if let Some(last) = natms_per_type.last_mut() {
+                *last += 1;
+            }
         } else {
             last_symbol = Some(snap.symbol.clone());
             natms_per_type.push(1);
@@ -600,11 +602,15 @@ fn slice_indices(slice: &Bound<'_, PySlice>, len: usize) -> PyResult<PySliceIndi
 
 impl PyConFrame {
     fn store(&self) -> &ConFrame {
-        self.inner.as_ref().expect("ConFrame atom store")
+        self.inner
+            .as_ref()
+            .unwrap_or_else(|| panic!("ConFrame atom store missing"))
     }
 
     fn store_mut(&mut self) -> &mut ConFrame {
-        self.inner.as_mut().expect("ConFrame atom store")
+        self.inner
+            .as_mut()
+            .unwrap_or_else(|| panic!("ConFrame atom store missing"))
     }
 
     fn n_atoms(&self) -> usize {
@@ -673,10 +679,8 @@ impl PyConFrame {
             return xyz;
         }
         if let Some(slab) = &self.slab
-            && let Some(xyz) = load_numpy_triple(
-                slab.bind(py),
-                (self.slab_index * self.n_atoms + index) * 3,
-            )
+            && let Some(xyz) =
+                load_numpy_triple(slab.bind(py), (self.slab_index * self.n_atoms + index) * 3)
         {
             return xyz;
         }
@@ -1158,11 +1162,7 @@ impl PyConFrame {
         n > 0 && arr.len() == n
     }
 
-    fn picked_snaps(
-        &self,
-        py: Python<'_>,
-        indices: &PySliceIndices,
-    ) -> PyResult<Vec<AtomSnap>> {
+    fn picked_snaps(&self, py: Python<'_>, indices: &PySliceIndices) -> PyResult<Vec<AtomSnap>> {
         let all = self.snapshot_atoms(py)?;
         let mut picked = Vec::with_capacity(indices.slicelength);
         let mut i = indices.start;
@@ -1196,7 +1196,10 @@ impl PyConFrame {
                 }
             }
             let end = start + indices.slicelength;
-            let snaps_only = incoming.into_iter().map(|(snap, _)| snap).collect::<Vec<_>>();
+            let snaps_only = incoming
+                .into_iter()
+                .map(|(snap, _)| snap)
+                .collect::<Vec<_>>();
             snaps.splice(start..end, snaps_only);
         } else {
             let mut i = indices.start;
@@ -2245,7 +2248,9 @@ impl PyAtomListRace {
         self.ensure_active()?;
         let datum = atom
             .cast::<PyAtomDatum>()
-            .map_err(|_| PyTypeError::new_err("ConFrame atom cache must hold readcon.Atom objects"))?
+            .map_err(|_| {
+                PyTypeError::new_err("ConFrame atom cache must hold readcon.Atom objects")
+            })?
             .try_borrow()?
             .clone();
         validate_race_atom_spread(&datum)?;

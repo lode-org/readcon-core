@@ -43,12 +43,12 @@ tasks = { julia-test = "julia --project=julia/ReadCon -e 'using Pkg; Pkg.test()'
 
 # docs-lock-refresh: keep lock in sync with CI --locked installs
 [feature.docs]
-dependencies = { python = ">=3.10", emacs = ">=29,<32", sphinx = ">=7,<9", pandoc = ">=3.1,<4" }
+dependencies = { python = ">=3.11", emacs = ">=29,<32", pandoc = ">=3.1,<4" }
 [feature.docs.pypi-dependencies]
-shibuya = ">=2026.1.9, <2027"
+meerkat-stats = { git = "https://github.com/TurtleTech-ehf/meerkat.git", rev = "35ad3c2105af23c9180aa40904c38bb6c639c4ac", extras = [
+  "site",
+] }
 sphinxcontrib-bibtex = ">=2.6, <3"
-sphinx-copybutton = ">=0.5.2, <1"
-sphinx-design = ">=0.6, <1"
 sphinxcontrib-mermaid = ">=1.0, <2"
 [feature.docs.tasks]
 setup-rustdocgen = { cmd = "cargo install sphinx-rustdocgen", description = "Install sphinx-rustdocgen for Rust API docs" }

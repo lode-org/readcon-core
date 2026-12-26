@@ -263,10 +263,8 @@ impl std::ops::Deref for Optional2 {
 
 impl std::ops::DerefMut for Optional2 {
     fn deref_mut(&mut self) -> &mut Array2Storage {
-        if self.inner.is_none() {
-            self.inner = Some(Box::new(empty_rows_static().clone()));
-        }
-        self.inner.as_mut().unwrap()
+        self.inner
+            .get_or_insert_with(|| Box::new(empty_rows_static().clone()))
     }
 }
 
@@ -373,7 +371,7 @@ impl Array2Storage {
     pub fn from_f64_row_major(n: usize, c: usize, data: Vec<f64>) -> Self {
         debug_assert_eq!(data.len(), n.saturating_mul(c));
         let arr = ndarray::Array2::from_shape_vec((n, c), data)
-            .expect("from_f64_row_major: shape must match buffer length");
+            .unwrap_or_else(|e| panic!("from_f64_row_major: shape must match buffer length: {e}"));
         Self::F64(arr.into_shared())
     }
 
@@ -720,10 +718,8 @@ impl std::ops::Deref for Optional1 {
 
 impl std::ops::DerefMut for Optional1 {
     fn deref_mut(&mut self) -> &mut Array1Storage {
-        if self.inner.is_none() {
-            self.inner = Some(Box::new(empty_col_static().clone()));
-        }
-        self.inner.as_mut().unwrap()
+        self.inner
+            .get_or_insert_with(|| Box::new(empty_col_static().clone()))
     }
 }
 

@@ -1041,26 +1041,28 @@ fn unpack_index_shares(buf: &[u8], counts: &[i32]) -> (Vec<u64>, Vec<(u64, u64)>
             continue;
         }
         let piece = &buf[at..at + n];
-        let n_off = u32::from_le_bytes(piece[..4].try_into().unwrap()) as usize;
-        let n_hash = u32::from_le_bytes(piece[4..8].try_into().unwrap()) as usize;
+        let n_off = u32::from_le_bytes([piece[0], piece[1], piece[2], piece[3]]) as usize;
+        let n_hash = u32::from_le_bytes([piece[4], piece[5], piece[6], piece[7]]) as usize;
         let mut cursor = 8usize;
         for _ in 0..n_off {
-            if cursor + 8 > piece.len() {
+            let Some(chunk) = piece.get(cursor..cursor + 8) else {
                 break;
+            };
+            if let Ok(arr) = chunk.try_into() {
+                offsets.push(u64::from_le_bytes(arr));
             }
-            offsets.push(u64::from_le_bytes(
-                piece[cursor..cursor + 8].try_into().unwrap(),
-            ));
             cursor += 8;
         }
         for _ in 0..n_hash {
-            if cursor + 16 > piece.len() {
+            let Some(chunk) = piece.get(cursor..cursor + 16) else {
                 break;
-            }
-            let index = u64::from_le_bytes(piece[cursor..cursor + 8].try_into().unwrap());
-            let hash = u64::from_le_bytes(piece[cursor + 8..cursor + 16].try_into().unwrap());
-            if index != u64::MAX {
-                hashes.push((index, hash));
+            };
+            if let (Ok(idx_arr), Ok(hash_arr)) = (chunk[0..8].try_into(), chunk[8..16].try_into()) {
+                let index = u64::from_le_bytes(idx_arr);
+                let hash = u64::from_le_bytes(hash_arr);
+                if index != u64::MAX {
+                    hashes.push((index, hash));
+                }
             }
             cursor += 16;
         }
@@ -1389,14 +1391,18 @@ unsafe fn mpi_write_block(
     if !agree(&comm, args.is_some()) {
         return -1;
     }
-    let (path, mode) = args.unwrap();
+    let Some((path, mode)) = args else {
+        return -1;
+    };
     let refs: Option<Vec<&ConFrame>> = (0..num_frames)
         .map(|i| unsafe { (*frames.add(i) as *const ConFrame).as_ref() })
         .collect();
     if !agree(&comm, refs.is_some()) {
         return -1;
     }
-    let refs = refs.unwrap();
+    let Some(refs) = refs else {
+        return -1;
+    };
     let prec = (precision >= 0).then_some(precision as usize);
     match write_block_refs(
         &comm,

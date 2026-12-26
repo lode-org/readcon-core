@@ -992,9 +992,10 @@ fn filled_rows<'py>(
 ) -> Bound<'py, PyArray2<f64>> {
     let array = PyArray2::<f64>::zeros(py, [rows.len(), 3], false);
     // SAFETY: the array was just created here and nothing else can reach it.
-    let out = unsafe { array.as_slice_mut() }.expect("a new array is contiguous");
-    for (slot, row) in out.chunks_exact_mut(3).zip(rows) {
-        slot.copy_from_slice(&row);
+    if let Ok(out) = unsafe { array.as_slice_mut() } {
+        for (slot, row) in out.chunks_exact_mut(3).zip(rows) {
+            slot.copy_from_slice(&row);
+        }
     }
     array
 }
@@ -1047,14 +1048,16 @@ unsafe fn owned_view<'py, T: numpy::Element, D: ndarray::Dimension>(
     writeable: bool,
 ) -> PyResult<Bound<'py, numpy::PyArray<T, D>>> {
     use numpy::PyArrayDescrMethods;
-    use numpy::npyffi::{NPY_ARRAY_WRITEABLE, NpyTypes, PY_ARRAY_API, PyArrayObject, npy_intp};
+    use numpy::npyffi::{
+        NPY_ARRAY_WRITEABLE, NpyTypes, PY_ARRAY_API, PyArrayObject, get_type_object, npy_intp,
+    };
     let py = owner.py();
     let shape: Vec<npy_intp> = dims.slice().iter().map(|&d| d as npy_intp).collect();
     let flags = if writeable { NPY_ARRAY_WRITEABLE } else { 0 };
     unsafe {
         let ptr = PY_ARRAY_API.PyArray_NewFromDescr(
             py,
-            PY_ARRAY_API.get_type_object(py, NpyTypes::PyArray_Type),
+            get_type_object(py, NpyTypes::PyArray_Type),
             T::get_dtype(py).into_dtype_ptr(),
             shape.len() as std::os::raw::c_int,
             shape.as_ptr() as *mut npy_intp,
@@ -2002,7 +2005,10 @@ impl PyConFrame {
             if let Some(view) = FrameColumns::rows(&owner, |c| c.velocities.as_ref())? {
                 return Ok(Some(view));
             }
-            let frame = this.inner.as_ref().expect("parsed frame");
+            let frame = this
+                .inner
+                .as_ref()
+                .ok_or_else(|| PyValueError::new_err("parsed frame missing"))?;
             let n = frame.atom_data.len();
             if frame.velocities.nrows() == n && n > 0 && frame.velocities.ncols() == 3 {
                 count_binding_copy();
@@ -2042,7 +2048,10 @@ impl PyConFrame {
             if let Some(view) = FrameColumns::rows(&owner, |c| c.forces.as_ref())? {
                 return Ok(Some(view));
             }
-            let frame = this.inner.as_ref().expect("parsed frame");
+            let frame = this
+                .inner
+                .as_ref()
+                .ok_or_else(|| PyValueError::new_err("parsed frame missing"))?;
             let n = frame.atom_data.len();
             if frame.forces.nrows() == n && n > 0 && frame.forces.ncols() == 3 {
                 count_binding_copy();
@@ -2077,7 +2086,10 @@ impl PyConFrame {
             if let Some(view) = FrameColumns::rows(&owner, |c| c.displacements.as_ref())? {
                 return Ok(Some(view));
             }
-            let frame = this.inner.as_ref().expect("parsed frame");
+            let frame = this
+                .inner
+                .as_ref()
+                .ok_or_else(|| PyValueError::new_err("parsed frame missing"))?;
             return gathered_rows(py, frame, AtomDatum::displacement);
         }
         let atoms = this.py_atoms(py)?;
@@ -2117,7 +2129,10 @@ impl PyConFrame {
             if let Some(view) = FrameColumns::rows(&owner, |c| c.spreads.as_ref())? {
                 return Ok(Some(view));
             }
-            let frame = this.inner.as_ref().expect("parsed frame");
+            let frame = this
+                .inner
+                .as_ref()
+                .ok_or_else(|| PyValueError::new_err("parsed frame missing"))?;
             return gathered_rows(py, frame, AtomDatum::spread);
         }
         let atoms = this.py_atoms(py)?;
@@ -2157,7 +2172,10 @@ impl PyConFrame {
             if let Some(view) = FrameColumns::column(&owner, |c| c.energies.as_ref())? {
                 return Ok(Some(view));
             }
-            let frame = this.inner.as_ref().expect("parsed frame");
+            let frame = this
+                .inner
+                .as_ref()
+                .ok_or_else(|| PyValueError::new_err("parsed frame missing"))?;
             if !frame.atom_data.iter().any(|atom| atom.energy().is_some()) {
                 return Ok(None);
             }
@@ -2223,7 +2241,10 @@ impl PyConFrame {
             if let Some(view) = FrameColumns::column(&owner, |c| c.atom_ids.as_ref())? {
                 return Ok(view);
             }
-            let frame = this.inner.as_ref().expect("parsed frame");
+            let frame = this
+                .inner
+                .as_ref()
+                .ok_or_else(|| PyValueError::new_err("parsed frame missing"))?;
             if !frame.atom_data.is_empty() {
                 count_binding_copy();
             }
@@ -4735,10 +4756,7 @@ impl ConFrameList {
                 _ => None,
             };
             let pack_positions = self.slab.get(py).is_none() && single.is_none();
-            let packed = pack_frame_columns(
-                frames.iter().map(|slot| slot.as_ref().unwrap()),
-                pack_positions,
-            );
+            let packed = pack_frame_columns(frames.iter().flatten(), pack_positions);
             let Some(mut packed) = packed else {
                 return Err(PyValueError::new_err(
                     "columns() needs the same atom count in every frame",
@@ -4789,7 +4807,11 @@ impl ConFrameList {
             }
             self.slab_shared
                 .store(true, std::sync::atomic::Ordering::Release);
-            let slab = self.slab.get(py).expect("slab").clone_ref(py);
+            let slab = self
+                .slab
+                .get(py)
+                .ok_or_else(|| PyValueError::new_err("positions slab missing"))?
+                .clone_ref(py);
             (packed, slab)
         };
         let dict = PyDict::new(py);
@@ -5055,12 +5077,12 @@ fn con_frame_list(
     let list_s = t_list.elapsed().as_secs_f64();
     let accounted = slab_s + release_s + python_build_s + return_s;
     let list_rest_s = (list_s - accounted).max(0.0);
-    obj.borrow_mut(py).phases.lock().expect("phases").return_s = return_s;
-    obj.borrow_mut(py)
-        .phases
-        .lock()
-        .expect("phases")
-        .list_rest_s = list_rest_s;
+    {
+        let obj_ref = obj.borrow_mut(py);
+        let mut phases = obj_ref.phases.lock().unwrap_or_else(|p| p.into_inner());
+        phases.return_s = return_s;
+        phases.list_rest_s = list_rest_s;
+    }
     Ok(obj)
 }
 
@@ -6122,7 +6144,8 @@ where
 }
 
 fn stored_frame(slot: &Option<ConFrame>) -> &ConFrame {
-    slot.as_ref().expect("stored frame")
+    slot.as_ref()
+        .unwrap_or_else(|| panic!("stored frame missing"))
 }
 
 fn format_stamped(
@@ -7281,7 +7304,7 @@ impl<'py> BorrowedFrames<'py> {
         }
         self.held
             .iter()
-            .map(|frame| frame.inner.as_ref().expect("unmodified frame"))
+            .filter_map(|frame| frame.inner.as_ref())
             .collect()
     }
 
@@ -7367,10 +7390,12 @@ fn borrow_unmodified_frames<'py>(
             return Ok(None);
         };
         let frame = shared(frame)?;
-        if frame.atoms_ready.load(std::sync::atomic::Ordering::Acquire) || frame.inner.is_none() {
+        if frame.atoms_ready.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(None);
         }
-        let inner = frame.inner.as_ref().expect("unmodified frame");
+        let Some(inner) = frame.inner.as_ref() else {
+            return Ok(None);
+        };
         edits.push(binding_frame(py, &frame, inner)?);
         held.push(frame);
     }
@@ -7381,10 +7406,14 @@ fn borrow_unmodified_frames<'py>(
         held.iter()
             .zip(edits)
             .map(|(frame, edit)| match edit {
-                Some(owned) => owned,
-                None => frame.inner.as_ref().expect("unmodified frame").clone(),
+                Some(owned) => Ok(owned),
+                None => frame
+                    .inner
+                    .as_ref()
+                    .cloned()
+                    .ok_or_else(|| PyValueError::new_err("unmodified frame missing")),
             })
-            .collect()
+            .collect::<PyResult<Vec<_>>>()?
     } else {
         Vec::new()
     };
@@ -8012,17 +8041,19 @@ fn pyconframe_from_ase(py: Python<'_>, ase_atoms: &Bound<'_, PyAny>) -> PyResult
         .zip(positions.iter())
         .enumerate()
         .map(|(i, (sym, pos))| {
-            let (vx, vy, vz) = if has_velocities {
-                let v = &velocities.as_ref().unwrap()[i];
-                (Some(v[0]), Some(v[1]), Some(v[2]))
-            } else {
-                (None, None, None)
+            let (vx, vy, vz) = match velocities.as_ref().filter(|_| has_velocities) {
+                Some(vel) => {
+                    let v = &vel[i];
+                    (Some(v[0]), Some(v[1]), Some(v[2]))
+                }
+                None => (None, None, None),
             };
-            let (fx, fy, fz) = if has_forces {
-                let f = &forces.as_ref().unwrap()[i];
-                (Some(f[0]), Some(f[1]), Some(f[2]))
-            } else {
-                (None, None, None)
+            let (fx, fy, fz) = match forces.as_ref().filter(|_| has_forces) {
+                Some(frc) => {
+                    let f = &frc[i];
+                    (Some(f[0]), Some(f[1]), Some(f[2]))
+                }
+                None => (None, None, None),
             };
             PyAtomDatum {
                 symbol: sym.clone(),
@@ -8676,7 +8707,12 @@ fn check_atom_id_consistency(
         if borrowed {
             let addrs: Vec<usize> = seq
                 .iter()
-                .map(|frame| frame.inner.as_ref().expect("inner") as *const ConFrame as usize)
+                .filter_map(|frame| {
+                    frame
+                        .inner
+                        .as_ref()
+                        .map(|inner| inner as *const ConFrame as usize)
+                })
                 .collect();
             return py
                 .detach(move || {
@@ -9929,7 +9965,9 @@ impl FrameSymbols {
             }
             total += count;
             if last == Some(symbol) {
-                *ends.last_mut().expect("a run precedes") = total;
+                if let Some(end) = ends.last_mut() {
+                    *end = total;
+                }
                 continue;
             }
             names.push(PyString::intern(py, symbol).unbind());
@@ -10240,14 +10278,14 @@ fn read_extxyz<'py>(
         (n_frames, n_atoms, 3),
         std::mem::take(&mut tables.positions),
     )
-    .unwrap()
+    .map_err(|e| PyValueError::new_err(e.to_string()))?
     .into_pyarray(py);
     let masses =
         ndarray::Array2::from_shape_vec((n_frames, n_atoms), std::mem::take(&mut tables.masses))
-            .unwrap()
+            .map_err(|e| PyValueError::new_err(e.to_string()))?
             .into_pyarray(py);
     let cell = ndarray::Array2::from_shape_vec((n_frames, 6), std::mem::take(&mut tables.cell))
-        .unwrap()
+        .map_err(|e| PyValueError::new_err(e.to_string()))?
         .into_pyarray(py);
     let arrays = PyDict::new(py);
     let mut shared_species: Option<Bound<'py, PyList>> = None;
@@ -10267,12 +10305,13 @@ fn read_extxyz<'py>(
         } else if (column.name == "masses" || column.name == "mass") && column.width == 1 {
             arrays.set_item(column.name, &masses)?;
         } else if column.width == 1 {
-            let values = ndarray::Array2::from_shape_vec((n_frames, n_atoms), column.real).unwrap();
+            let values = ndarray::Array2::from_shape_vec((n_frames, n_atoms), column.real)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
             arrays.set_item(column.name, values.into_pyarray(py))?;
         } else {
             let values =
                 ndarray::Array3::from_shape_vec((n_frames, n_atoms, column.width), column.real)
-                    .unwrap();
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
             arrays.set_item(column.name, values.into_pyarray(py))?;
         }
     }

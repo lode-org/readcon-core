@@ -94,7 +94,13 @@ fn main() {
     }
 
     println!("-> Reading from '{}'...", input_fname.display());
-    let fdat = std::fs::read_to_string(input_fname).expect("Failed to read input file.");
+    let fdat = match std::fs::read_to_string(input_fname) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Error: Failed to read input file: {e}");
+            process::exit(1);
+        }
+    };
     let parser = ConFrameIterator::new(&fdat);
 
     let all_frames: Vec<ConFrame> = parser

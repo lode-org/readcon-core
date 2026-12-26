@@ -1859,7 +1859,7 @@ pub(crate) fn is_nonneg_decimal_int(token: &str) -> bool {
     }
 }
 
-/// Shared text for a repeated top-level `con_spec_minor` (CON-line2.14).
+/// Shared text for a repeated top-level `con_spec_minor` (CON line2.14).
 pub(crate) const DUPLICATE_CON_SPEC_MINOR: &str = "duplicate con_spec_minor key";
 
 /// True only for oversized `0|[1-9][0-9]*` tokens that do not fit in `u64`
@@ -1875,7 +1875,7 @@ pub(crate) fn is_substitutable_huge_minor(token: &str) -> bool {
 
 /// `con_spec_version`, `con_spec_minor`, and `con_spec_patch`, by exact name.
 ///
-/// CON-line2.22 rejects an integer literal above `u64` on these keys.
+/// CON line2.22 rejects an integer literal above `u64` on these keys.
 /// A `*_version` suffix is not this set. Any other key is left alone.
 pub(crate) fn is_reserved_integer_version_field(key: &str) -> bool {
     matches!(
@@ -1890,13 +1890,13 @@ pub(crate) fn decimal_integer_above_u64(token: &str) -> bool {
     is_nonneg_decimal_int(token) && token.parse::<u64>().is_err()
 }
 
-/// CON-line2.22. One check for the reader, the builder, and Python.
+/// CON line2.22. One check for the reader, the builder, and Python.
 pub(crate) fn reserved_version_integer_above_u64(key: &str, token: &str) -> bool {
     is_reserved_integer_version_field(key) && decimal_integer_above_u64(token)
 }
 
 /// First top-level reserved version field whose integer literal does not
-/// fit in `u64` (CON-line2.22).
+/// fit in `u64` (CON line2.22).
 ///
 /// The key is `con_spec_version`, `con_spec_minor`, or `con_spec_patch`.
 /// A nested key is not that field. The token is the JSON integer grammar
@@ -1927,7 +1927,7 @@ pub(crate) fn oversized_integer_version_field(json: &str) -> Option<String> {
 ///
 /// [`oversized_integer_version_field`] owns `0|[1-9][0-9]*` and rejects a
 /// value that does not fit in `u64`. A leading minus never enters that
-/// scan. CON-line2.15 still requires the patch to be an integer >= 0, and
+/// scan. CON line2.15 still requires the patch to be an integer >= 0, and
 /// the reader and the builder already reject it. RPC uses this so the
 /// three paths agree. `schema_version: -1` is not this field.
 pub(crate) fn patch_token_outside_u64_grammar(json: &str) -> bool {
@@ -2176,7 +2176,7 @@ pub(crate) fn top_level_minor_spans(json: &str) -> Vec<std::ops::Range<usize>> {
 
 /// Byte index just after the first top-level `con_spec_minor` key.
 ///
-/// CON-line2.10 says a missing minor is 0. A nested object, an array
+/// CON line2.10 says a missing minor is 0. A nested object, an array
 /// element, or a dotted name is not that field. Tokens may be separated
 /// by ASCII whitespace, the set the fast path skips, including form feed.
 pub(crate) fn top_level_first_minor_key_end(json: &str) -> Option<usize> {
@@ -2306,7 +2306,7 @@ pub fn validate_builder_metadata_schema(
 
 /// Map and exact huge-minor digits for an RPC `metadataJson` string.
 ///
-/// `con_spec_minor` must be a JSON integer >= 0 (CON-line2.13), as on
+/// `con_spec_minor` must be a JSON integer >= 0 (CON line2.13), as on
 /// read, so a frame received over RPC cannot be written with a minor no
 /// reader accepts.
 #[cfg_attr(not(feature = "rpc"), allow(dead_code))]
@@ -2397,13 +2397,13 @@ fn rejected_spec_major(ver: u64) -> Option<u32> {
 
 enum MajorToken {
     Number(u64),
-    /// A JSON integer below 0. That is an unknown major (CON-line2.6),
-    /// not the non-integer case of CON-line2.4.
+    /// A JSON integer below 0. That is an unknown major (CON line2.6),
+    /// not the non-integer case of CON line2.4.
     Negative,
     NotInteger,
 }
 
-/// CON-line2.4: the major is a JSON number, not a string. `3.0` and `3e0`
+/// CON line2.4: the major is a JSON number, not a string. `3.0` and `3e0`
 /// are that number. A non-integer such as `3.5` is not a major.
 /// A negative integer is [`MajorToken::Negative`].
 fn json_major_token(value: &Value) -> MajorToken {
@@ -2432,7 +2432,7 @@ fn json_major_token(value: &Value) -> MajorToken {
 
 /// The error stores an unsigned major. A negative integer does not fit in
 /// that field, so the stand-in is the same `u32::MAX` used for a major
-/// above `u32::MAX`. The class is `UnsupportedVersion` (CON-line2.6).
+/// above `u32::MAX`. The class is `UnsupportedVersion` (CON line2.6).
 fn negative_major_error() -> ParseError {
     ParseError::UnsupportedVersion(u32::MAX)
 }
@@ -2543,7 +2543,7 @@ fn validate_metadata_integer(key: &str, value: &Value) -> Result<(), ParseError>
     }
 }
 
-/// Check the types of reserved metadata keys that apply in every mode (CON-line2.13).
+/// Check the types of reserved metadata keys that apply in every mode (CON line2.13).
 ///
 /// `bonds` stays gated by `validate = true` (CON-bonds.2, CON-bonds.3), and
 /// `units` / `sections` / `con_spec_version` / `con_spec_minor` / `section_arity` /
@@ -2842,9 +2842,9 @@ pub(crate) fn line_declares_lattice(line: &str) -> bool {
     }
 }
 
-/// CON-line2.23. A repeated name in any object on line 2 is
+/// CON line2.23. A repeated name in any object on line 2 is
 /// InvalidMetadataJson. A document this scan does not understand is left to
-/// the JSON parser, including a nesting depth past 127 (CON-line2.18).
+/// the JSON parser, including a nesting depth past 127 (CON line2.18).
 fn reject_duplicate_names(line: &str) -> Result<(), ParseError> {
     let bytes = line.as_bytes();
     let mut i = 0usize;
@@ -3076,9 +3076,9 @@ fn json_hex4(bytes: &[u8], i: &mut usize) -> Option<u32> {
 }
 
 /// Parse line 2. An unreserved number that is not a finite binary64 does not
-/// reject the frame (CON-line2.21). The metadata line keeps that token. The
+/// reject the frame (CON line2.21). The metadata line keeps that token. The
 /// value used for the schema walk is a string of the same spelling, because
-/// it is not a binary64. A reserved key still rejects (CON-line2.19).
+/// it is not a binary64. A reserved key still rejects (CON line2.19).
 pub(crate) fn parse_metadata_value(line: &str) -> Result<serde_json::Value, ParseError> {
     reject_duplicate_names(line)?;
     match serde_json::from_str(line) {
@@ -3167,8 +3167,6 @@ pub(crate) fn relax_unreserved_overflow(line: &str) -> Option<String> {
                 i += 1;
             }
             let token = &line[start..i];
-            // A token outside the JSON number grammar is malformed JSON
-            // (CON-line2.2), not a number a reader cannot store.
             if !is_json_number(token) {
                 return None;
             }
@@ -3358,10 +3356,6 @@ pub(crate) fn parse_frame_header_inner<'a>(
     note_declared_velocities(false);
     let prebox2_raw = lines.next().ok_or(ParseError::IncompleteHeader)?;
 
-    // Line 2: if it starts with '{', parse as JSON metadata (spec v2+).
-    // Otherwise treat as a legacy (pre-v2) file with spec_version = 1.
-    // One JSON object and nothing else (CON-line2.1). Only spaces and tabs
-    // are ignored around the object (CON-file.4).
     let trimmed = trim_space_tab(prebox2_raw);
     let (spec_version, sections, validate, sections_declared, has_lattice) =
         if trimmed == "{\"con_spec_version\":2}" {
@@ -3378,9 +3372,6 @@ pub(crate) fn parse_frame_header_inner<'a>(
             if minor_spans.len() > 1 {
                 return Err(metadata_json_error(DUPLICATE_CON_SPEC_MINOR));
             }
-            // A repeated minor is CON-line2.14. A reserved version field
-            // whose integer literal does not fit in u64 is CON-line2.22.
-            // Malformed JSON still surfaces first.
             let mut json_val = parse_metadata_value(trimmed)?;
             if let Some(field) = oversized_integer_version_field(trimmed) {
                 return Err(integer_version_field_limit(&field));
@@ -3404,9 +3395,6 @@ pub(crate) fn parse_frame_header_inner<'a>(
                 return Err(ParseError::UnsupportedVersion(reported));
             }
             let ver = ver as u32;
-            // JSON majors 0 and 1 are UnsupportedVersion (CON-line2.5).
-            // An unknown major is UnsupportedVersion (CON-line2.6).
-            // Unknown minors of a known major are accepted (CON-line2.7, CON-status.1).
             if ver == 0 || ver == 1 || ver > crate::CON_SPEC_VERSION {
                 return Err(ParseError::UnsupportedVersion(ver));
             }
@@ -3495,7 +3483,6 @@ pub(crate) fn parse_frame_header_inner<'a>(
                 validate_metadata_schema(json_obj)?;
             }
 
-            // Reserved-key types apply in every mode (CON-line2.13).
             validate_reserved_key_types(json_obj)?;
 
             if ver < 3
@@ -3525,7 +3512,14 @@ pub(crate) fn parse_frame_header_inner<'a>(
         reject_validate_lengths(&boxl_vec)?;
     }
     let angles_vec = parse_cell_line(lines.next().ok_or(ParseError::IncompleteHeader)?, "angles")?;
-    let angles: [f64; 3] = angles_vec.as_slice().try_into().unwrap();
+    let angles: [f64; 3] =
+        angles_vec
+            .as_slice()
+            .try_into()
+            .map_err(|_| ParseError::InvalidVectorLength {
+                expected: 3,
+                found: angles_vec.len(),
+            })?;
     reject_impossible_cell(angles, has_lattice)?;
     // CON-validate.4 on the angles line, before a later count error.
     if validate {
@@ -3567,13 +3561,20 @@ pub(crate) fn parse_frame_header_inner<'a>(
     }
     let shared_line = intern_repeated_line(&prebox2);
     let metadata = crate::types::FrameMeta::from_shared(std::sync::Arc::clone(&shared_line));
+    let boxl_len = boxl_vec.len();
+    let boxl: [f64; 3] = boxl_vec
+        .try_into()
+        .map_err(|_| ParseError::InvalidVectorLength {
+            expected: 3,
+            found: boxl_len,
+        })?;
     Ok(FrameHeader {
         prebox_header: PreboxHeader {
             user: prebox1,
             metadata_line: shared_line,
         },
-        boxl: boxl_vec.try_into().unwrap(),
-        angles: angles_vec.try_into().unwrap(),
+        boxl,
+        angles,
         postbox_header: [postbox1, postbox2],
         natm_types,
         natms_per_type,
@@ -3710,8 +3711,6 @@ fn simple_metadata_version(line: &str) -> Option<u32> {
             "con_spec_version" if version.is_none() => version = Some(integer(&mut i)?),
             "con_spec_minor" if !saw_minor => {
                 let tok = nonneg_int_token(&mut i)?;
-                // CON-line2.22. A minor that does not fit in u64 is the
-                // general parser's InvalidMetadataJson, shared with patch.
                 if tok.parse::<u64>().is_err() {
                     return None;
                 }
@@ -4037,7 +4036,9 @@ where
     let positions = if f64_positions {
         FloatArray2::from_f64_row_major(total_atoms, 3, pos_flat)
     } else {
-        positions_other.expect("non-f64 positions allocated")
+        positions_other.ok_or_else(|| {
+            ParseError::ValidationError("non-f64 positions storage not allocated".into())
+        })?
     };
     Ok(crate::types::con_frame_coords_only_with_ids(
         header, atom_data, positions, ids,
@@ -6800,7 +6801,7 @@ Forces of Component 1
     }
 
     #[test]
-    /// CON-line2.14 rejects a repeated top-level `con_spec_minor` key.
+    /// CON line2.14 rejects a repeated top-level `con_spec_minor` key.
     fn test_invalid_con_spec_minor_and_duplicate_semantics() {
         for bad in [
             "-1",
@@ -6847,9 +6848,6 @@ Forces of Component 1
             }
         }
 
-        // A repeated top-level con_spec_minor is rejected (CON-line2.14),
-        // including an earlier invalid token, a later in-range token, a
-        // later huge token, and a key spelled with a JSON escape.
         for dup in [
             r#"{"con_spec_version":3,"con_spec_minor":0,"con_spec_minor":-0,"units":{"length":"angstrom","energy":"eV"}}"#,
             r#"{"con_spec_version":3,"con_spec_minor":18446744073709551616,"con_spec_minor":-0,"units":{"length":"angstrom","energy":"eV"}}"#,
@@ -6868,7 +6866,6 @@ Forces of Component 1
             );
         }
 
-        // CON-line2.23 rejects repeated names in every metadata object.
         let dup_major = [
             "PRE",
             r#"{"con_spec_version":-0,"con_spec_version":3,"units":{"length":"angstrom","energy":"eV"}}"#,
@@ -7013,7 +7010,6 @@ Forces of Component 1
             "",
             "",
         ];
-        // -0 is the JSON number 0. Major 0 is UnsupportedVersion (CON-line2.5).
         assert_eq!(
             parse_frame_header(&mut neg_zero_major.iter().copied())
                 .unwrap_err()
@@ -7144,8 +7140,6 @@ Forces of Component 1
         assert_eq!(fm.spec_minor(), 0);
         assert_eq!(fm.spec_minor_str(), "0");
 
-        // CON-line2.10 says a missing minor is 0. A nested key, or the same
-        // text inside a string, does not supply it. The nested value stays.
         let escaped = crate::types::FrameMeta::from_line(
             r#"{"con_spec_version":2,"note":"\"con_spec_minor\":99","nested":{"con_spec_minor":77}}"#,
         );
@@ -7207,9 +7201,9 @@ Forces of Component 1
         assert!(!neb_written.contains("-1.20"), "{neb_written}");
     }
 
-    /// CON-line2.10 says a missing minor is 0. Read as the top-level field:
+    /// CON line2.10 says a missing minor is 0. Read as the top-level field:
     /// a nested key, an array element, or a dotted name does not supply it
-    /// and must be kept (CON-line2.8). It must not shadow the top-level
+    /// and must be kept (CON line2.8). It must not shadow the top-level
     /// minor, `units.length` (CON-header.3, CON-units.1), or the minor used
     /// by CON-units.11 and CON-section.7. A rewrite must not flip that minor.
     #[test]
@@ -7478,13 +7472,13 @@ Forces of Component 1
     /// Exponent, float, and negative forms of an integer version field.
     /// The reader, the builder, and the RPC metadata parser agree on
     /// `tests/fixtures/version_field_forms.json`. The independent reader
-    /// asserts the same file. CON-line2.22 rejects an integer literal
+    /// asserts the same file. CON line2.22 rejects an integer literal
     /// above `u64` on `con_spec_version`, `con_spec_minor`, and
     /// `con_spec_patch` only, matched by exact name. A negative integer
     /// is rejected for `con_spec_minor` and `con_spec_patch`.
     /// A negative integer `con_spec_version` is an unknown major, so the
-    /// class is `UnsupportedVersion` (CON-line2.6). A non-integer stays
-    /// `InvalidMetadataJson` (CON-line2.4).
+    /// class is `UnsupportedVersion` (CON line2.6). A non-integer stays
+    /// `InvalidMetadataJson` (CON line2.4).
     /// `schema_version` `-1` parses. A decimal and `1e309` on
     /// `schema_version` stay accepted. `4294967295.0` stays an unknown
     /// major, so the u32 bound stays `<=`. Negative zero (`-0`, `-0.0`,
