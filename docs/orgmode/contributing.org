@@ -345,7 +345,8 @@ Maintainers MUST NOT hand-edit =release.yml= as the long-term copy:
 bash scripts/install-cargo-dist-ci.sh
 dist generate --mode=ci
 # Re-apply action SHA pins and the checksummed install steps. dist generate
-# rewrites release.yml to mutable tags and curl|sh.
+# rewrites release.yml to mutable tags and curl|sh. Take out the container line
+# and its rustup step again: dist-workspace.toml names no container.
 git add .github/workflows/release.yml dist-workspace.toml scripts/install-cargo-dist-ci.sh
 #+end_src
 
