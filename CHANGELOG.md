@@ -15,6 +15,9 @@ All notable changes to this project will be documented in this file. See [conven
 
 ### Bugfixes
 
+- The rlib consumer test builds against pyo3 0.29, the version the
+  Python binding uses.
+
 - The machine-path check accepts the archiver probe in the shared Meson
   cargo helper.
   That probe makes a scratch directory and removes it.

@@ -129,7 +129,7 @@ name = "_consumer"
 crate-type = ["cdylib"]
 
 [dependencies]
-pyo3 = {{ version = "0.28", features = ["extension-module"] }}
+pyo3 = {{ version = "0.29", features = ["extension-module"] }}
 readcon-core = {{ path = "{}" }}
 "#,
         root.display()
