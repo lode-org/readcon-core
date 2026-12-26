@@ -117,7 +117,9 @@ def test_a_version_that_is_not_written_warns(tmp_path, writer, touched, stored):
     if touched:
         _ = frame.atoms
     frame.spec_version = 2
-    with pytest.warns(UserWarning, match="spec_version = 2 is written as version 4") as seen:
+    with pytest.warns(
+        UserWarning, match="spec_version = 2 is written as version 4"
+    ) as seen:
         text = write(frames if stored else [frame])
     assert len(seen) == 1
     assert seen[0].filename == __file__
