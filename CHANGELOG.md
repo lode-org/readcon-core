@@ -22,6 +22,8 @@ All notable changes to this project will be documented in this file. See [conven
 
 ### Bugfixes
 
+- When `c++` is clang, the chemfiles build from sources finds GCC's C++ headers, and the rust-lld link of the static library finds `libstdc++`.
+
 - The docs export keeps its private ox-rst directory in the temporary directory Emacs already uses.
 
 - The rlib consumer test takes its pyo3 version from Cargo.toml, so

@@ -142,10 +142,45 @@ if(NOT _readcon_cross AND CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
      AND NOT _readcon_stdcxx STREQUAL "libstdc++.so")
     get_filename_component(_readcon_stdcxx_dir "${_readcon_stdcxx}" DIRECTORY)
     if(IS_DIRECTORY "${_readcon_stdcxx_dir}")
+      # cmake-rs passes -DCMAKE_CXX_FLAGS, so the _INIT value is dropped.
+      # CMake reads this file more than once.
+      string(FIND " ${CMAKE_CXX_FLAGS} " " -L${_readcon_stdcxx_dir} " _readcon_have_l)
+      if(_readcon_have_l EQUAL -1)
+        string(APPEND CMAKE_CXX_FLAGS " -L${_readcon_stdcxx_dir}")
+      endif()
       string(APPEND CMAKE_CXX_FLAGS_INIT " -L${_readcon_stdcxx_dir}")
       string(APPEND CMAKE_EXE_LINKER_FLAGS_INIT " -L${_readcon_stdcxx_dir}")
       string(APPEND CMAKE_SHARED_LINKER_FLAGS_INIT " -L${_readcon_stdcxx_dir}")
       string(APPEND CMAKE_MODULE_LINKER_FLAGS_INIT " -L${_readcon_stdcxx_dir}")
     endif()
+  endif()
+endif()
+
+# Clang given --target=x86_64-unknown-linux-gnu can miss GCC's C++ headers.
+# Ask g++ for its include list and give clang the libstdc++ directories.
+if(NOT _readcon_cross AND CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+  execute_process(
+    COMMAND g++ -E -Wp,-v -xc++ /dev/null -o /dev/null
+    ERROR_VARIABLE _readcon_inc
+    OUTPUT_QUIET
+    RESULT_VARIABLE _readcon_inc_rc
+  )
+  if(_readcon_inc_rc EQUAL 0)
+    string(REPLACE "\n" ";" _readcon_inc_lines "${_readcon_inc}")
+    set(_readcon_in_list OFF)
+    foreach(_readcon_line IN LISTS _readcon_inc_lines)
+      string(STRIP "${_readcon_line}" _readcon_dir)
+      if(_readcon_dir STREQUAL "#include <...> search starts here:")
+        set(_readcon_in_list ON)
+      elseif(_readcon_dir STREQUAL "End of search list.")
+        set(_readcon_in_list OFF)
+      elseif(_readcon_in_list AND _readcon_dir MATCHES "/c\\+\\+/" AND IS_DIRECTORY "${_readcon_dir}")
+        string(FIND " ${CMAKE_CXX_FLAGS} " " -isystem ${_readcon_dir} " _readcon_have_i)
+        if(_readcon_have_i EQUAL -1)
+          string(APPEND CMAKE_CXX_FLAGS " -isystem ${_readcon_dir}")
+        endif()
+        string(APPEND CMAKE_CXX_FLAGS_INIT " -isystem ${_readcon_dir}")
+      endif()
+    endforeach()
   endif()
 endif()
