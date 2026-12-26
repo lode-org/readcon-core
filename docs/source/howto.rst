@@ -652,6 +652,12 @@ then raises ``OSError``. Call ``columns()`` first.
 ``write_columns`` writes that dict. Every atom uses ``symbol``. The arrays
 are borrowed once. There is no per-atom Python loop.
 
+``read_column_slabs(path, n_threads=1)`` reads a file whose frames share one atom count straight into those column arrays, without building the frame list.
+The values match ``read_con``.
+A section that some frame carries is present, and a frame without it is zero there.
+A bad file raises the error ``read_con`` raises, and frames with different atom counts raise the ``ValueError`` of ``columns()``.
+``n_threads`` below 2 keeps the read on the calling thread.
+
 ``read_positions`` is the path form of the same buffer. The returned
 array views it: ``base`` is that buffer and ``OWNDATA`` is false.
 
