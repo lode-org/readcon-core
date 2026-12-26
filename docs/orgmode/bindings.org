@@ -784,7 +784,7 @@ include(FetchContent)
 FetchContent_Declare(
   readcon-core
   URL https://github.com/lode-org/readcon-core/releases/download/v@READCON_VERSION@/readcon-core-cxx-@READCON_VERSION@.tar.gz
-  URL_HASH SHA256=6379e9e755a3412ad0e859bcfd1f888b3c65fdd4b58fe3ca35853a25c9b6aa50
+  URL_HASH SHA256=084e3378472c4dc86dbcd72553afb392410a52bab170209a86ff7ab8578b6c2a
 )
 FetchContent_MakeAvailable(readcon-core)
 target_link_libraries(my_app PRIVATE readcon-core::shared)

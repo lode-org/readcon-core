@@ -5,6 +5,37 @@ All notable changes to this project will be documented in this file. See [conven
 
 <!-- towncrier release notes start -->
 
+## v0.28.0 - 2026-12-26
+
+### Features
+
+- `read_column_slabs(path, n_threads=1)` reads a CON file whose frames
+  share one atom count into one array per column: positions, masses,
+  fixed flags, cell, ids, atomic numbers, and every section some frame
+  carries. The values match `read_con`, and a frame without a section is
+  zero there, as in `columns()`. A bad file raises the error `read_con`
+  raises, with its line and frame. Unequal atom counts raise the
+  `ValueError` of `columns()`. A file with no frames gives empty arrays.
+  Standard files are streamed, so peak memory stays near `read_con`.
+
+### Bugfixes
+
+- `read_column_slabs` keeps one coordinate frame on one thread at or under the
+  peak memory of `read_con` at 20,000 and 70,000 atoms.
+  The line window stays at 8 KiB and is taken before the columns, and a frame
+  under 700 KiB is read in one pass whatever its atom count.
+  A larger plain file of repeated coordinate frames continues from the first
+  painted frame instead of reading the file again.
+- `read_con` keeps a charge, spin, energy, or magmom section declared
+  before velocities or forces. The values used to be dropped from the
+  atoms without an error.
+
+### Deprecations and Removals
+
+- Free-threaded wheels and the free-threaded pytest job use CPython 3.14.
+  PyO3 0.29 does not build a free-threaded extension for CPython 3.13.
+
+
 ## v0.27.4 - 2026-12-25
 
 ### Features
@@ -2484,6 +2515,7 @@ All notable changes to this project will be documented in this file. See [conven
 - (**version**) v0.1.0 - (fd6972a) - *HaoZeke*
 
 <!-- [[[cog exec(open("scripts/cog_inline.py").read()); emit_changelog_links(cog)]]] -->
+[v0.28.0]: https://github.com/lode-org/readcon-core/compare/v0.27.4...v0.28.0
 [v0.27.4]: https://github.com/lode-org/readcon-core/compare/v0.27.3...v0.27.4
 [v0.27.3]: https://github.com/lode-org/readcon-core/compare/v0.27.2...v0.27.3
 [v0.27.2]: https://github.com/lode-org/readcon-core/compare/v0.27.1...v0.27.2
