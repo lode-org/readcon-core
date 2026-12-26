@@ -101,12 +101,12 @@ impl Rcso {
         if &bytes[0..4] != RCSO_MAGIC {
             return Err(err("RCSO bad magic"));
         }
-        let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
         if version != RCSO_VERSION {
             return Err(err(format!("RCSO unsupported version {version}")));
         }
-        let natoms = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        let flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        let natoms = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        let flags = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
         let dtype = bytes[16];
         if dtype != RCSO_DTYPE_F64 {
             return Err(err(format!("RCSO unsupported dtype {dtype}")));
@@ -157,12 +157,21 @@ impl Rcso {
 
 fn read_vec3_block(bytes: &[u8], n: usize) -> Result<Vec<[f64; 3]>, ParseError> {
     let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let base = i * 24;
-        let x = f64::from_le_bytes(bytes[base..base + 8].try_into().unwrap());
-        let y = f64::from_le_bytes(bytes[base + 8..base + 16].try_into().unwrap());
-        let z = f64::from_le_bytes(bytes[base + 16..base + 24].try_into().unwrap());
-        out.push([x, y, z]);
+    for chunk in bytes.chunks_exact(24).take(n) {
+        let x_bytes: [u8; 8] = chunk[0..8]
+            .try_into()
+            .map_err(|_| err("RCSO truncated x coordinate"))?;
+        let y_bytes: [u8; 8] = chunk[8..16]
+            .try_into()
+            .map_err(|_| err("RCSO truncated y coordinate"))?;
+        let z_bytes: [u8; 8] = chunk[16..24]
+            .try_into()
+            .map_err(|_| err("RCSO truncated z coordinate"))?;
+        out.push([
+            f64::from_le_bytes(x_bytes),
+            f64::from_le_bytes(y_bytes),
+            f64::from_le_bytes(z_bytes),
+        ]);
     }
     Ok(out)
 }
@@ -194,18 +203,19 @@ pub fn decode_batch(bytes: &[u8]) -> Result<Vec<Vec<u8>>, ParseError> {
     if &bytes[0..4] != RCSB_MAGIC {
         return Err(err("RCSB bad magic"));
     }
-    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
     if version != RCSB_VERSION {
         return Err(err(format!("RCSB unsupported version {version}")));
     }
-    let n = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let n = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
     let mut off = 12usize;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         if off + 4 > bytes.len() {
             return Err(err("RCSB truncated length"));
         }
-        let ln = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+        let ln = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+            as usize;
         off += 4;
         if off + ln > bytes.len() {
             return Err(err("RCSB truncated blob"));

@@ -299,7 +299,7 @@ fn page_size() -> Result<usize, ParseError> {
         }
         let mut info = [0u8; 64];
         unsafe { GetSystemInfo(info.as_mut_ptr().cast()) };
-        u32::from_ne_bytes(info[4..8].try_into().unwrap()) as usize
+        u32::from_ne_bytes([info[4], info[5], info[6], info[7]]) as usize
     };
     if !page.is_power_of_two() || page == 0 {
         return Err(ParseError::ValidationError(
@@ -326,20 +326,28 @@ fn parse_fields(bytes: &[u8]) -> Result<(ConBinHeader, u64), ParseError> {
             "CON-bin header is not CONBIN01".into(),
         ));
     }
-    let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
     if version != VERSION_1 && version != VERSION_2 {
         return Err(ParseError::ValidationError(format!(
             "CON-bin version {version} is not {VERSION_1} or {VERSION_2}"
         )));
     }
-    let flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
-    let offset = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
+    let flags = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let offset = u64::from_le_bytes([
+        bytes[32], bytes[33], bytes[34], bytes[35], bytes[36], bytes[37], bytes[38], bytes[39],
+    ]);
     let v2 = version >= VERSION_2;
     Ok((
         ConBinHeader {
             version,
-            n_frames: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
-            n_atoms: u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
+            n_frames: u64::from_le_bytes([
+                bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22],
+                bytes[23],
+            ]),
+            n_atoms: u64::from_le_bytes([
+                bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30],
+                bytes[31],
+            ]),
             binary32: flags & FLAG_F32 != 0,
             velocities: flags & FLAG_VELOCITY != 0,
             forces: v2 && flags & FLAG_FORCE != 0,
@@ -768,6 +776,7 @@ fn sequential_resident_sum(
                 }
             }
         });
+        let mut worker_panicked = false;
         let slots = std::sync::Arc::new(std::sync::Mutex::new(vec![0.0f64; pieces.len()]));
         let mut handles = Vec::with_capacity(threads);
         for _ in 0..threads {
@@ -776,24 +785,31 @@ fn sequential_resident_sum(
             let pieces = pieces.clone();
             handles.push(scope.spawn(move || {
                 loop {
-                    let msg = rx.lock().expect("piece queue").recv();
+                    let msg = rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
                     let Ok(index) = msg else { break };
                     let (off, n) = pieces[index];
                     let part = sum_range(base, off, off + n, payload.offset, payload.end);
-                    slots.lock().expect("piece sums")[index] = part;
+                    slots.lock().unwrap_or_else(|p| p.into_inner())[index] = part;
                 }
             }));
         }
         for handle in handles {
-            handle.join().expect("column sum");
+            if handle.join().is_err() {
+                worker_panicked = true;
+            }
         }
-        let slots = slots.lock().expect("piece sums");
-        slots.iter().copied().sum::<f64>()
+        let slots = slots.lock().unwrap_or_else(|p| p.into_inner());
+        (slots.iter().copied().sum::<f64>(), worker_panicked)
     });
     if let Ok(err) = err_rx.try_recv() {
         return Err(ParseError::ValidationError(err));
     }
-    Ok(found)
+    if found.1 {
+        return Err(ParseError::ValidationError(
+            "column sum worker panicked".into(),
+        ));
+    }
+    Ok(found.0)
 }
 
 /// One `readahead` stream per worker, each over a disjoint span.
@@ -867,15 +883,25 @@ fn split_stream_sum(path: &Path, threads: usize, limits: &QueueLimits) -> Result
             }));
         }
         drop(err_tx);
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("split stream"))
-            .sum::<f64>()
+        let mut worker_panicked = false;
+        let mut total = 0.0f64;
+        for handle in handles {
+            match handle.join() {
+                Ok(part) => total += part,
+                Err(_) => worker_panicked = true,
+            }
+        }
+        (total, worker_panicked)
     });
     if let Ok(err) = err_rx.try_recv() {
         return Err(ParseError::ValidationError(err));
     }
-    Ok(sum)
+    if sum.1 {
+        return Err(ParseError::ValidationError(
+            "split stream worker panicked".into(),
+        ));
+    }
+    Ok(sum.0)
 }
 
 #[cfg(target_os = "linux")]
@@ -952,7 +978,10 @@ fn sum_pieces_in_order(
             }));
         }
         for handle in handles {
-            for (index, part) in handle.join().expect("column sum") {
+            let local = handle
+                .join()
+                .unwrap_or_else(|err| std::panic::resume_unwind(err));
+            for (index, part) in local {
                 slots[index] = part;
             }
         }
@@ -1368,32 +1397,28 @@ fn chunk_worker(
 ) -> Result<(), ParseError> {
     let window = window.max(page);
     let pieces = piece_list(start, end, window);
-    let fd = match op {
-        ChunkOp::Willneed { path } | ChunkOp::Hybrid { path } => {
-            Some(File::open(path).map_err(|err| ParseError::ValidationError(err.to_string()))?)
-        }
-        ChunkOp::Populate => None,
-    };
     match op {
         ChunkOp::Populate => {
             for (off, len) in pieces {
                 populate_range(map, off, len)?;
             }
         }
-        ChunkOp::Willneed { .. } => {
-            let fd = fd.as_ref().expect("willneed opens a descriptor");
+        ChunkOp::Willneed { path } => {
+            let fd =
+                File::open(path).map_err(|err| ParseError::ValidationError(err.to_string()))?;
             for (off, len) in pieces {
-                willneed(fd, off, len)?;
+                willneed(&fd, off, len)?;
             }
         }
-        ChunkOp::Hybrid { .. } => {
-            let fd = fd.as_ref().expect("hybrid opens a descriptor");
+        ChunkOp::Hybrid { path } => {
+            let fd =
+                File::open(path).map_err(|err| ParseError::ValidationError(err.to_string()))?;
             if let Some((off, len)) = pieces.first().copied() {
-                willneed(fd, off, len)?;
+                willneed(&fd, off, len)?;
             }
             for i in 0..pieces.len() {
                 if let Some((off, len)) = pieces.get(i + 1).copied() {
-                    willneed(fd, off, len)?;
+                    willneed(&fd, off, len)?;
                 }
                 let (off, len) = pieces[i];
                 populate_range(map, off, len)?;
@@ -2600,6 +2625,7 @@ fn equal_parts(text: &str, threads: usize) -> Result<Option<Vec<(u64, FrameColum
         return Ok(None);
     }
     let mut parts = Vec::with_capacity(threads);
+    let mut worker_panicked = false;
     std::thread::scope(|scope| {
         let mut jobs = Vec::with_capacity(threads);
         for thread in 0..threads {
@@ -2609,9 +2635,17 @@ fn equal_parts(text: &str, threads: usize) -> Result<Option<Vec<(u64, FrameColum
             jobs.push(scope.spawn(move || (start as u64, accumulate_frames(chunk, start as u64))));
         }
         for job in jobs {
-            parts.push(job.join().expect("frame parse"));
+            match job.join() {
+                Ok(part) => parts.push(part),
+                Err(_) => worker_panicked = true,
+            }
         }
     });
+    if worker_panicked {
+        return Err(ParseError::ValidationError(
+            "frame parse worker panicked".into(),
+        ));
+    }
     let mut built = Vec::with_capacity(parts.len());
     for (begin, columns) in parts {
         built.push((begin, columns?));
@@ -2756,8 +2790,14 @@ fn write_parts_at(
             }));
         }
         for job in jobs {
-            if let Err(err) = job.join().expect("column write") {
-                failed = Some(err);
+            match job.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => failed = Some(err),
+                Err(_) => {
+                    failed = Some(ParseError::ValidationError(
+                        "column write worker panicked".into(),
+                    ));
+                }
             }
         }
     });

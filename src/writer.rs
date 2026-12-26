@@ -371,12 +371,15 @@ pub(crate) fn serialize_json_object_with_minor_raw(
                 if idx > 0 {
                     out.push(',');
                 }
-                out.push_str(&serde_json::to_string(k).expect("metadata key serializes"));
+                out.push_str(
+                    &serde_json::to_string(k)
+                        .unwrap_or_else(|_| serde_json::Value::String(k.clone()).to_string()),
+                );
                 out.push(':');
                 if k == meta::CON_SPEC_MINOR {
                     out.push_str(digits);
                 } else {
-                    out.push_str(&serde_json::to_string(v).expect("metadata value serializes"));
+                    out.push_str(&v.to_string());
                 }
             }
             out.push('}');
@@ -1022,7 +1025,7 @@ impl<W: Write> ConFrameWriter<W> {
             let line = self
                 .metadata_cache
                 .as_ref()
-                .expect("metadata_cache populated above")
+                .ok_or_else(|| WriteError::Format("metadata cache missing".into()))?
                 .serialized
                 .as_bytes();
             self.scratch.extend_from_slice(line);
@@ -1122,7 +1125,7 @@ impl<W: Write> ConFrameWriter<W> {
                         force_map: self.force_map,
                         stream: stream_out.as_mut().map(|out| &mut out.file),
                         vel: if save_velocity && !direct_velocity {
-                            Some(&mut velocity_rows.as_mut().unwrap().0[type_idx])
+                            velocity_rows.as_mut().map(|rows| &mut rows.0[type_idx])
                         } else {
                             None
                         },
@@ -1145,8 +1148,8 @@ impl<W: Write> ConFrameWriter<W> {
                         &frame.atom_data[vel_idx_offset..vel_idx_offset + num_atoms_in_type];
                     if direct_velocity {
                         append_velocity_lines(buf, ryu, atoms, prec, spec_version);
-                    } else {
-                        buf.extend_from_slice(&velocity_rows.as_ref().unwrap().0[type_idx]);
+                    } else if let Some(rows) = velocity_rows.as_ref() {
+                        buf.extend_from_slice(&rows.0[type_idx]);
                     }
                     vel_idx_offset += num_atoms_in_type;
                 }
@@ -2218,7 +2221,7 @@ fn binding_header_bytes_at(frame: &ConFrame, spec: u32) -> Result<Vec<u8>, Write
         let line = writer
             .metadata_cache
             .as_ref()
-            .expect("metadata")
+            .ok_or_else(|| WriteError::Format("metadata cache missing".into()))?
             .serialized
             .as_bytes();
         buf.extend_from_slice(line);
@@ -2570,7 +2573,7 @@ fn append_coord_rows_parallel(
                         spec_version,
                     );
                 }
-                *parts[index].lock().expect("format part") = Some((local, local_vel));
+                *parts[index].lock().unwrap_or_else(|p| p.into_inner()) = Some((local, local_vel));
             }
         });
     });
@@ -2580,7 +2583,7 @@ fn append_coord_rows_parallel(
     let mut coord_len = 0usize;
     let mut vel_len = 0usize;
     for part in &parts {
-        let guard = part.lock().expect("format part");
+        let guard = part.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((coord, rows)) = guard.as_ref() {
             coord_len += coord.len();
             vel_len += rows.len();
@@ -2596,7 +2599,7 @@ fn append_coord_rows_parallel(
         let mut jobs = Vec::with_capacity(nparts);
         let mut at = coord_at;
         for part in &parts {
-            let guard = part.lock().expect("format part");
+            let guard = part.lock().unwrap_or_else(|p| p.into_inner());
             let Some((coord, _)) = guard.as_ref() else {
                 continue;
             };
@@ -2630,7 +2633,7 @@ fn append_coord_rows_parallel(
     }
     if let Some(dest) = vel.as_mut() {
         for part in &parts {
-            let guard = part.lock().expect("format part");
+            let guard = part.lock().unwrap_or_else(|p| p.into_inner());
             if let Some((_, rows)) = guard.as_ref() {
                 dest.extend_from_slice(rows);
             }
@@ -2827,7 +2830,7 @@ fn stream_coord_pipeline(
                             spec_version,
                         );
                     }
-                    *slots[index].lock().expect("format slot") = Some((coord, vel));
+                    *slots[index].lock().unwrap_or_else(|p| p.into_inner()) = Some((coord, vel));
                 }
             }));
         }
@@ -2846,7 +2849,7 @@ fn stream_coord_pipeline(
         let written = (|| -> Result<_, WriteError> {
             for slot in &slots {
                 let (coord, vel) = loop {
-                    if let Some(part) = slot.lock().expect("format slot").take() {
+                    if let Some(part) = slot.lock().unwrap_or_else(|p| p.into_inner()).take() {
                         break part;
                     }
                     std::hint::spin_loop();
@@ -2979,7 +2982,7 @@ fn stream_coord_rows(
                     crate::parser::pin_worker(workers + copier);
                     loop {
                         let job = {
-                            let mut queue = copies.lock().expect("copies");
+                            let mut queue = copies.lock().unwrap_or_else(|p| p.into_inner());
                             loop {
                                 if let Some(job) = queue.pop() {
                                     break Some(job);
@@ -2987,7 +2990,7 @@ fn stream_coord_rows(
                                 if produced.load(std::sync::atomic::Ordering::Acquire) == nparts {
                                     break None;
                                 }
-                                queue = ready.wait(queue).expect("copies");
+                                queue = ready.wait(queue).unwrap_or_else(|p| p.into_inner());
                             }
                         };
                         let Some((coord, offset)) = job else {
@@ -3092,7 +3095,7 @@ fn stream_coord_rows(
                         }
                     }
                     if side_copies {
-                        let mut queue = copies.lock().expect("copies");
+                        let mut queue = copies.lock().unwrap_or_else(|p| p.into_inner());
                         queue.push((coord, offset));
                     } else {
                         let n = coord.len();
@@ -3111,7 +3114,7 @@ fn stream_coord_rows(
                         ready.notify_one();
                     }
                     if want_vel {
-                        *vel_parts[index].lock().expect("vel part") = Some(vel);
+                        *vel_parts[index].lock().unwrap_or_else(|p| p.into_inner()) = Some(vel);
                     }
                 }
                 Ok(())
@@ -3154,7 +3157,7 @@ fn stream_coord_rows(
     let mut vel_bytes = Vec::new();
     if want_vel {
         for part in &vel_parts {
-            if let Some(vel) = part.lock().expect("vel part").as_ref() {
+            if let Some(vel) = part.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
                 vel_bytes.extend_from_slice(vel);
             }
         }
@@ -4204,14 +4207,12 @@ fn column_fixed(fixed: Option<&[f64]>, index: usize) -> u8 {
 fn small_int_text(n: u32) -> &'static [u8] {
     use std::sync::OnceLock;
     const LIMIT: u32 = 10_000;
-    static TEXT: OnceLock<Vec<u8>> = OnceLock::new();
-    static OFF: OnceLock<Vec<u32>> = OnceLock::new();
-    let text = TEXT.get_or_init(|| {
+    static TABLE: OnceLock<(Vec<u8>, Vec<u32>)> = OnceLock::new();
+    let (text, off) = TABLE.get_or_init(|| {
         let mut bytes = Vec::with_capacity(LIMIT as usize * 6);
         let mut off = Vec::with_capacity(LIMIT as usize + 1);
         off.push(0u32);
         for value in 0..LIMIT {
-            let start = bytes.len();
             let mut tmp = [0u8; 8];
             let mut i = tmp.len();
             let mut n = value;
@@ -4228,12 +4229,9 @@ fn small_int_text(n: u32) -> &'static [u8] {
             bytes.extend_from_slice(&tmp[i..]);
             bytes.extend_from_slice(b".0");
             off.push(bytes.len() as u32);
-            let _ = start;
         }
-        OFF.set(off).ok();
-        bytes
+        (bytes, off)
     });
-    let off = OFF.get().expect("small int offsets");
     let n = n as usize;
     &text[off[n] as usize..off[n + 1] as usize]
 }

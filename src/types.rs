@@ -434,11 +434,10 @@ impl FrameMeta {
     }
 
     fn cached_mut(&mut self) -> &mut BTreeMap<String, serde_json::Value> {
-        if self.map.get().is_none() {
-            let parsed = metadata_map_from_line(&self.raw);
-            let _ = self.map.set(parsed);
-        }
-        self.map.get_mut().expect("metadata map")
+        let _ = self.map.get_or_init(|| metadata_map_from_line(&self.raw));
+        self.map
+            .get_mut()
+            .unwrap_or_else(|| unreachable!("metadata map initialized above"))
     }
 
     /// Owned map. Does not keep the map on this value when it was still a line.
@@ -2438,18 +2437,16 @@ impl AtomDatum {
             || displacement.is_some()
             || spread.is_some()
         {
-            let only_velocity = velocity.is_some()
-                && force.is_none()
+            let no_other = force.is_none()
                 && energy.is_none()
                 && charge.is_none()
                 && spin.is_none()
                 && magmom.is_none()
                 && displacement.is_none()
                 && spread.is_none();
-            atom.install(if only_velocity {
-                AtomSections::velocity(velocity.unwrap())
-            } else {
-                AtomSections::from_full(AtomTail {
+            atom.install(match (velocity, no_other) {
+                (Some(vel), true) => AtomSections::velocity(vel),
+                _ => AtomSections::from_full(AtomTail {
                     velocity,
                     force,
                     energy,
@@ -2458,7 +2455,7 @@ impl AtomDatum {
                     magmom,
                     displacement,
                     spread,
-                })
+                }),
             });
         }
         atom
@@ -2548,10 +2545,9 @@ impl AtomDatum {
                     && full.spin.is_none()
                     && full.magmom.is_none()
                     && full.displacement.is_none()
-                    && full.spread.is_none()
-                    && full.velocity.is_some() =>
+                    && full.spread.is_none() =>
             {
-                Some(AtomSections::velocity(full.velocity.unwrap()))
+                full.velocity.map(AtomSections::velocity)
             }
             _ => None,
         };
@@ -4119,7 +4115,7 @@ fn arc_push_row(arr: &mut ndarray::ArcArray2<f64>, row: ndarray::ArrayView1<f64>
     let mut owned = taken.into_owned();
     owned
         .push_row(row)
-        .expect("push_row failed (standard layout invariant)");
+        .unwrap_or_else(|err| panic!("push_row failed (standard layout invariant): {err}"));
     *arr = owned.into_shared();
 }
 
@@ -4130,7 +4126,7 @@ fn arc_push_u64(arr: &mut ndarray::ArcArray1<u64>, value: u64) {
     let mut owned = taken.into_owned();
     owned
         .push(ndarray::Axis(0), ndarray::aview0(&value))
-        .expect("atom_ids push failed");
+        .unwrap_or_else(|err| panic!("atom_ids push failed: {err}"));
     *arr = owned.into_shared();
 }
 
@@ -4141,8 +4137,24 @@ fn arc_push_f64_1d(arr: &mut ndarray::ArcArray1<f64>, value: f64) {
     let mut owned = taken.into_owned();
     owned
         .push(ndarray::Axis(0), ndarray::aview0(&value))
-        .expect("push failed");
+        .unwrap_or_else(|err| panic!("push failed: {err}"));
     *arr = owned.into_shared();
+}
+
+fn contiguous_slice<'a, T, D: ndarray::Dimension>(
+    arr: &'a ndarray::ArcArray<T, D>,
+    name: &str,
+) -> &'a [T] {
+    arr.as_slice_memory_order()
+        .unwrap_or_else(|| panic!("{name} standard layout invariant violated"))
+}
+
+fn contiguous_slice_mut<'a, T: Clone, D: ndarray::Dimension>(
+    arr: &'a mut ndarray::ArcArray<T, D>,
+    name: &str,
+) -> &'a mut [T] {
+    arr.as_slice_memory_order_mut()
+        .unwrap_or_else(|| panic!("{name} standard layout invariant violated"))
 }
 
 #[derive(Debug, Clone)]
@@ -5005,10 +5017,11 @@ impl ConFrameBuilder {
         }
         // Standard-layout Array2 is row-major contiguous; safe to use
         // as_slice_memory_order_mut for a one-shot bulk copy.
-        let dst = self
-            .positions
-            .as_slice_memory_order_mut()
-            .expect("positions standard layout invariant violated");
+        let dst = self.positions.as_slice_memory_order_mut().ok_or_else(|| {
+            crate::error::ParseError::ValidationError(
+                "positions standard layout invariant violated".into(),
+            )
+        })?;
         dst.copy_from_slice(positions);
         Ok(self)
     }
@@ -5030,10 +5043,11 @@ impl ConFrameBuilder {
             self.forces = ndarray::ArcArray2::<f64>::zeros((n, 3));
             self.has_forces = true;
         }
-        let dst = self
-            .forces
-            .as_slice_memory_order_mut()
-            .expect("forces standard layout invariant violated");
+        let dst = self.forces.as_slice_memory_order_mut().ok_or_else(|| {
+            crate::error::ParseError::ValidationError(
+                "forces standard layout invariant violated".into(),
+            )
+        })?;
         dst.copy_from_slice(forces);
         Ok(self)
     }
@@ -5059,7 +5073,11 @@ impl ConFrameBuilder {
         let dst = self
             .displacements
             .as_slice_memory_order_mut()
-            .expect("displacements standard layout invariant violated");
+            .ok_or_else(|| {
+                crate::error::ParseError::ValidationError(
+                    "displacements standard layout invariant violated".into(),
+                )
+            })?;
         dst.copy_from_slice(displacements);
         Ok(self)
     }
@@ -5088,10 +5106,11 @@ impl ConFrameBuilder {
             self.spreads = ndarray::ArcArray2::<f64>::zeros((n, 3));
             self.has_spreads = true;
         }
-        let dst = self
-            .spreads
-            .as_slice_memory_order_mut()
-            .expect("spreads standard layout invariant violated");
+        let dst = self.spreads.as_slice_memory_order_mut().ok_or_else(|| {
+            crate::error::ParseError::ValidationError(
+                "spreads standard layout invariant violated".into(),
+            )
+        })?;
         dst.copy_from_slice(spreads);
         Ok(self)
     }
@@ -5116,7 +5135,11 @@ impl ConFrameBuilder {
         let dst = self
             .atom_energies
             .as_slice_memory_order_mut()
-            .expect("atom_energies standard layout invariant violated");
+            .ok_or_else(|| {
+                crate::error::ParseError::ValidationError(
+                    "atom_energies standard layout invariant violated".into(),
+                )
+            })?;
         dst.copy_from_slice(energies);
         Ok(self)
     }
@@ -5235,17 +5258,13 @@ impl ConFrameBuilder {
     /// length `3 * atom_count()`. Panics if the ndarray loses its
     /// standard-layout invariant (which our internal API never does).
     pub fn positions(&self) -> &[f64] {
-        self.positions
-            .as_slice_memory_order()
-            .expect("positions standard layout invariant violated")
+        contiguous_slice(&self.positions, "positions")
     }
 
     /// Mutable row-major positions slice; FFI exposes the same pointer
     /// for zero-copy in-place updates from C / C++ / Python / Julia.
     pub fn positions_mut(&mut self) -> &mut [f64] {
-        self.positions
-            .as_slice_memory_order_mut()
-            .expect("positions standard layout invariant violated")
+        contiguous_slice_mut(&mut self.positions, "positions")
     }
 
     /// Typed 2D `(N, 3) f64` view onto positions. Preferred over the
@@ -5263,9 +5282,7 @@ impl ConFrameBuilder {
     /// else an empty slice.
     pub fn velocities(&self) -> &[f64] {
         if self.has_velocities {
-            self.velocities
-                .as_slice_memory_order()
-                .expect("velocities standard layout invariant violated")
+            contiguous_slice(&self.velocities, "velocities")
         } else {
             &[]
         }
@@ -5280,9 +5297,7 @@ impl ConFrameBuilder {
             self.velocities = ndarray::ArcArray2::<f64>::zeros((n, 3));
             self.has_velocities = true;
         }
-        self.velocities
-            .as_slice_memory_order_mut()
-            .expect("velocities standard layout invariant violated")
+        contiguous_slice_mut(&mut self.velocities, "velocities")
     }
 
     /// Typed 2D `(N, 3) f64` view onto velocities (empty `(0, 3)` when
@@ -5295,9 +5310,7 @@ impl ConFrameBuilder {
     /// an empty slice.
     pub fn forces(&self) -> &[f64] {
         if self.has_forces {
-            self.forces
-                .as_slice_memory_order()
-                .expect("forces standard layout invariant violated")
+            contiguous_slice(&self.forces, "forces")
         } else {
             &[]
         }
@@ -5310,9 +5323,7 @@ impl ConFrameBuilder {
             self.forces = ndarray::ArcArray2::<f64>::zeros((n, 3));
             self.has_forces = true;
         }
-        self.forces
-            .as_slice_memory_order_mut()
-            .expect("forces standard layout invariant violated")
+        contiguous_slice_mut(&mut self.forces, "forces")
     }
 
     /// Typed 2D `(N, 3) f64` view onto forces.
@@ -5324,9 +5335,7 @@ impl ConFrameBuilder {
     /// an empty slice.
     pub fn displacements(&self) -> &[f64] {
         if self.has_displacements {
-            self.displacements
-                .as_slice_memory_order()
-                .expect("displacements standard layout invariant violated")
+            contiguous_slice(&self.displacements, "displacements")
         } else {
             &[]
         }
@@ -5339,9 +5348,7 @@ impl ConFrameBuilder {
             self.displacements = ndarray::ArcArray2::<f64>::zeros((n, 3));
             self.has_displacements = true;
         }
-        self.displacements
-            .as_slice_memory_order_mut()
-            .expect("displacements standard layout invariant violated")
+        contiguous_slice_mut(&mut self.displacements, "displacements")
     }
 
     /// Typed 2D `(N, 3) f64` view onto displacements.
@@ -5353,9 +5360,7 @@ impl ConFrameBuilder {
     /// an empty slice.
     pub fn spreads(&self) -> &[f64] {
         if self.has_spreads {
-            self.spreads
-                .as_slice_memory_order()
-                .expect("spreads standard layout invariant violated")
+            contiguous_slice(&self.spreads, "spreads")
         } else {
             &[]
         }
@@ -5368,9 +5373,7 @@ impl ConFrameBuilder {
             self.spreads = ndarray::ArcArray2::<f64>::zeros((n, 3));
             self.has_spreads = true;
         }
-        self.spreads
-            .as_slice_memory_order_mut()
-            .expect("spreads standard layout invariant violated")
+        contiguous_slice_mut(&mut self.spreads, "spreads")
     }
 
     /// Typed 2D `(N, 3) f64` view onto spreads.
@@ -5381,9 +5384,7 @@ impl ConFrameBuilder {
     /// Per-atom energies slice if the energies section is populated.
     pub fn atom_energies(&self) -> &[f64] {
         if self.has_energies {
-            self.atom_energies
-                .as_slice_memory_order()
-                .expect("atom_energies standard layout invariant violated")
+            contiguous_slice(&self.atom_energies, "atom_energies")
         } else {
             &[]
         }
@@ -5396,30 +5397,22 @@ impl ConFrameBuilder {
             self.atom_energies = ndarray::ArcArray1::<f64>::zeros(n);
             self.has_energies = true;
         }
-        self.atom_energies
-            .as_slice_memory_order_mut()
-            .expect("atom_energies standard layout invariant violated")
+        contiguous_slice_mut(&mut self.atom_energies, "atom_energies")
     }
 
     /// Per-atom masses slice (length `atom_count()`).
     pub fn masses(&self) -> &[f64] {
-        self.masses
-            .as_slice_memory_order()
-            .expect("masses standard layout invariant violated")
+        contiguous_slice(&self.masses, "masses")
     }
 
     /// Mutable per-atom masses slice.
     pub fn masses_mut(&mut self) -> &mut [f64] {
-        self.masses
-            .as_slice_memory_order_mut()
-            .expect("masses standard layout invariant violated")
+        contiguous_slice_mut(&mut self.masses, "masses")
     }
 
     /// Per-atom atom_id slice (length `atom_count()`).
     pub fn atom_ids(&self) -> &[u64] {
-        self.atom_ids
-            .as_slice_memory_order()
-            .expect("atom_ids standard layout invariant violated")
+        contiguous_slice(&self.atom_ids, "atom_ids")
     }
 
     // ----- Crate-internal ndarray refs --------------------------------------

@@ -880,7 +880,7 @@ fn write_fused_frame(
                     match crate::writer::format_coord_range(frame, atom_from, atom_to) {
                         Ok(rows) => plain.extend(rows),
                         Err(err) => {
-                            *slots[index].lock().unwrap() =
+                            *slots[index].lock().unwrap_or_else(|p| p.into_inner()) =
                                 Some(Err(io::Error::other(err.to_string())));
                             continue;
                         }
@@ -899,7 +899,8 @@ fn write_fused_frame(
                             Err(zstd_unsupported())
                         }
                     };
-                    *slots[index].lock().unwrap() = Some(encoded.map(|bytes| (bytes, plain_len)));
+                    *slots[index].lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(encoded.map(|bytes| (bytes, plain_len)));
                 }
             });
         }
@@ -1366,7 +1367,7 @@ fn inflate_sized(
     par_ranges(starts.len(), threads, |begin, end| {
         for index in begin..end {
             if ends[index] < starts[index] || ends[index] > bytes.len() {
-                *error.lock().unwrap() = Some(io::Error::new(
+                *error.lock().unwrap_or_else(|p| p.into_inner()) = Some(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "member range is outside the file",
                 ));
@@ -1377,7 +1378,7 @@ fn inflate_sized(
                 std::slice::from_raw_parts_mut((base as *mut u8).add(offsets[index]), plain[index])
             };
             if let Err(err) = decode(src, dst) {
-                *error.lock().unwrap() = Some(err);
+                *error.lock().unwrap_or_else(|p| p.into_inner()) = Some(err);
                 return;
             }
         }
@@ -1411,7 +1412,7 @@ fn inflate_unknown(
             } else {
                 decode(&bytes[starts[index]..ends[index]])
             };
-            *slots[index].lock().unwrap() = Some(part);
+            *slots[index].lock().unwrap_or_else(|p| p.into_inner()) = Some(part);
         }
     });
     let mut out = Vec::with_capacity(starts.len());
@@ -1468,7 +1469,8 @@ where
             DEFLATE_SPAWNS.with(|count| count.set(count.get() + 1));
             scope.spawn(move || {
                 for index in begin..end {
-                    *slots[index].lock().unwrap() = Some(encode(parts[index]));
+                    *slots[index].lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(encode(parts[index]));
                 }
             });
         }
@@ -1582,14 +1584,14 @@ fn zstd_compress_part(part: &[u8]) -> io::Result<Vec<u8>> {
     }
     COMPRESSOR.with(|cell| {
         let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(
+        let compressor = match slot.as_mut() {
+            Some(compressor) => compressor,
+            None => slot.insert(
                 zstd::bulk::Compressor::new(ZSTD_LEVEL)
                     .map_err(|err| io::Error::other(err.to_string()))?,
-            );
-        }
-        slot.as_mut()
-            .expect("compressor")
+            ),
+        };
+        compressor
             .compress(part)
             .map_err(|err| io::Error::other(err.to_string()))
     })
@@ -1678,14 +1680,13 @@ fn zstd_into(src: &[u8], dst: &mut [u8]) -> io::Result<()> {
     }
     DECODER.with(|cell| {
         let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(
+        let decoder = match slot.as_mut() {
+            Some(decoder) => decoder,
+            None => slot.insert(
                 zstd::bulk::Decompressor::new().map_err(|err| io::Error::other(err.to_string()))?,
-            );
-        }
-        let n = slot
-            .as_mut()
-            .expect("decoder")
+            ),
+        };
+        let n = decoder
             .decompress_to_buffer(src, dst)
             .map_err(|err| io::Error::other(err.to_string()))?;
         if n != dst.len() {
