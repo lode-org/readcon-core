@@ -1,16 +1,28 @@
 name: policy
 
 on:
+  # Any other topic branch is checked by its pull request. A run of its push belongs
+  # to no pull request, so closing one could not cancel it.
   push:
+    branches: [main, develop, "release/**", "fix/**", "feat/**", "ci/**", "bench/**"]
+    tags: ["**"]
   pull_request:
+    types: [opened, synchronize, reopened, closed]
   schedule:
     - cron: "23 5 * * 1"
 
 permissions:
   contents: read
 
+# A new push to a pull request cancels its older run, and so does closing or
+# merging it: that run starts no job. Every other run has a group of its own.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   policy:
+    if: github.event.action != 'closed'
     uses: stackhands/.github/.github/workflows/policy.yml@77b2459c70fae932514bb7d581046b78b79a94bc # main
     with:
       hooks: true
