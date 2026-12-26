@@ -128,6 +128,9 @@ All notable changes to this project will be documented in this file. See [conven
 
 ### Improved Documentation
 
+- The Org export keeps the committed spacing and numbering of the manual pages
+  across Org 9.3 and Org 9.7.
+
 - The manual links to its public dashboard, usage figures and citations and
   lets readers display one sentence per line.
 
