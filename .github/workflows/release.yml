@@ -15,6 +15,7 @@
 # Python 3.12 before the host artifact check. ubuntu-22.04's python3 is 3.10
 # and has no tomllib. `dist-workspace.toml` sets `allow-dirty = ["ci"]`, so
 # `dist generate` leaves this file in place and `dist plan` does not reject it.
+# The `concurrency` block is a hand edit too.
 #
 # Copyright 2022-2024, axodotdev
 # SPDX-License-Identifier: MIT or Apache-2.0
@@ -59,6 +60,12 @@ on:
   push:
     tags:
       - '**[0-9]+.[0-9]+.[0-9]+*'
+
+# A new push to a pull request cancels its older run. Every other run has a
+# group of its own.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # Run 'dist plan' (or host) to determine what tasks we need to do
