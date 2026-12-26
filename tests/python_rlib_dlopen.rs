@@ -70,6 +70,20 @@ fn work_dir() -> PathBuf {
     base.join("python-rlib-dlopen")
 }
 
+/// The pyo3 requirement of this crate.
+/// The consumer builds with `--offline`, so it can only use a pyo3 that
+/// the build of this crate has downloaded.
+#[cfg(target_os = "linux")]
+fn pyo3_requirement(root: &Path) -> String {
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
+    manifest
+        .lines()
+        .find_map(|line| line.strip_prefix("pyo3 = { version = \""))
+        .and_then(|rest| rest.split('"').next())
+        .expect("Cargo.toml has no pyo3 version")
+        .to_owned()
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn python_module_and_rlib_consumer_load_together() {
@@ -129,9 +143,10 @@ name = "_consumer"
 crate-type = ["cdylib"]
 
 [dependencies]
-pyo3 = {{ version = "0.29", features = ["extension-module"] }}
+pyo3 = {{ version = "{}", features = ["extension-module"] }}
 readcon-core = {{ path = "{}" }}
 "#,
+        pyo3_requirement(root),
         root.display()
     );
     std::fs::write(work.join("consumer/Cargo.toml"), manifest).expect("consumer manifest");
