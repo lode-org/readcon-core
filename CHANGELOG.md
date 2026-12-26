@@ -53,8 +53,9 @@ All notable changes to this project will be documented in this file. See [conven
   image when all three axes are periodic.
   They rounded each fraction, which is the shortest image only in a cell with
   perpendicular vectors.
-  In a hexagonal or a primitive cubic cell about a quarter of random pairs came
-  out too long, in a strongly slanted cell nearly all.
+  In a hexagonal cell about a sixth of random pairs came out too long.
+  In the primitive cells of the face-centred and body-centred cubic lattices
+  about a quarter did, and in a strongly slanted cell nearly all.
   A cube or an orthorhombic cell gives the same numbers as before.
 - Python `write_con` keeps a `spec_version` that was set on a frame of a
   `read_con` result. It wrote the version of the file that was read, so

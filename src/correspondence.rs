@@ -889,10 +889,11 @@ fn finite3(v: [f64; 3]) -> bool {
 ///
 /// Rounding each fractional coordinate to the nearest integer finds that
 /// image only where the periodic rows are perpendicular. In any other cell,
-/// a hexagonal or a primitive cubic one included, a neighbouring image can
-/// be shorter, and in a strongly slanted cell the shortest one can be many
-/// cells away. The periodic rows are therefore reduced to short vectors of
-/// the same lattice before the search.
+/// such as a hexagonal cell or the primitive cell of a face-centred or
+/// body-centred cubic lattice, a neighbouring image can be shorter, and in a
+/// strongly slanted cell the shortest one can be many cells away. The
+/// periodic rows are therefore reduced to short vectors of the same lattice
+/// before the search.
 ///
 /// When two images have the same length, the rounded one is returned if it
 /// is one of them. `f64::round` breaks a half-integer away from zero.

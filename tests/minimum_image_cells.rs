@@ -2,8 +2,9 @@
 //! perpendicular.
 //!
 //! Rounding each fraction to the nearest integer is only the shortest image
-//! where the lattice vectors are perpendicular. Hexagonal and primitive
-//! cubic cells already have shorter ones.
+//! where the lattice vectors are perpendicular. A hexagonal cell and the
+//! primitive cells of the face-centred and body-centred cubic lattices
+//! already have shorter ones.
 
 use readcon_core::correspondence::{CorrespondenceError, IdentityCheck};
 use readcon_core::types::ConFrameBuilder;
