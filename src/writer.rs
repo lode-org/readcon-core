@@ -1025,7 +1025,11 @@ impl<W: Write> ConFrameWriter<W> {
             let line = self
                 .metadata_cache
                 .as_ref()
-                .ok_or_else(|| WriteError::Format("metadata cache missing".into()))?
+                .ok_or_else(|| {
+                    WriteError::Format(crate::error::ParseError::ValidationError(
+                        "metadata cache missing".into(),
+                    ))
+                })?
                 .serialized
                 .as_bytes();
             self.scratch.extend_from_slice(line);
@@ -2221,7 +2225,11 @@ fn binding_header_bytes_at(frame: &ConFrame, spec: u32) -> Result<Vec<u8>, Write
         let line = writer
             .metadata_cache
             .as_ref()
-            .ok_or_else(|| WriteError::Format("metadata cache missing".into()))?
+            .ok_or_else(|| {
+                WriteError::Format(crate::error::ParseError::ValidationError(
+                    "metadata cache missing".into(),
+                ))
+            })?
             .serialized
             .as_bytes();
         buf.extend_from_slice(line);
