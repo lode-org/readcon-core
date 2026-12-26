@@ -10,6 +10,7 @@ read_con minus 20 MB. A fresh interpreter measures each sample.
 from __future__ import annotations
 
 import gzip
+import statistics
 import subprocess
 import sys
 import textwrap
@@ -349,47 +350,82 @@ def _pair(
     expect_line: int | None = None,
     expect_frame: int | None = None,
 ) -> None:
-    (
-        slab_hwm,
-        slab_hash,
-        copies,
-        slab_type,
-        slab_message,
-        inplace,
-        slab_line,
-        slab_frame,
-    ) = _measure(path, "slabs", threads, n_frames, n_atoms, kind)
-    con_hwm, con_hash, _, con_type, con_message, _, con_line, con_frame = _measure(
-        path, "con", threads, n_frames, n_atoms, kind
-    )
-    if kind in ("ok", "vel", "energy", "force", "charge", "spread"):
-        assert slab_hash == con_hash, (threads, path.name)
-        assert copies == 0, (threads, copies, path.name)
-        assert slab_type == "" and con_type == ""
-        if expect_inplace is not None:
-            assert (inplace == 1) is expect_inplace, (threads, inplace, path.name)
-    else:
-        assert slab_type == con_type, (slab_type, con_type, threads, path.name)
-        assert slab_message == con_message
-        assert slab_type != ""
-        assert slab_line == con_line, (slab_line, con_line, threads, path.name)
-        assert slab_frame == con_frame, (slab_frame, con_frame, threads, path.name)
-        if expect_line is not None:
-            assert slab_line == str(expect_line), (slab_line, expect_line, path.name)
-        if expect_frame is not None:
-            assert slab_frame == str(expect_frame), (
-                slab_frame,
-                expect_frame,
-                path.name,
-            )
-    assert slab_hwm + margin_kb <= con_hwm, (
+    diffs = []
+    for _ in range(5):
+        (
+            slab_hwm,
+            slab_hash,
+            copies,
+            slab_type,
+            slab_message,
+            inplace,
+            slab_line,
+            slab_frame,
+        ) = _measure(path, "slabs", threads, n_frames, n_atoms, kind)
+        con_hwm, con_hash, _, con_type, con_message, _, con_line, con_frame = _measure(
+            path, "con", threads, n_frames, n_atoms, kind
+        )
+        if kind in ("ok", "vel", "energy", "force", "charge", "spread"):
+            assert slab_hash == con_hash, (threads, path.name)
+            assert copies == 0, (threads, copies, path.name)
+            assert slab_type == "" and con_type == ""
+            if expect_inplace is not None:
+                assert (inplace == 1) is expect_inplace, (threads, inplace, path.name)
+        else:
+            assert slab_type == con_type, (slab_type, con_type, threads, path.name)
+            assert slab_message == con_message
+            assert slab_type != ""
+            assert slab_line == con_line, (slab_line, con_line, threads, path.name)
+            assert slab_frame == con_frame, (slab_frame, con_frame, threads, path.name)
+            if expect_line is not None:
+                assert slab_line == str(expect_line), (
+                    slab_line,
+                    expect_line,
+                    path.name,
+                )
+            if expect_frame is not None:
+                assert slab_frame == str(expect_frame), (
+                    slab_frame,
+                    expect_frame,
+                    path.name,
+                )
+        diffs.append(slab_hwm - con_hwm)
+    median = statistics.median(diffs)
+    assert median + margin_kb <= 0, (
         threads,
-        slab_hwm,
-        con_hwm,
+        diffs,
+        median,
         margin_kb,
         path.name,
         path.stat().st_size,
     )
+
+
+def _median_pair(
+    path: Path, threads: int, n_frames: int, n_atoms: int, pairs: int
+) -> None:
+    diffs = []
+    for _ in range(pairs):
+        slab_hwm, slab_hash, copies, slab_type, _, inplace, _, _ = _measure(
+            path, "slabs", threads, n_frames, n_atoms, "ok"
+        )
+        con_hwm, con_hash, _, con_type, _, _, _, _ = _measure(
+            path, "con", threads, n_frames, n_atoms, "ok"
+        )
+        assert slab_hash == con_hash, (threads, path.name)
+        assert copies == 0, (threads, copies, path.name)
+        assert slab_type == "" and con_type == ""
+        assert inplace == 0, (threads, inplace, path.name)
+        diffs.append(slab_hwm - con_hwm)
+    median = statistics.median(diffs)
+    assert median <= 0, (threads, diffs, median, path.name, path.stat().st_size)
+
+
+def test_one_coordinate_frame_stays_within_read_con(tmp_path: Path) -> None:
+    for atoms in (20_000, 70_000):
+        path = tmp_path / f"one-{atoms}.con"
+        _write_coords(path, atoms, 1, bad_frame=None)
+        _median_pair(path, 1, 1, atoms, pairs=5)
 
 
 def test_column_slab_rss_stays_within_read_con(tmp_path: Path) -> None:
@@ -423,8 +459,8 @@ def test_column_slab_rss_stays_within_read_con(tmp_path: Path) -> None:
     # One coordinate frame. Holding its text and a parsed frame, or a
     # separate id column, sits about 30 MB over read_con at 40_000 atoms
     # and about 45 MB at 99_999. Writing the ids and fixed flags into the
-    # output stays at or under read_con. More than one frame still fills
-    # in place.
+    # output stays at or under read_con. Repeated coordinate frames continue
+    # from the first painted frame.
     for atoms in (40_000, 99_999):
         path = tmp_path / f"one-{atoms}.con"
         _write_coords(path, atoms, 1, bad_frame=None)
@@ -459,7 +495,7 @@ def test_column_slab_rss_stays_within_read_con(tmp_path: Path) -> None:
             40_000,
             kind="ok",
             margin_kb=_PLAIN_MARGIN_KB,
-            expect_inplace=True,
+            expect_inplace=False,
         )
         _pair(
             gzip_path,

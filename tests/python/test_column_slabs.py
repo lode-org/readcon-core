@@ -547,6 +547,7 @@ if after - before >= 100_000:
     for threads in (1, 4):
         proc = subprocess.run(
             [sys.executable, "-c", script, str(path), str(threads)],
+            check=False,
             capture_output=True,
             text=True,
         )
@@ -593,28 +594,23 @@ def _assert_stock_row_errors(tmp_path: Path) -> None:
         _assert_coord_error(path, cls, message, line)
     wrapped = tmp_path / "wrap-count.con"
     wrapped.write_text(
-        "\n".join(
-            [
-                "seed",
-                '{"con_spec_version":2}',
-                "1.0 1.0 1.0",
-                "90 90 90",
-                "0 0",
-                "0 0 0",
-                "2",
-                "18446744073709551615 5",
-                "1.0 1.0",
-                "Cu",
-                "Coordinates of Component 1",
-                "0.1 -0.2 0.3 0 0",
-                "0.1 -0.2 0.3 0 1",
-                "0.1 -0.2 0.3 0 2",
-                "0.1 -0.2 0.3 0 3",
-                "0.1 -0.2 0.3 0 4",
-                "He",
-            ]
-        )
-        + "\n",
+        "seed\n"
+        '{"con_spec_version":2}\n'
+        "1.0 1.0 1.0\n"
+        "90 90 90\n"
+        "0 0\n"
+        "0 0 0\n"
+        "2\n"
+        "18446744073709551615 5\n"
+        "1.0 1.0\n"
+        "Cu\n"
+        "Coordinates of Component 1\n"
+        "0.1 -0.2 0.3 0 0\n"
+        "0.1 -0.2 0.3 0 1\n"
+        "0.1 -0.2 0.3 0 2\n"
+        "0.1 -0.2 0.3 0 3\n"
+        "0.1 -0.2 0.3 0 4\n"
+        "He\n",
         encoding="ascii",
     )
     _assert_coord_error(
@@ -986,7 +982,7 @@ def test_vertical_tab_tail_keeps_incomplete_header(tmp_path: Path) -> None:
         "H\n"
         "Coordinates of Component 1\n"
         "0.1 -0.2 0.3 0 0\n"
-    ).encode()
+    ).encode("ascii")
     assert len(frame) == 113
     raw = frame + b"\n\x0b"
     assert len(raw) == 115
@@ -1075,6 +1071,31 @@ def test_repeated_frames_match_full_frames(tmp_path: Path) -> None:
     path.write_text(text * 4, encoding="utf-8")
     _compare(path, 1)
     _compare(path, 4)
+
+
+def test_large_repeated_frames_match_read_con(tmp_path: Path) -> None:
+    """A multi-frame file above the one-pass limit keeps every frame."""
+    header = (
+        'large\n{"con_spec_version":2}\n40.0 40.0 40.0\n90.0 90.0 90.0\n'
+        "0 0\n0 0 0\n1\n22000\n63.546\nCu\nCoordinates of Component 1\n"
+    )
+    rows = "".join(f"0.000000 0.500000 -0.250000 0 {i}\n" for i in range(22000))
+    one = header + rows
+    many = tmp_path / "many.con"
+    many.write_text(one * 3, encoding="utf-8")
+    assert many.stat().st_size > 700 * 1024
+    _compare(many, 1)
+    _compare(many, 4)
+    single = tmp_path / "single.con"
+    single.write_text(one + "\n  \n", encoding="utf-8")
+    assert single.stat().st_size > 700 * 1024
+    _compare(single, 1)
+    shifted = tmp_path / "shifted.con"
+    shifted.write_text(one + one.replace("0 21999\n", "0 7\n"), encoding="utf-8")
+    _compare(shifted, 1)
+    grown = tmp_path / "grown.con"
+    grown.write_text(one + "\n" * 200_000, encoding="utf-8")
+    _compare(grown, 1)
 
 
 _SCALARS = (
@@ -1356,7 +1377,7 @@ def _tile_frame(section: str, motion: str) -> str:
     }
     lines = [
         "seed",
-        '{"con_spec_version":2,"sections":["%s","%s"]}' % (section, motion),
+        f'{{"con_spec_version":2,"sections":["{section}","{motion}"]}}',
         "1.0 1.0 1.0",
         "90 90 90",
         "0 0",
@@ -1527,7 +1548,7 @@ def _assert_later_charge(tmp_path: Path) -> None:
         assert charges[0, 0] == -0.25
         assert charges[1, 0] == -0.25
         assert charges[2, 0] == -1.25, threads
-        assert charges[2, 0] == list(frames[2].atoms)[0].charge
+        assert charges[2, 0] == next(iter(frames[2].atoms)).charge
 
 
 def _assert_fourth_charge(tmp_path: Path) -> None:
@@ -1566,7 +1587,7 @@ def _assert_fourth_charge(tmp_path: Path) -> None:
         assert charges[1, 0] == -0.25
         assert charges[2, 0] == -0.25
         assert charges[3, 0] == -1.25, threads
-        assert charges[3, 0] == list(frames[3].atoms)[0].charge
+        assert charges[3, 0] == next(iter(frames[3].atoms)).charge
 
 
 def _assert_second_charge(tmp_path: Path) -> None:
@@ -1604,7 +1625,7 @@ def _assert_second_charge(tmp_path: Path) -> None:
         assert charges.shape[0] == 4
         assert list(charges[:, 0]) == [-0.25, -1.25, -0.25, -0.25]
         for index, frame_obj in enumerate(frames):
-            assert charges[index, 0] == list(frame_obj.atoms)[0].charge, threads
+            assert charges[index, 0] == next(iter(frame_obj.atoms)).charge, threads
 
 
 def _assert_middle_charge(tmp_path: Path) -> None:
@@ -1643,7 +1664,7 @@ def _assert_middle_charge(tmp_path: Path) -> None:
         assert charges[1, 0] == -0.25
         assert charges[2, 0] == -1.25, threads
         assert charges[3, 0] == -0.25, threads
-        assert charges[2, 0] == list(frames[2].atoms)[0].charge
+        assert charges[2, 0] == next(iter(frames[2].atoms)).charge
 
 
 def _assert_omitted_energy_and_spread(tmp_path: Path) -> None:
@@ -1750,7 +1771,7 @@ def _section_frame(n_atoms: int, sections: tuple[str, ...], *, shape: bool) -> s
     meta = '{"con_spec_version":2}'
     if sections:
         listed = ",".join(f'"{name}"' for name in sections)
-        meta = '{"con_spec_version":2,"sections":[%s]}' % listed
+        meta = f'{{"con_spec_version":2,"sections":[{listed}]}}'
     coords = []
     for atom in range(n_atoms):
         if coord is not None:

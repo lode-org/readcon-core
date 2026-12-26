@@ -1203,7 +1203,11 @@ impl<R: Read> LineIn<R> {
             return Err(());
         }
         let start = self.buf.len();
-        let want = start.saturating_add(READ_CHUNK);
+        // mimalloc serves a 16 KiB block from a 512 KiB medium page, which
+        // splits the huge page the output columns fill.
+        let want = (start / READ_CHUNK)
+            .saturating_add(1)
+            .saturating_mul(READ_CHUNK);
         self.buf.resize(want, 0);
         match self.src.read(&mut self.buf[start..]) {
             Ok(0) => {
@@ -1262,6 +1266,15 @@ fn stock_line<R: Read>(lines: &mut LineIn<R>, scratch: &mut Vec<u8>) -> Result<(
     }
 }
 
+struct StockHeader {
+    counts: Vec<usize>,
+    n_atoms: usize,
+    plan: Vec<Declared>,
+    spec: u32,
+    prefix: Vec<u8>,
+    header_text: String,
+}
+
 /// One stock coordinate frame. `seed` is the first line, already classified
 /// as text. A header that is not stock returns [`FrameErr::NotStock`]. A
 /// coordinate row that does not parse returns [`FrameErr::Bad`].
@@ -1271,8 +1284,18 @@ fn read_stock_frame<R: Read>(
     scratch: &mut Vec<u8>,
     expected: Option<usize>,
     dest: Option<FrameDest>,
-    mut direct: Option<(&mut [u64], &mut [f64])>,
+    direct: Option<(&mut [u64], &mut [f64])>,
 ) -> Result<StockFrame, FrameErr> {
+    let header = read_stock_header(lines, seed, scratch, expected)?;
+    read_stock_body(lines, header, scratch, dest, direct)
+}
+
+fn read_stock_header<R: Read>(
+    lines: &mut LineIn<R>,
+    seed: &[u8],
+    scratch: &mut Vec<u8>,
+    expected: Option<usize>,
+) -> Result<StockHeader, FrameErr> {
     let mut prefix = Vec::new();
     let mut header_text = String::new();
     append_line(&mut prefix, &mut header_text, seed, true);
@@ -1333,6 +1356,31 @@ fn read_stock_frame<R: Read>(
     if header_of(header_text.as_bytes()).is_err() {
         return Err(FrameErr::NotStock);
     }
+    Ok(StockHeader {
+        counts,
+        n_atoms,
+        plan,
+        spec,
+        prefix,
+        header_text,
+    })
+}
+
+fn read_stock_body<R: Read>(
+    lines: &mut LineIn<R>,
+    header: StockHeader,
+    scratch: &mut Vec<u8>,
+    dest: Option<FrameDest>,
+    mut direct: Option<(&mut [u64], &mut [f64])>,
+) -> Result<StockFrame, FrameErr> {
+    let StockHeader {
+        counts,
+        n_atoms,
+        plan,
+        spec,
+        mut prefix,
+        mut header_text,
+    } = header;
     let reserve = match atom_reserve(n_atoms, lines.row_budget()) {
         Some(reserve) => reserve,
         None => return Err(FrameErr::NotStock),
@@ -1883,6 +1931,177 @@ pub fn paint_direct_frame<R: Read>(
         runs: frame.runs,
         header,
     })
+}
+
+#[cfg(feature = "python")]
+pub(crate) struct DirectFrame<R: Read> {
+    lines: LineIn<R>,
+    header: StockHeader,
+    scratch: Vec<u8>,
+}
+
+#[cfg(feature = "python")]
+impl<R: Read> DirectFrame<R> {
+    pub(crate) fn open(src: R, budget: Option<u64>) -> Option<Self> {
+        let mut lines = LineIn::new(src, budget);
+        let mut scratch = Vec::with_capacity(128);
+        lines.next_line(&mut scratch).ok()??;
+        if !matches!(line_kind(&scratch), LineKind::Text) {
+            return None;
+        }
+        let seed = scratch.clone();
+        let header = read_stock_header(&mut lines, &seed, &mut scratch, None).ok()?;
+        if !header.plan.is_empty() || atom_reserve(header.n_atoms, lines.row_budget()).is_none() {
+            return None;
+        }
+        Some(Self {
+            lines,
+            header,
+            scratch,
+        })
+    }
+
+    pub(crate) fn n_atoms(&self) -> usize {
+        self.header.n_atoms
+    }
+
+    pub(crate) fn paint(
+        mut self,
+        slabs: &mut Slabs<'_>,
+        ids: &mut [u64],
+        fixed: &mut [f64],
+        rest: Option<&mut Option<MoreFrames<R>>>,
+    ) -> Result<DirectIdentity, ()> {
+        let n_atoms = self.header.n_atoms;
+        let sections = SectionFlags::default();
+        if ids.len() < n_atoms || fixed.len() < n_atoms.saturating_mul(3) {
+            return Err(());
+        }
+        slabs_cover(slabs, 1, n_atoms, sections)?;
+        let dest = frame_dest(raw_slabs(slabs), 0, n_atoms);
+        let frame = read_stock_body(
+            &mut self.lines,
+            self.header,
+            &mut self.scratch,
+            Some(dest),
+            Some((ids, fixed)),
+        )
+        .map_err(|_| ())?;
+        if frame.n_atoms != n_atoms || frame.sections != sections {
+            return Err(());
+        }
+        if self.lines.next_line(&mut self.scratch)?.is_some()
+            && (matches!(line_kind(&self.scratch), LineKind::Text)
+                || !self.lines.rest_is_ascii_whitespace()?)
+        {
+            let Some(rest) = rest else {
+                return Err(());
+            };
+            if !matches!(line_kind(&self.scratch), LineKind::Text) {
+                return Err(());
+            }
+            *rest = Some(MoreFrames {
+                next: self.scratch.clone(),
+                lines: self.lines,
+                scratch: self.scratch,
+                prefix: frame.prefix,
+                n_atoms,
+            });
+        }
+        let header = header_of(frame.header_text.as_bytes())?;
+        Ok(DirectIdentity {
+            symbols: frame.symbols,
+            runs: frame.runs,
+            header,
+        })
+    }
+}
+
+#[cfg(feature = "python")]
+pub(crate) struct MoreFrames<R: Read> {
+    lines: LineIn<R>,
+    scratch: Vec<u8>,
+    next: Vec<u8>,
+    prefix: Vec<u8>,
+    n_atoms: usize,
+}
+
+#[cfg(feature = "python")]
+impl<R: Read> MoreFrames<R> {
+    #[inline(never)]
+    #[cold]
+    pub(crate) fn read_rest(
+        &mut self,
+        positions: &mut Vec<f64>,
+        ids: &[u64],
+        fixed: &[f64],
+    ) -> Result<usize, ()> {
+        let n_atoms = self.n_atoms;
+        let n3 = n_atoms.checked_mul(3).ok_or(())?;
+        if positions.len() != n3 || ids.len() < n_atoms || fixed.len() < n3 {
+            return Err(());
+        }
+        if let Some(budget) = self.lines.budget {
+            let frame_bytes = self.lines.emitted.max(1);
+            let guess = usize::try_from(budget / frame_bytes).unwrap_or(1).max(1);
+            let want = guess.saturating_add(1).checked_mul(n3).ok_or(())?;
+            positions.reserve(want.saturating_sub(n3));
+        }
+        let mut later_ids = vec![0u64; n_atoms];
+        let mut later_fixed = vec![0.0; n3];
+        let mut frames = 1usize;
+        let mut seed = std::mem::take(&mut self.next);
+        loop {
+            let start = positions.len();
+            positions.resize(start.checked_add(n3).ok_or(())?, 0.0);
+            let dest = frame_dest(
+                RawSlabs {
+                    positions: positions[start..].as_mut_ptr(),
+                    velocities: None,
+                    forces: None,
+                    energies: None,
+                    charges: None,
+                    spins: None,
+                    magmoms: None,
+                    displacements: None,
+                    spreads: None,
+                },
+                0,
+                n_atoms,
+            );
+            let frame = read_stock_frame(
+                &mut self.lines,
+                &seed,
+                &mut self.scratch,
+                Some(n_atoms),
+                Some(dest),
+                Some((&mut later_ids, &mut later_fixed)),
+            )
+            .map_err(|_| ())?;
+            if frame.n_atoms != n_atoms
+                || frame.sections != SectionFlags::default()
+                || frame.prefix != self.prefix
+                || later_ids[..] != ids[..n_atoms]
+                || later_fixed[..] != fixed[..n3]
+            {
+                return Err(());
+            }
+            frames += 1;
+            match self.lines.next_line(&mut self.scratch)? {
+                None => break,
+                Some(_) => {
+                    if matches!(line_kind(&self.scratch), LineKind::Text) {
+                        seed.clone_from(&self.scratch);
+                    } else if self.lines.rest_is_ascii_whitespace()? {
+                        break;
+                    } else {
+                        return Err(());
+                    }
+                }
+            }
+        }
+        Ok(frames)
+    }
 }
 
 fn coord_label(found: &str, component: usize) -> bool {
@@ -3907,6 +4126,20 @@ mod tests {
             displacements: None,
             spreads: None,
         }
+    }
+
+    #[test]
+    fn line_buffer_keeps_one_chunk() {
+        let text = "0.123456 0.500000 -0.250000 0 17\n".repeat(4 * READ_CHUNK / 33);
+        let mut lines = LineIn::new(text.as_bytes(), Some(text.len() as u64));
+        let mut line = Vec::new();
+        let mut count = 0usize;
+        while lines.next_line(&mut line).expect("line").is_some() {
+            assert_eq!(line, &text.as_bytes()[..32]);
+            assert_eq!(lines.buf.capacity(), READ_CHUNK);
+            count += 1;
+        }
+        assert_eq!(count, 4 * READ_CHUNK / 33);
     }
 
     #[test]

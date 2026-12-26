@@ -1941,10 +1941,10 @@ impl PyConFrame {
             // column was moved into that array, so a store is invisible to
             // a walk of the column. This return is a fresh array: one relaxed
             // load per double, and no slice over the NumPy buffer.
-            if let Some(owned) = &this.xyz_owned {
-                if let Some(array) = coords_from_numpy(py, owned.bind(py), 0, this.n_atoms)? {
-                    return Ok(array);
-                }
+            if let Some(owned) = &this.xyz_owned
+                && let Some(array) = coords_from_numpy(py, owned.bind(py), 0, this.n_atoms)?
+            {
+                return Ok(array);
             }
             if let Some(slab) = &this.slab {
                 let at = this
@@ -3132,10 +3132,10 @@ impl PyConFrame {
     }
 
     fn source_is_stale(&self, py: Python<'_>) -> PyResult<bool> {
-        if let Some(expected) = self.source_coord_hash {
-            if self.coord_fingerprint(py)? != expected {
-                return Ok(true);
-            }
+        if let Some(expected) = self.source_coord_hash
+            && self.coord_fingerprint(py)? != expected
+        {
+            return Ok(true);
         }
         if self.atoms_ready.load(std::sync::atomic::Ordering::Acquire) {
             let list = self.atoms.bind(py);
@@ -3723,11 +3723,11 @@ fn frame_has_force(frame: &ConFrame) -> bool {
 }
 
 fn push_masses(frame: &ConFrame, into: &mut Vec<f64>) {
-    if let Some(slice) = frame.masses.f64_slice() {
-        if slice.len() == frame.atom_data.len() {
-            into.extend_from_slice(slice);
-            return;
-        }
+    if let Some(slice) = frame.masses.f64_slice()
+        && slice.len() == frame.atom_data.len()
+    {
+        into.extend_from_slice(slice);
+        return;
     }
     let mut written = 0usize;
     for (type_idx, &count) in frame.header.natms_per_type.iter().enumerate() {
@@ -5556,7 +5556,8 @@ fn try_paint_small_frame(path: &Path) -> Option<ColumnSlabPack> {
     let n_atoms = counts
         .iter()
         .try_fold(0usize, |acc, count| acc.checked_add(*count))?;
-    if n_atoms == 0 || n_atoms > 12_000 {
+    let rest = bytes.len().saturating_sub(pos);
+    if n_atoms == 0 || n_atoms > rest / crate::parser::MIN_COORD_ROW_BYTES {
         return None;
     }
     let masses_per_type =
@@ -5996,8 +5997,20 @@ fn plain_budget(path: &Path) -> Option<u64> {
     }
 }
 
+// The stock probe leaves its line window in the mimalloc arena, and the
+// last output column then faults one more huge page.
+fn try_direct_coordinate(path: &Path) -> Option<ColumnSlabPack> {
+    let budget = plain_budget(path)?;
+    let file = std::fs::File::open(path).ok()?;
+    let frame = crate::column_read::DirectFrame::open(file, Some(budget))?;
+    paint_direct_columns(frame, "", true).ok()
+}
+
 #[inline(never)]
 fn compressed_slabs(path: &Path, threads: usize, shown: &str) -> Result<ColumnSlabPack, SlabFail> {
+    if let Some(pack) = try_direct_coordinate(path) {
+        return Ok(pack);
+    }
     let budget = plain_budget(path);
     let src = open_slab_reader(path)?;
     match crate::column_read::probe_stock_reader(src, budget) {
@@ -6261,19 +6274,39 @@ fn paint_one_coordinate(
     sections: crate::column_read::SectionFlags,
     budget: Option<u64>,
 ) -> Result<ColumnSlabPack, SlabFail> {
-    let n3 = n_atoms.saturating_mul(3);
-    let mut positions = vec![0.0; n3];
-    let mut fixed = vec![0.0; n3];
-    let mut ids = vec![0u64; n_atoms];
-    let mut masses = Vec::with_capacity(n_atoms);
-    let mut atomic_numbers = Vec::with_capacity(n_atoms);
     let mismatch = || {
         SlabFail::Message(format!(
             "column fill failed for {shown}: stock paint did not match the scan"
         ))
     };
+    let src = open_slab_reader(path)?;
+    let frame = crate::column_read::DirectFrame::open(src, budget).ok_or_else(mismatch)?;
+    if frame.n_atoms() != n_atoms || !coordinate_only(sections) {
+        return Err(mismatch());
+    }
+    paint_direct_columns(frame, shown, false)
+}
+
+fn paint_direct_columns<R: std::io::Read>(
+    frame: crate::column_read::DirectFrame<R>,
+    shown: &str,
+    keep_more: bool,
+) -> Result<ColumnSlabPack, SlabFail> {
+    let fail =
+        |detail: &str| SlabFail::Message(format!("column fill failed for {shown}: {detail}"));
+    let n_atoms = frame.n_atoms();
+    let n3 = n_atoms
+        .checked_mul(3)
+        .ok_or_else(|| fail("stock paint did not match the scan"))?;
+    // Short columns first. mimalloc puts them at the start of the huge
+    // page they fault, and the coordinate columns fit in what remains.
+    let mut atomic_numbers: Vec<u64> = Vec::with_capacity(n_atoms);
+    let mut masses: Vec<f64> = Vec::with_capacity(n_atoms);
+    let mut ids = vec![0u64; n_atoms];
+    let mut positions = vec![0.0; n3];
+    let mut fixed = vec![0.0; n3];
+    let mut rest = None;
     let identity = {
-        let mut src = open_slab_reader(path)?;
         let mut slabs = crate::column_read::Slabs {
             positions: &mut positions,
             velocities: None,
@@ -6285,17 +6318,23 @@ fn paint_one_coordinate(
             displacements: None,
             spreads: None,
         };
-        let identity = crate::column_read::paint_direct_frame(
-            &mut src, n_atoms, sections, &mut slabs, &mut ids, &mut fixed, budget,
-        )
-        .map_err(|_| mismatch())?;
-        drop(src);
-        identity
+        frame
+            .paint(
+                &mut slabs,
+                &mut ids,
+                &mut fixed,
+                keep_more.then_some(&mut rest),
+            )
+            .map_err(|_| fail("stock paint did not match the scan"))?
     };
+    let mut n_frames = 1;
+    if let Some(mut more) = rest {
+        n_frames = more
+            .read_rest(&mut positions, &ids, &fixed)
+            .map_err(|_| fail("stock paint did not match the scan"))?;
+    }
     if identity.header.natms_per_type.len() != identity.header.masses_per_type.len() {
-        return Err(SlabFail::Message(format!(
-            "column fill failed for {shown}: header type counts do not match masses"
-        )));
+        return Err(fail("header type counts do not match masses"));
     }
     for (&count, &mass) in identity
         .header
@@ -6306,31 +6345,24 @@ fn paint_one_coordinate(
         masses.extend(std::iter::repeat_n(mass, count));
     }
     if masses.len() != n_atoms {
-        return Err(SlabFail::Message(format!(
-            "column fill failed for {shown}: masses do not match the atom count"
-        )));
+        return Err(fail("masses do not match the atom count"));
     }
     let mut written = 0usize;
     for &(index, count) in &identity.runs {
-        let symbol = identity.symbols.get(index as usize).ok_or_else(|| {
-            SlabFail::Message(format!(
-                "column fill failed for {shown}: symbol index is out of range"
-            ))
-        })?;
+        let symbol = identity
+            .symbols
+            .get(index as usize)
+            .ok_or_else(|| fail("symbol index is out of range"))?;
         let number = crate::helpers::symbol_to_atomic_number(symbol.as_ref());
         let end = written.saturating_add(count);
         if end > n_atoms {
-            return Err(SlabFail::Message(format!(
-                "column fill failed for {shown}: symbol runs exceed the atom count"
-            )));
+            return Err(fail("symbol runs exceed the atom count"));
         }
         atomic_numbers.extend(std::iter::repeat_n(number, count));
         written = end;
     }
     if written != n_atoms {
-        return Err(SlabFail::Message(format!(
-            "column fill failed for {shown}: symbol runs do not match the atom count"
-        )));
+        return Err(fail("symbol runs do not match the atom count"));
     }
     let mut cell = Vec::with_capacity(6);
     cell.extend_from_slice(&identity.header.boxl);
@@ -6340,8 +6372,8 @@ fn paint_one_coordinate(
         .iter()
         .map(|symbol| symbol.as_ref().to_string())
         .collect();
-    Ok(ColumnSlabPack {
-        n_frames: 1,
+    let pack = ColumnSlabPack {
+        n_frames,
         n_atoms,
         positions,
         velocities: None,
@@ -6361,7 +6393,29 @@ fn paint_one_coordinate(
         symbol_index: Vec::new(),
         symbols_shared: true,
         runs: identity.runs,
+    };
+    Ok(if n_frames > 1 {
+        repeat_identity(pack, n_frames)
+    } else {
+        pack
     })
+}
+
+#[inline(never)]
+#[cold]
+fn repeat_identity(mut pack: ColumnSlabPack, n_frames: usize) -> ColumnSlabPack {
+    pack.n_frames = n_frames;
+    pack.masses = pack.masses.repeat(n_frames);
+    pack.ids = pack.ids.repeat(n_frames);
+    pack.fixed = pack.fixed.repeat(n_frames);
+    pack.cell = pack.cell.repeat(n_frames);
+    pack.atomic_numbers = pack.atomic_numbers.repeat(n_frames);
+    pack.symbol_index = Vec::with_capacity(pack.n_atoms);
+    for &(index, count) in &pack.runs {
+        pack.symbol_index.extend(std::iter::repeat_n(index, count));
+    }
+    pack.runs = Vec::new();
+    pack
 }
 
 type SectionColumns = (
@@ -7282,13 +7336,13 @@ fn write_stamped_frame<W: std::io::Write>(
     let mut stamped = frame.clone();
     // `write_frame_binding` is handed the clone, so a slab borrow keyed by
     // the original address has to be copied onto that clone first. One frame.
-    if stamped.positions.nrows() == 0 {
-        if let Some(slice) = crate::writer::borrowed_coord_slice(frame) {
-            let n = frame.atom_data.len();
-            if slice.len() == n.saturating_mul(3) {
-                stamped.positions =
-                    crate::storage_dtype::FloatArray2::from_f64_row_major(n, 3, slice.to_vec());
-            }
+    if stamped.positions.nrows() == 0
+        && let Some(slice) = crate::writer::borrowed_coord_slice(frame)
+    {
+        let n = frame.atom_data.len();
+        if slice.len() == n.saturating_mul(3) {
+            stamped.positions =
+                crate::storage_dtype::FloatArray2::from_f64_row_major(n, 3, slice.to_vec());
         }
     }
     writer.write_frame_binding(&mut stamped)
@@ -8962,22 +9016,22 @@ fn ase_from_pyconframe(py: Python<'_>, frame: &PyConFrame) -> PyResult<Py<PyAny>
             .as_ref()
             .is_some_and(|inner| inner.has_velocities())
     };
-    if has_velocities && frame.spec_version < 4 {
-        if let Some(unit) = metadata
+    if has_velocities
+        && frame.spec_version < 4
+        && let Some(unit) = metadata
             .get(meta::UNITS)
             .and_then(|units| units.get("time"))
             .and_then(Value::as_str)
             .filter(|unit| !unit.is_empty())
-        {
-            // CON-units.9: the label is not applied. A unit that is not a
-            // time is ignored and does not warn. The natural spelling is the
-            // unit the numbers were already read in.
-            let warns = !crate::units::is_natural_time_spelling(unit)
-                && crate::units::validate_unit_for_quantity("time", unit).is_ok();
-            if warns {
-                py.import("warnings")?
-                    .call_method1("warn", (format!("units.time {unit} is not applied"),))?;
-            }
+    {
+        // CON-units.9: the label is not applied. A unit that is not a
+        // time is ignored and does not warn. The natural spelling is the
+        // unit the numbers were already read in.
+        let warns = !crate::units::is_natural_time_spelling(unit)
+            && crate::units::validate_unit_for_quantity("time", unit).is_ok();
+        if warns {
+            py.import("warnings")?
+                .call_method1("warn", (format!("units.time {unit} is not applied"),))?;
         }
     }
     let length_scale = scale("length", "angstrom")?;
