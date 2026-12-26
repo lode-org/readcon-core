@@ -7,6 +7,7 @@ on:
     branches:
       - 'feat/release-*'
   pull_request:
+    types: [opened, synchronize, reopened, closed]
     paths:
       - 'src/**'
       - 'build.rs'
@@ -19,10 +20,16 @@ on:
       - '.github/workflows/python_wheels.yml'
   workflow_dispatch:
 
+# A new push to a pull request cancels its older run, and so does closing or
+# merging it: that run joins the group and starts no job. The group takes the
+# number, because github.ref names the target branch after a merge.
+# A feat/release-* push must finish the wheels it started. A newer commit waits.
 concurrency:
-  # A feat/release-* push must finish the wheels it started. A newer
-  # commit waits. Pull requests still replace the run in progress.
-  group: python-wheels-${{ github.ref }}
+  group: >-
+    python-wheels-${{
+    github.event_name == 'pull_request' &&
+    format('refs/pull/{0}/merge', github.event.pull_request.number)
+    || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -39,6 +46,7 @@ jobs:
   # same extension module `readcon`). Matrix is the usual dual-distribution pattern.
   sdist:
     name: Build sdist (${{ matrix.variant }})
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -81,6 +89,7 @@ jobs:
 
   wheels:
     name: Wheel ${{ matrix.variant }} (${{ matrix.os }}, ${{ matrix.target }})
+    if: github.event.action != 'closed'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -274,7 +283,7 @@ jobs:
   github-release:
     name: Attach wheels to GitHub Release
     needs: [sdist, wheels]
-    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs.sdist.result == 'success' }}
+    if: ${{ github.event.action != 'closed' && always() && startsWith(github.ref, 'refs/tags/v') && needs.sdist.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -297,7 +306,7 @@ jobs:
     name: Publish to PyPI
     needs: [sdist, wheels]
     runs-on: ubuntu-latest
-    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs.sdist.result == 'success' }}
+    if: ${{ github.event.action != 'closed' && always() && startsWith(github.ref, 'refs/tags/v') && needs.sdist.result == 'success' }}
     environment:
       name: pypi
       url: https://pypi.org/p/readcon
