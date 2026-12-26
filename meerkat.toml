@@ -1,0 +1,25 @@
+schema_version = 1
+
+[project]
+name = "readcon-core"
+slug = "readcon-core"
+docs_url = "https://lode-org.github.io/readcon-core/"
+repo = "lode-org/readcon-core"
+
+[registries]
+crates = ["readcon-core"]
+pypi = ["readcon"]
+
+[scholarly]
+zenodo_records = [
+  { record_id = "18753567", label = "Zenodo Concept Archive", note = "all versions" },
+]
+
+[antics]
+mode = "share"
+site_token = "9680f71a548d4bb7a2455e1c73ca8849"
+share_token = "84312441-d2cd-4aca-ba8f-54b2bdb00f32"
+domain = "lode-org.github.io/readcon-core"
+dashboard_url = "https://antics.turtletech.us/share/84312441-d2cd-4aca-ba8f-54b2bdb00f32"
+period = "30d"
+embed = false

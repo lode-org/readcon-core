@@ -32,7 +32,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: clib-tarball-${{ github.ref }}
@@ -48,6 +48,8 @@ jobs:
   clib-tarball:
     name: clib ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
