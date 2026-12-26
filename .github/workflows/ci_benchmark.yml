@@ -4,6 +4,7 @@ concurrency:
   cancel-in-progress: true
 on:
   pull_request:
+    types: [opened, synchronize, reopened, closed]
     branches: [main]
     paths:
       - "src/**"
@@ -26,6 +27,7 @@ jobs:
   # One job builds and measures base and head on the same runner.
   # Snakemake only launches asv. Timings are asv. Memory is asv_bench_memray.
   asv-benchmark:
+    if: github.event.action != 'closed'
     runs-on: ubuntu-22.04
     timeout-minutes: 240
     steps:

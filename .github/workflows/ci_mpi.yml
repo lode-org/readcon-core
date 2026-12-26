@@ -11,6 +11,7 @@ on:
       - develop
       - "bench/**"
   pull_request:
+    types: [opened, synchronize, reopened, closed]
     branches: [main, develop]
   workflow_dispatch:
 
@@ -18,6 +19,7 @@ permissions:
   contents: read
 
 # A new push to a pull request or a branch stops the run of its older commit.
+# Closing or merging a pull request stops its run too, and starts no job.
 # Every run on develop, main, release/* or a tag has a group of its own, so
 # none of those is stopped or dropped.
 concurrency:
@@ -35,6 +37,7 @@ concurrency:
 jobs:
   mpi:
     name: ${{ matrix.mpi }}
+    if: github.event.action != 'closed'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false

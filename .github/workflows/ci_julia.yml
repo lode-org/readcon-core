@@ -22,6 +22,7 @@ on:
       - 'resources/conformance/**'
       - '.github/workflows/ci_julia.yml'
   pull_request:
+    types: [opened, synchronize, reopened, closed]
     branches: [develop, main]
     paths:
       - 'julia/**'
@@ -41,6 +42,7 @@ permissions:
   contents: read
 
 # A new push to a pull request or a branch stops the run of its older commit.
+# Closing or merging a pull request stops its run too, and starts no job.
 # Every run on develop, main, release/* or a tag has a group of its own, so
 # none of those is stopped or dropped.
 concurrency:
@@ -57,6 +59,7 @@ concurrency:
 
 jobs:
   test:
+    if: github.event.action != 'closed'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

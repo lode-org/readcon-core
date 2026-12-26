@@ -10,6 +10,7 @@ on:
       - develop
       - "bench/**"
   pull_request:
+    types: [opened, synchronize, reopened, closed]
     branches: [main, develop]
   workflow_dispatch:
 
@@ -17,6 +18,7 @@ permissions:
   contents: read
 
 # A new push to a pull request or a branch stops the run of its older commit.
+# Closing or merging a pull request stops its run too, and starts no job.
 # Every run on develop, main, release/* or a tag has a group of its own, so
 # none of those is stopped or dropped.
 concurrency:
@@ -33,6 +35,7 @@ concurrency:
 
 jobs:
   matrix:
+    if: github.event.action != 'closed'
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
@@ -97,6 +100,7 @@ jobs:
   # the toolchain file is what makes project() link.
   clang-cxx-chemfiles:
     name: chemfiles link (clang as c++)
+    if: github.event.action != 'closed'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -117,6 +121,7 @@ jobs:
   # linker; the job also builds with CC=gcc and CC=clang.
   meson-ccache:
     name: meson cargo link (ccache, gcc, clang)
+    if: github.event.action != 'closed'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -134,6 +139,7 @@ jobs:
   # The host file must not apply, and the target CC/CXX must.
   cross-cmake-compilers:
     name: cross cmake uses the target compilers
+    if: github.event.action != 'closed'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

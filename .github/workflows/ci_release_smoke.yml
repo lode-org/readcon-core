@@ -12,6 +12,7 @@ on:
     tags:
       - "v*"
   pull_request:
+    types: [opened, synchronize, reopened, closed]
   workflow_dispatch:
     inputs:
       tag:
@@ -22,10 +23,18 @@ on:
 # A smoke is for one release tag. workflow_dispatch names that tag, and a
 # v* push uses the tag name, so both share release-smoke-vX.Y.Z. A push of
 # feat/release-0.23.0 is release-smoke-feat/release-0.23.0 and cannot cancel
-# the tag run. Only a new push to a pull request cancels a run that is already
-# going, and its group (release-smoke-N/merge) holds that pull request alone.
+# the tag run. Only a new push to a pull request, or closing or merging it, cancels
+# a run that is already going. Its group (release-smoke-N/merge) takes the number,
+# because github.ref_name names the target branch after a merge. A run on main
+# has a group of its own.
 concurrency:
-  group: release-smoke-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  group: >-
+    release-smoke-${{
+    github.event_name == 'pull_request' &&
+    format('{0}/merge', github.event.pull_request.number)
+    || github.event_name == 'workflow_dispatch' && inputs.tag
+    || github.ref_name != 'main' && github.ref_name
+    || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -33,6 +42,7 @@ permissions:
 
 jobs:
   published-assets:
+    if: github.event.action != 'closed'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -76,6 +86,7 @@ jobs:
           python3 scripts/check_release_smoke.py "${args[@]}"
 
   install-docs:
+    if: github.event.action != 'closed'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
