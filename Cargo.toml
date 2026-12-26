@@ -82,12 +82,9 @@ rpc = [
   "dep:tokio-util",
   "dep:futures",
 ]
-# NB: dlpk/pyo3 is intentionally NOT activated -- dlpk v0.1.5 pins
-# pyo3 = "0.26" but readcon-core's python.rs is on pyo3 0.28, and
-# pyo3-ffi is `links = "python"` so the two cannot coexist in the
-# graph. v0.11 builds its own __dlpack__ PyCapsule wrapper using
-# dlpk's sys::DLManagedTensorVersioned types directly. Once dlpk
-# bumps to pyo3 0.28 (upstream), flip this to `dlpk/pyo3`.
+# `dlpk/pyo3` stays off: dlpk 0.1 needs pyo3 0.26, python.rs needs pyo3 0.29,
+# and only one crate in a graph may link to `python`. The `__dlpack__` capsule
+# is built here from dlpk's `sys::DLManagedTensorVersioned` types.
 # Python wheels enable Rayon multi-frame parse (see iterators::read_all_frames).
 # Build mimalloc's C objects with local-dynamic TLS when mimalloc is selected.
 # This compatibility feature does not pull mimalloc into a library build.
@@ -186,8 +183,8 @@ tokio = { version = "1", features = [
 ], optional = true }
 tokio-util = { version = "0.7", features = ["compat"], optional = true }
 futures = { version = "0.3", optional = true }
-pyo3 = { version = "0.28", features = ["extension-module"], optional = true }
-numpy = { version = "0.28", optional = true }
+pyo3 = { version = "0.29", features = ["extension-module"], optional = true }
+numpy = { version = "0.29", optional = true }
 metatensor = { version = "0.3.0-rc2", optional = true }
 zstd = { version = "0.13", optional = true }
 chemfiles = { version = "0.10", optional = true }
@@ -217,7 +214,6 @@ flate2 = { version = "1", default-features = false, features = [
 [dev-dependencies]
 pest = "2.8"
 pest_derive = "2.8"
-cog = "0.1.0"
 criterion = { version = "0.6.0", features = ["html_reports"] }
 jsonschema = { version = "0.46.9", default-features = false }
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
@@ -352,7 +348,7 @@ cc = { version = "1", optional = true }
 capnpc = { version = "0.20", optional = true }
 metatensor-sys = { version = "0.2.0-rc4", optional = true }
 # `use_pyo3_cfgs` exists only with `resolve-config`. Default features are empty.
-pyo3-build-config = { version = "0.28", optional = true, features = [
+pyo3-build-config = { version = "0.29", optional = true, features = [
   "resolve-config",
 ] }
 
