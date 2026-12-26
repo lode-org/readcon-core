@@ -345,6 +345,16 @@ class ZeroPeak(unittest.TestCase):
         band = self._noise(peaks)
         self.assertEqual((band["lower"], band["upper"]), (1.0, 1.0))
 
+    def test_drops_to_zero_in_the_noise_keep_no_change_inside_the_band(self) -> None:
+        # Four of the six odd rounds see a page, no even round does. The odd
+        # median is positive, and the median of all twelve rounds is 0.
+        peaks = [65536.0, 0.0] * 4 + [0.0] * 4
+        band = self._noise(peaks)
+        self.assertEqual(band["upper"], 1.0)
+        self.assertEqual(self._row(0.0, 0.0, band)["mark"], " ")
+        grown = self._row(0.0, 65536.0, band)
+        self.assertEqual(grown["mark"], "+")
+
     def test_unstable_zero_has_no_band(self) -> None:
         peaks = [0.0, 65536.0] * pr_bench.MEM_SAMPLES_PER_SIDE
         with self.assertRaisesRegex(SystemExit, "grew from 0 to 65536 bytes"):

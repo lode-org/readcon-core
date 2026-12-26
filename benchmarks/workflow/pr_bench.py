@@ -782,11 +782,14 @@ def _collect_memory(
         # One granule on the base peak is the smallest change memray can
         # charge. A one-byte request is one granule or less. Timing does
         # not use this width. The granule is not a timing threshold.
-        # A zero peak has no such ratio. peak_ratio applies the granule there.
+        # A zero peak has no such ratio. peak_ratio applies the granule there,
+        # and the band only has to contain 1, the ratio of no change.
         if peak > 0:
             granule_lower, granule_upper = memory_granule_bounds(peak, granule)
-            info["upper"] = max(info["upper"], granule_upper)
-            info["lower"] = min(info["lower"], granule_lower)
+        else:
+            granule_lower = granule_upper = 1.0
+        info["upper"] = max(info["upper"], granule_upper)
+        info["lower"] = min(info["lower"], granule_lower)
         info["allocator_granule"] = granule
         info["peak_median"] = peak
         info["kind"] = "memory"
