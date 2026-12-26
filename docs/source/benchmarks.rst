@@ -117,6 +117,9 @@ benchmarks.
    is one granule or less, so it stays inside the band. One extra frame,
    hundreds of bytes, is many granules and falls outside it. Timing does
    not use the granule.
+   A peak of 0 is a valid result. 0 against 0 is no change. Growth from 0 by
+   more than one granule is a significant slowdown, with the ratio
+   ``Infinity``, and less is no change. A drop to 0 is a significant speedup.
 
 3. Wall time for base vs head is six rounds and six repeats (36 samples
    a side) in the same virtualenv. Each round is one ``asv run`` of base and
@@ -158,6 +161,15 @@ Suite (calls shipped ``readcon`` only):
 Timing and memory are separate classes (``Time*`` and ``Ray*``) so ``number = 1``
 stays on ``ray_*`` only. Each ``time_*`` method has a matching ``ray_*`` method.
 That peak is memray (``asv_bench_memray``), not asv's ``peakmem_`` / ``mem_``.
+
+The memray peak is not the full memory use of a read. The wheel uses mimalloc
+for the Rust side, and memray misses most of what mimalloc serves. It sees
+memory maps, and the allocations of Python, NumPy and C code outside mimalloc.
+For ``ray_read_con_path`` with 200 tiny frames the peak is the map of the input
+file, 99800 bytes. Smaller files are not mapped, so the peak for 50 and 100
+frames is 0. ``ray_read_con_string`` reports the same 888 bytes for all three
+frame counts. A ``ray_*`` row can show that a visible allocation grew. It cannot
+show that the Rust side did not.
 
 Local (same entry point as the PR job):
 

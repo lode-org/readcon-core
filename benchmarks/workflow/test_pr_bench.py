@@ -7,6 +7,7 @@ text can fall below an eight-decimal threshold; the lossless form must not.
 from __future__ import annotations
 
 import importlib.util
+import json
 import math
 import unittest
 from pathlib import Path
@@ -274,6 +275,85 @@ class MemoryGranule(unittest.TestCase):
         )
         self.assertEqual(grown["mark"], "+")
         self.assertEqual(pr_bench.regression_exit_code([grown]), 1)
+
+
+class ZeroPeak(unittest.TestCase):
+    """memray sees no allocation in a small read that mimalloc serves."""
+
+    LABEL = "bench.RayRead.ray_read(100)"
+
+    def _noise(self, peaks: list[float]) -> dict:
+        """The noise band from repetitions of these twelve peaks."""
+        with bench.bench_scratch("pr-bench-test") as scratch:
+            groups: dict[str, list[tuple[int, Path]]] = {}
+            for rep in range(pr_bench.AA_RUNS):
+                for rnd, peak in enumerate(peaks, start=1):
+                    path = Path(scratch) / f"memory-{rep:02d}-{rnd:02d}.json"
+                    path.write_text(
+                        json.dumps(
+                            {
+                                "result_columns": ["result", "params"],
+                                "results": {
+                                    "bench.RayRead.ray_read": [[peak], [["100"]]]
+                                },
+                            }
+                        )
+                    )
+                    groups.setdefault(f"{rep:02d}", []).append((rnd, path))
+            found: dict[str, dict] = {}
+            pr_bench._collect_memory(found, groups)
+        return found[self.LABEL]
+
+    def _row(self, before: float, after: float, band: dict | None = None) -> dict:
+        n = pr_bench.MEM_SAMPLES_PER_SIDE
+        if band is None:
+            band = self._noise([before] * pr_bench.MEM_AA_ROUNDS)
+        return pr_bench._judge(self.LABEL, "memory", [before] * n, [after] * n, band)
+
+    def test_zero_on_both_sides_is_no_change(self) -> None:
+        band = self._noise([0.0] * pr_bench.MEM_AA_ROUNDS)
+        self.assertEqual((band["lower"], band["upper"]), (1.0, 1.0))
+        row = self._row(0.0, 0.0, band)
+        self.assertEqual((row["mark"], row["ratio"]), (" ", "~1"))
+        self.assertEqual(pr_bench.regression_exit_code([row]), 0)
+
+    def test_growth_from_zero_is_judged_by_one_granule(self) -> None:
+        granule = pr_bench.allocator_granule()
+        inside = self._row(0.0, granule)
+        self.assertEqual(inside["mark"], " ")
+        self.assertEqual(pr_bench.regression_exit_code([inside]), 0)
+        grown = self._row(0.0, granule + 1)
+        self.assertEqual(grown["mark"], "+")
+        self.assertEqual(pr_bench.regression_exit_code([grown]), 1)
+
+    def test_growth_from_zero_reaches_the_comment(self) -> None:
+        grown = self._row(0.0, 65536.0)
+        parsed = pr_bench.perch_rows(pr_bench.render_table([grown]))
+        self.assertEqual(parsed[0]["mark"], "+")
+        # JavaScript parseFloat("inf") is NaN, and NaN drafts nothing.
+        self.assertEqual(parsed[0]["ratio"], "Infinity")
+        noise = _kind_noise(1.15, 1.0)
+        self.assertTrue(pr_bench.commenter_should_draft([grown], noise))
+
+    def test_drop_to_zero_is_a_speedup(self) -> None:
+        row = self._row(99800.0, 0.0)
+        self.assertEqual((row["mark"], row["ratio"]), ("-", "0"))
+        self.assertEqual(pr_bench.regression_exit_code([row]), 0)
+
+    def test_one_page_in_one_round_does_not_move_the_band(self) -> None:
+        peaks = [0.0] * (pr_bench.MEM_AA_ROUNDS - 1) + [65536.0]
+        band = self._noise(peaks)
+        self.assertEqual((band["lower"], band["upper"]), (1.0, 1.0))
+
+    def test_unstable_zero_has_no_band(self) -> None:
+        peaks = [0.0, 65536.0] * pr_bench.MEM_SAMPLES_PER_SIDE
+        with self.assertRaisesRegex(SystemExit, "grew from 0 to 65536 bytes"):
+            self._noise(peaks)
+
+    def test_zero_time_is_still_refused(self) -> None:
+        zeros = [0.0] * pr_bench.TIME_SAMPLES_PER_SIDE
+        with self.assertRaisesRegex(SystemExit, "non-positive median"):
+            pr_bench._ratio_row("bench.time_zero", "time", zeros, zeros)
 
 
 class CommenterThreshold(unittest.TestCase):

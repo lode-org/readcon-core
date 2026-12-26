@@ -36,7 +36,8 @@ jobs:
           pr-sha: ${{ github.event.workflow_run.head_sha }}
           # Every row upper is at least 1. A timing upper is exp(t*scale)
           # with scale >= 0. A memory upper is at least 1 + granule/peak,
-          # and the granule is at least 1 byte. A slowed ratio is above its
+          # and the granule is at least 1 byte. On a peak of 0 the upper is
+          # 1, and growth has the ratio Infinity. A slowed ratio is above its
           # own upper, so it is above 1, and this constant still drafts it.
           regression-threshold: '1'
           auto-draft-on-regression: 'true'
