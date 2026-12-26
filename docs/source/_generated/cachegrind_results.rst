@@ -8,43 +8,43 @@
      - I refs
      - Notes
    * - ``parse_multi_2x4``
-     - 7,186,101
+     - 6,801,327
      - 2-frame multi CON (50×)
    * - ``forward_multi_2x4``
-     - 5,643,736
+     - 5,314,785
      - forward() skip (50×)
    * - ``convel_multi``
-     - 8,827,442
+     - 8,153,843
      - coords + velocities (50×)
    * - ``parse_100_frames``
-     - 26,508,193
+     - 25,175,822
      - 100× tiny_cuh2 (10×)
    * - ``forward_100_frames``
-     - 9,575,554
+     - 9,331,988
      - skip 100 frames (10×)
    * - ``parse_cuh2_218``
-     - 10,903,789
+     - 10,094,450
      - 218-atom frame (20×)
    * - ``float_fast_float2``
-     - 33,105,863
+     - 32,809,021
      - 5-col fast-float2 (10k)
    * - ``float_std_parse``
-     - 31,246,958
+     - 31,900,020
      - 5-col str::parse (10k)
    * - ``write_100_frames``
-     - 20,981,792
+     - 17,738,225
      - buffer writer (10×)
    * - ``chemfiles_xyz_path``
-     - 7,645,215
+     - 7,239,028
      - XYZ path → ConFrame (50×)
    * - ``chemfiles_xyz_memory``
-     - 7,437,505
+     - 7,027,328
      - XYZ memory → ConFrame (50×)
    * - ``chemfiles_select_name_O``
-     - 6,469,327
+     - 6,119,611
      - selection ``name O`` (50×)
 
-Generated **2026-12-23T21:18:44Z** from commit ``e71b41b``
+Generated **2026-12-26T09:49:54Z** from commit ``b427319``
 (Cargo features: ``chemfiles-from-sources,benchmark``). Metric: Valgrind Cachegrind **I refs**.
 Lower is better for the same scenario. Comparable across commits on the same CI image/Valgrind.
 
