@@ -197,7 +197,8 @@ Two-workflow pattern for safe PR comments:
    The timing upper bound is the wider of the two. The timing lower bound
    uses the reciprocal when it is smaller. The false-slowdown budget is 0.01,
    split across the timing rows in this comparison. Memory keeps the within-run
-   bound, widened by one allocator granule over the median base peak.
+   bound, widened by one allocator granule over the median base peak. Growth
+   from a peak of 0 is a slowdown when it is more than one granule.
    Base vs head wall time is =asv continuous --interleave-rounds=
    (no =--quick=). Memory peaks are =ray_*= benchmarks
    (=asv_bench_memray=). Tool versions are pinned in

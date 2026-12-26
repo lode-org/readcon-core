@@ -64,6 +64,9 @@ jobs:
           uv pip install --python .venv/bin/python -r benchmarks/workflow/requirements.txt
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
+      - name: Test the noise band and the comparison
+        run: .venv/bin/python -m unittest benchmarks/workflow/test_pr_bench.py
+
       - name: Run ASV via Snakemake
         run: |
           snakemake -s benchmarks/workflow/Snakefile --cores 1 \
