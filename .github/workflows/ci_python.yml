@@ -187,6 +187,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # pyo3-ffi 0.29 refuses a free-threaded interpreter below 3.14.
         include:
           # PyO3 0.29 supports the free-threaded build from Python 3.14 on.
           - python-version: "3.14t"
