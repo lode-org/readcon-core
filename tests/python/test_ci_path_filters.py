@@ -252,6 +252,15 @@ def test_cxx_dist_jobs_install_rust_1_88_before_check_cxx_dist():
     assert {"ci_cxx.yml:cxx-dist", "build_test.yml:btest_rust"} <= set(checked)
 
 
+def test_a_failed_wheel_job_keeps_its_wheels_and_stops_the_publish():
+    text = (ROOT / ".github/workflows/python_wheels.yml").read_text(encoding="utf-8")
+    wheels, _, publish = text.partition("\n  publish:\n")
+    upload = wheels.partition("name: wheels-${{ matrix.variant }}")[0]
+    assert upload.rstrip().endswith("if: ${{ !cancelled() }}\n        with:")
+    assert "needs: [sdist, wheels]" in publish
+    assert "    if: startsWith(github.ref, 'refs/tags/v')\n" in publish
+
+
 def test_release_branch_pushes_build_wheels_before_the_tag():
     text = (ROOT / ".github/workflows/python_wheels.yml").read_text(encoding="utf-8")
     push, _, rest = text.partition("\n  pull_request:")
