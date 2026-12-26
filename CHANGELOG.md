@@ -7,6 +7,13 @@ All notable changes to this project will be documented in this file. See [conven
 
 ## v0.27.4 - 2026-12-25
 
+### Deprecations and Removals
+
+- There are no wheels for free-threaded Python 3.13 any more, because PyO3 0.29
+  supports the free-threaded build only from Python 3.14 on. A source build
+  stops there too. The wheels for free-threaded Python 3.14 and for Python 3.13
+  with the global interpreter lock stay.
+
 ### Features
 
 - Python `write_coords` takes an optional `metadata` list with one line-2 dict
