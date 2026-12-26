@@ -409,6 +409,11 @@ configured (see *Initial PyPI setup* below). Transient crates.io network
 errors are mitigated with =CARGO_HTTP_MULTIPLEXING=false= and a one-shot
 maturin retry; tag runs are not cancelled mid-flight by concurrency.
 
+The Linux wheels include free-threaded Python 3.14.
+Free-threaded Python 3.13 gets no wheel, because PyO3 0.29 supports the free-threaded build only from Python 3.14 on.
+A wheel job that fails keeps the wheels it has finished.
+The PyPI upload runs only when the sdist and every wheel job have passed.
+
 ** Version files
 
 The package version is the single line in =VERSION= at the repository root.
