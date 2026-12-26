@@ -5381,11 +5381,17 @@ fn column_slab_threads() -> usize {
     crate::column_read::column_slab_threads()
 }
 
-/// Largest text this path parses itself.
+/// Largest compressed payload (or decoded size) this path decodes itself.
 ///
-/// A 10_000-atom coordinate frame is about 400 KiB. A 40_000-atom frame
-/// is about 1.6 MiB and stays on the streaming fill.
+/// A 10_000-atom coordinate frame is about 400 KiB.
 const SMALL_COORD_LIMIT: u64 = 700 * 1024;
+
+/// Largest plain single-frame coordinate file this path parses itself.
+///
+/// Single-frame coordinate files up to 100_000 atoms (~3.6 MiB) stay on
+/// the row parser so the column scanner's code pages and line-window
+/// allocator bins are not faulted.
+const SMALL_PLAIN_LIMIT: u64 = 4 * 1024 * 1024;
 
 #[inline(always)]
 fn next_small_line<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a str> {
@@ -5462,6 +5468,29 @@ impl SmallSource {
             Self::Exact(map) => map,
         }
     }
+
+    fn release_before(&self, released: usize, pos: usize) -> usize {
+        let Self::Owned(crate::compression::ByteSource::Map(map)) = self else {
+            return pos;
+        };
+        const BLOCK: usize = 64 * 1024;
+        let start = released & !(BLOCK - 1);
+        let end = pos.min(map.len()) & !(BLOCK - 1);
+        if end <= start {
+            return released;
+        }
+        // SAFETY: `start..end` lies inside the shared read-only file map,
+        // so dropped pages read back from the file. Miri has no
+        // `MADV_DONTNEED`; skipping the hint leaves the bytes in place.
+        #[cfg(all(unix, not(miri)))]
+        unsafe {
+            let _ =
+                map.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, start, end - start);
+        }
+        #[cfg(not(all(unix, not(miri))))]
+        let _ = (map, start, end);
+        end
+    }
 }
 
 fn gzip_into_slice(src: &[u8], dst: &mut [u8]) -> bool {
@@ -5471,62 +5500,119 @@ fn gzip_into_slice(src: &[u8], dst: &mut [u8]) -> bool {
     }
     let mut extra = [0u8; 1];
     matches!(std::io::Read::read(&mut decoder, &mut extra), Ok(0))
+        && decoder.get_ref().position() as usize == src.len()
 }
 
-fn load_small_source(path: &Path) -> Option<SmallSource> {
+fn load_small_source(path: &Path) -> Option<(SmallSource, bool)> {
     let mut file = std::fs::File::open(path).ok()?;
-    let mut magic = [0u8; 2];
-    let n = std::io::Read::read(&mut file, &mut magic).ok()?;
-    if n == 2 && magic == [0x1f, 0x8b] {
-        let len = file.metadata().ok()?.len();
-        if (8..=SMALL_COORD_LIMIT).contains(&len) {
-            std::io::Seek::seek(&mut file, std::io::SeekFrom::End(-4)).ok()?;
-            let mut tail = [0u8; 4];
-            std::io::Read::read_exact(&mut file, &mut tail).ok()?;
-            let hint = u32::from_le_bytes(tail) as usize;
-            // A compressed file can be under the limit while the body is
-            // not. Decoding that body here would keep it on the high-water
-            // mark after the scanner reads it again.
-            if (hint as u64) > SMALL_COORD_LIMIT {
-                return None;
-            }
-            if hint > 16 * 1024 {
-                // SAFETY: `file` is the open path. The map is dropped
-                // before this function returns.
-                let compressed = unsafe { memmap2::Mmap::map(&file).ok()? };
-                let mut decoded = memmap2::MmapMut::map_anon(hint).ok()?;
-                if gzip_into_slice(&compressed, &mut decoded) {
-                    return Some(SmallSource::Exact(decoded));
-                }
-                return None;
-            }
-        }
+    let meta = file.metadata().ok()?;
+    let len = meta.len();
+    if !meta.is_file() || len == 0 || len > SMALL_PLAIN_LIMIT {
+        return None;
     }
-    let source =
-        crate::compression::with_serial_decode(|| crate::compression::read_bytes_owned(path))
-            .ok()?;
-    Some(SmallSource::Owned(source))
+    let mut magic = [0u8; 4];
+    let mut n = 0usize;
+    while n < magic.len() {
+        let got = std::io::Read::read(&mut file, &mut magic[n..]).ok()?;
+        if got == 0 {
+            break;
+        }
+        n += got;
+    }
+    if n >= 2 && magic[..2] == [0x1f, 0x8b] {
+        if !(8..=SMALL_COORD_LIMIT).contains(&len) {
+            return None;
+        }
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::End(-4)).ok()?;
+        let mut tail = [0u8; 4];
+        std::io::Read::read_exact(&mut file, &mut tail).ok()?;
+        let hint = u32::from_le_bytes(tail) as usize;
+        // A compressed file can be under the limit while the body is
+        // not. Decoding that body here would keep it on the high-water
+        // mark after the scanner reads it again.
+        if hint == 0 || (hint as u64) > SMALL_COORD_LIMIT {
+            return None;
+        }
+        if hint > 16 * 1024 {
+            // SAFETY: `file` is the open path. The map is dropped
+            // before this function returns.
+            let compressed = unsafe { memmap2::Mmap::map(&file).ok()? };
+            let mut decoded = memmap2::MmapMut::map_anon(hint).ok()?;
+            if gzip_into_slice(&compressed, &mut decoded) {
+                return Some((SmallSource::Exact(decoded), true));
+            }
+            return None;
+        }
+        let mut decoded = vec![0u8; hint];
+        let ok = if len <= 16 * 1024 {
+            std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0)).ok()?;
+            let mut compressed = vec![0u8; len as usize];
+            std::io::Read::read_exact(&mut file, &mut compressed).ok()?;
+            gzip_into_slice(&compressed, &mut decoded)
+        } else {
+            // SAFETY: `file` is the open path. The map is dropped
+            // before this function returns.
+            let compressed = unsafe { memmap2::Mmap::map(&file).ok()? };
+            gzip_into_slice(&compressed, &mut decoded)
+        };
+        return ok.then_some((
+            SmallSource::Owned(crate::compression::ByteSource::Buf(decoded)),
+            true,
+        ));
+    }
+    if n == 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
+        if len > SMALL_COORD_LIMIT {
+            return None;
+        }
+        drop(file);
+        let source =
+            crate::compression::with_serial_decode(|| crate::compression::read_bytes_owned(path))
+                .ok()?;
+        return Some((SmallSource::Owned(source), true));
+    }
+    if len >= crate::compression::MMAP_THRESHOLD {
+        // SAFETY: `file` is an open regular file at least `MMAP_THRESHOLD`
+        // bytes long, matching `compression::read_bytes_owned`.
+        let map = unsafe { memmap2::Mmap::map(&file).ok()? };
+        return Some((
+            SmallSource::Owned(crate::compression::ByteSource::Map(map)),
+            false,
+        ));
+    }
+    let mut buf = Vec::with_capacity(len as usize);
+    buf.extend_from_slice(&magic[..n]);
+    std::io::Read::read_to_end(&mut file, &mut buf).ok()?;
+    Some((
+        SmallSource::Owned(crate::compression::ByteSource::Buf(buf)),
+        false,
+    ))
 }
 
 /// One stock v2 coordinate frame, parsed with the frame reader's row parser.
 ///
 /// The column scanner lives in pages `read_con` does not touch. Entering
-/// it faults those pages, and a frame of a few thousand atoms then sits
-/// above `read_con`. This path calls the same row and header parsers
-/// `read_con` already runs. Anything that is not one coordinate frame
-/// returns `None` and the caller keeps the scanner.
+/// it faults those pages, and a single coordinate frame then sits above
+/// `read_con`. This path calls the same row and header parsers `read_con`
+/// already runs, releases parsed pages of a mapped file as it goes, and
+/// drops the input before allocating the remaining slabs. Anything that is
+/// not one coordinate frame returns `None` and the caller keeps the scanner.
 #[inline(never)]
 fn try_paint_small_frame(path: &Path) -> Option<ColumnSlabPack> {
     let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > SMALL_COORD_LIMIT {
+    if !meta.is_file() || meta.len() == 0 || meta.len() > SMALL_PLAIN_LIMIT {
         return None;
     }
     // A parallel inflate keeps a second buffer. One thread matches
     // `read_con` on a small gzip file. A medium-page decode buffer
     // faults a huge page, so that size is an anonymous map.
-    let source = load_small_source(path)?;
+    let (source, compressed) = load_small_source(path)?;
     let bytes = source.as_slice();
-    if bytes.is_empty() || bytes.len() > SMALL_COORD_LIMIT as usize {
+    let limit = if compressed {
+        SMALL_COORD_LIMIT
+    } else {
+        SMALL_PLAIN_LIMIT
+    } as usize;
+    if bytes.is_empty() || bytes.len() > limit {
         return None;
     }
     let mut pos = 0usize;
@@ -5573,6 +5659,8 @@ fn try_paint_small_frame(path: &Path) -> Option<ColumnSlabPack> {
     let mut ids = vec![0u64; n_atoms];
     let mut symbols = Vec::with_capacity(natm_types);
     let mut runs = Vec::with_capacity(natm_types);
+    const RELEASE_WINDOW: usize = 256 * 1024;
+    let mut released = 0usize;
     let mut atom = 0usize;
     let mut default_id = 0u64;
     for (component, &count) in counts.iter().enumerate() {
@@ -5612,6 +5700,9 @@ fn try_paint_small_frame(path: &Path) -> Option<ColumnSlabPack> {
             fixed[at + 2] = f64::from(u8::from(flags[2]));
             ids[atom] = atom_id;
             pos = next;
+            if pos.saturating_sub(released) >= RELEASE_WINDOW {
+                released = source.release_before(released, pos);
+            }
             atom += 1;
             default_id = default_id.saturating_add(1);
         }
@@ -5625,6 +5716,7 @@ fn try_paint_small_frame(path: &Path) -> Option<ColumnSlabPack> {
     {
         return None;
     }
+    drop(source);
     let mut masses = Vec::with_capacity(n_atoms);
     for (&count, &mass) in counts.iter().zip(masses_per_type.iter()) {
         for _ in 0..count {
@@ -5758,12 +5850,14 @@ fn read_column_slabs(py: Python<'_>, path: &str, n_threads: Option<usize>) -> Py
         slab_f64_3(py, packed.fixed, packed.n_frames, packed.n_atoms, 3)?,
     )?;
     dict.set_item("cell", slab_f64_2(py, packed.cell, packed.n_frames, 6)?)?;
-    let ids = Array2::from_shape_vec((packed.n_frames, packed.n_atoms), packed.ids)
-        .map_err(|err| PyValueError::new_err(err.to_string()))?;
-    dict.set_item("atom_ids", PyArray2::from_owned_array(py, ids))?;
-    let numbers = Array2::from_shape_vec((packed.n_frames, packed.n_atoms), packed.atomic_numbers)
-        .map_err(|err| PyValueError::new_err(err.to_string()))?;
-    dict.set_item("atomic_numbers", PyArray2::from_owned_array(py, numbers))?;
+    dict.set_item(
+        "atom_ids",
+        slab_u64_2(py, packed.ids, packed.n_frames, packed.n_atoms)?,
+    )?;
+    dict.set_item(
+        "atomic_numbers",
+        slab_u64_2(py, packed.atomic_numbers, packed.n_frames, packed.n_atoms)?,
+    )?;
     let interned: Vec<Py<PyAny>> = packed
         .symbols
         .iter()
@@ -6537,71 +6631,103 @@ fn finish_pack(painted: PaintedPack, shown: &str) -> Result<ColumnSlabPack, Slab
         spreads,
         columns,
     } = painted;
-    let symbols_shared = columns.identity_shared;
+    let crate::column_read::Columns {
+        flags,
+        ids: col_ids,
+        sym_index,
+        symbols: col_symbols,
+        identity_shared: symbols_shared,
+        headers,
+        header_index,
+        ..
+    } = columns;
     let identity_len = if symbols_shared {
         n_atoms
     } else {
         n_frames.saturating_mul(n_atoms)
     };
-    if columns.sym_index.len() != identity_len
-        || columns.flags.len() != identity_len
-        || columns.ids.len() != identity_len
-        || columns.header_index.len() != n_frames
+    if sym_index.len() != identity_len
+        || flags.len() != identity_len
+        || col_ids.len() != identity_len
+        || header_index.len() != n_frames
     {
         return Err(SlabFail::Message(format!(
             "column fill failed for {shown}: identity columns changed length"
         )));
     }
-    let n3 = n_frames.saturating_mul(n_atoms).saturating_mul(3);
     let n1 = n_frames.saturating_mul(n_atoms);
+    let n3 = n1.saturating_mul(3);
     let mut masses = Vec::with_capacity(n1);
     let mut cell = Vec::with_capacity(n_frames.saturating_mul(6));
-    let mut fixed = Vec::with_capacity(n3);
-    let mut ids = Vec::with_capacity(n1);
-    let mut atomic_numbers = Vec::with_capacity(n1);
-    for frame in 0..n_frames {
-        let header_at = columns.header_index[frame] as usize;
-        let (boxl, angles, frame_masses) = {
-            let header = columns.headers.get(header_at).ok_or_else(|| {
-                SlabFail::Message(format!(
-                    "column fill failed for {shown}: missing frame header"
-                ))
-            })?;
-            if header.natms_per_type.len() != header.masses_per_type.len() {
-                return Err(SlabFail::Message(format!(
-                    "column fill failed for {shown}: header type counts do not match masses"
-                )));
-            }
-            let mut frame_masses = Vec::with_capacity(n_atoms);
-            for (&count, &mass) in header
-                .natms_per_type
-                .iter()
-                .zip(header.masses_per_type.iter())
-            {
-                frame_masses.extend(std::iter::repeat_n(mass, count));
-            }
-            (header.boxl, header.angles, frame_masses)
-        };
-        if frame_masses.len() != n_atoms {
+    for &header_at in &header_index {
+        let header = headers.get(header_at as usize).ok_or_else(|| {
+            SlabFail::Message(format!(
+                "column fill failed for {shown}: missing frame header"
+            ))
+        })?;
+        if header.natms_per_type.len() != header.masses_per_type.len() {
+            return Err(SlabFail::Message(format!(
+                "column fill failed for {shown}: header type counts do not match masses"
+            )));
+        }
+        let total = header
+            .natms_per_type
+            .iter()
+            .try_fold(0usize, |acc, &count| acc.checked_add(count));
+        if total != Some(n_atoms) {
             return Err(SlabFail::Message(format!(
                 "column fill failed for {shown}: masses do not match the atom count"
             )));
         }
-        masses.extend(frame_masses);
-        cell.extend_from_slice(&boxl);
-        cell.extend_from_slice(&angles);
-        for atom in 0..n_atoms {
-            for bit in columns.flag_at(frame, atom) {
-                fixed.push(if bit { 1.0 } else { 0.0 });
-            }
-            ids.push(columns.id_at(frame, atom));
-            atomic_numbers.push(crate::helpers::symbol_to_atomic_number(
-                columns.symbol_at(frame, atom),
-            ));
+        for (&count, &mass) in header
+            .natms_per_type
+            .iter()
+            .zip(header.masses_per_type.iter())
+        {
+            masses.extend(std::iter::repeat_n(mass, count));
+        }
+        cell.extend_from_slice(&header.boxl);
+        cell.extend_from_slice(&header.angles);
+    }
+    drop(headers);
+    drop(header_index);
+    let mut fixed = Vec::with_capacity(n3);
+    for frame in 0..n_frames {
+        let base = if symbols_shared { 0 } else { frame * n_atoms };
+        for &mask in &flags[base..base + n_atoms] {
+            fixed.push(if mask & 1 != 0 { 1.0 } else { 0.0 });
+            fixed.push(if mask & 2 != 0 { 1.0 } else { 0.0 });
+            fixed.push(if mask & 4 != 0 { 1.0 } else { 0.0 });
         }
     }
-    let symbols = columns
-        .symbols
+    drop(flags);
+    let ids = if col_ids.len() == n1 && (n_frames <= 1 || !symbols_shared) {
+        col_ids
+    } else {
+        let mut out = Vec::with_capacity(n1);
+        for _ in 0..n_frames {
+            out.extend_from_slice(&col_ids);
+        }
+        drop(col_ids);
+        out
+    };
+    let numbers_by_sym: Vec<u64> = col_symbols
+        .iter()
+        .map(|symbol| crate::helpers::symbol_to_atomic_number(symbol.as_ref()))
+        .collect();
+    let mut atomic_numbers = Vec::with_capacity(n1);
+    for frame in 0..n_frames {
+        let base = if symbols_shared { 0 } else { frame * n_atoms };
+        for &index in &sym_index[base..base + n_atoms] {
+            let number = numbers_by_sym.get(index as usize).copied().ok_or_else(|| {
+                SlabFail::Message(format!(
+                    "column fill failed for {shown}: symbol index is out of range"
+                ))
+            })?;
+            atomic_numbers.push(number);
+        }
+    }
+    let symbols = col_symbols
         .iter()
         .map(|symbol| symbol.as_ref().to_string())
         .collect();
@@ -6623,7 +6749,7 @@ fn finish_pack(painted: PaintedPack, shown: &str) -> Result<ColumnSlabPack, Slab
         ids,
         atomic_numbers,
         symbols,
-        symbol_index: columns.sym_index,
+        symbol_index: sym_index,
         symbols_shared,
         runs: Vec::new(),
     })
@@ -6656,6 +6782,23 @@ fn slab_f64_2(
     d0: usize,
     d1: usize,
 ) -> PyResult<Py<PyArray2<f64>>> {
+    let shape = d0.saturating_mul(d1);
+    if values.len() != shape {
+        return Err(PyValueError::new_err(
+            "column slabs: shape does not match the values",
+        ));
+    }
+    let array = unsafe { Array2::from_shape_vec_unchecked((d0, d1), values) };
+    Ok(PyArray2::from_owned_array(py, array).unbind())
+}
+
+#[inline(always)]
+fn slab_u64_2(
+    py: Python<'_>,
+    values: Vec<u64>,
+    d0: usize,
+    d1: usize,
+) -> PyResult<Py<PyArray2<u64>>> {
     let shape = d0.saturating_mul(d1);
     if values.len() != shape {
         return Err(PyValueError::new_err(
