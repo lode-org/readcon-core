@@ -235,34 +235,22 @@ intersphinx_mapping = {
 }
 
 
-def _manual_preview(app, pagename, templatename, context, doctree):
-    """Give generated reference pages and the manual a shared preview."""
-    import html
-    import re
+meerkat_og_image = "_static/preview.png"
+meerkat_og_image_alt = "Reading and writing atomistic structures with readcon-core"
+meerkat_site_description = "Tools for working with eOn structures in Python, C and Rust."
 
-    from docutils import nodes
 
-    meta = dict(context.get("meta") or {})
-    if not meta.get("cover") and not meta.get("image"):
-        meta["cover"] = html_baseurl + "_static/preview.png"
+def _manual_intro(app, pagename, templatename, context, doctree):
+    """Use the library description before Meerkat reads the first paragraph."""
     if pagename == "index":
-        meta["description"] = "Read and write eOn CON files, check the simulation cell and work with atomic positions and velocities from Python, C or Rust."
-    elif not meta.get("description"):
-        title = context.get("title") or pagename.rsplit("/", 1)[-1]
-        title = html.unescape(re.sub("<[^>]*>", "", title))
-        meta["description"] = f"{title} in the {project} manual."
-        if doctree is not None:
-            for para in doctree.findall(nodes.paragraph):
-                text = " ".join(para.astext().split())
-                if len(text) >= 45:
-                    if len(text) > 160:
-                        text = text[:157].rsplit(" ", 1)[0] + "..."
-                    meta["description"] = text
-                    break
-    context["meta"] = meta
+        context["meta"] = dict(context.get("meta") or {})
+        context["meta"]["description"] = (
+            "Read and write eOn CON files, check the simulation cell and work with "
+            "atomic positions and velocities from Python, C or Rust."
+        )
 
 
 def setup(app):
-    app.connect("html-page-context", _manual_preview, priority=620)
+    app.connect("html-page-context", _manual_intro, priority=570)
     app.add_css_file("meerkat-services.css")
     app.add_css_file("custom.css")
