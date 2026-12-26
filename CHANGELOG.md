@@ -16,11 +16,25 @@ All notable changes to this project will be documented in this file. See [conven
 
 ### Features
 
+- `read_column_slabs(path, n_threads=1)` reads a CON file whose frames share one atom count into one array per column: positions, masses, fixed flags, cell, ids, atomic numbers, and every section some frame carries.
+  The values match `read_con`, and a frame without a section is zero there, as in `columns()`.
+  A bad file raises the error `read_con` raises, with its line and frame.
+  Unequal atom counts raise the `ValueError` of `columns()`.
+  A file with no frames gives empty arrays.
+  Standard files are streamed, so peak memory stays near `read_con`.
+
 - Python `write_coords` takes an optional `metadata` list with one line-2 dict
   per frame, and `read_coords` returns that list under `metadata`.
   Without it the file is the same as before.
 
 ### Bugfixes
+
+- `read_column_slabs` keeps one coordinate frame on one thread at or under the peak memory of `read_con` at 20,000 and 70,000 atoms.
+  The line window stays at 8 KiB and is taken before the columns, and a frame under 700 KiB is read in one pass whatever its atom count.
+  A larger plain file of repeated coordinate frames continues from the first painted frame instead of reading the file again.
+
+- `read_con` keeps a charge, spin, energy, or magmom section declared before velocities or forces.
+  The values used to be dropped from the atoms without an error.
 
 - When `c++` is clang, the chemfiles build from sources finds GCC's C++ headers, and the rust-lld link of the static library finds `libstdc++`.
 
