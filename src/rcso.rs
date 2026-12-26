@@ -157,7 +157,7 @@ impl Rcso {
 
 fn read_vec3_block(bytes: &[u8], n: usize) -> Result<Vec<[f64; 3]>, ParseError> {
     let mut out = Vec::with_capacity(n);
-    for chunk in bytes.chunks_exact(24).take(n) {
+    for chunk in bytes.as_chunks::<24>().0.iter().take(n) {
         let x_bytes: [u8; 8] = chunk[0..8]
             .try_into()
             .map_err(|_| err("RCSO truncated x coordinate"))?;
