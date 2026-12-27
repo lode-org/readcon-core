@@ -235,6 +235,24 @@ intersphinx_mapping = {
 }
 
 
+meerkat_og_image = "_static/preview.png"
+meerkat_og_image_alt = "Reading and writing atomistic structures with readcon-core"
+meerkat_site_description = (
+    "Tools for working with eOn structures in Python, C and Rust."
+)
+
+
+def _manual_intro(app, pagename, templatename, context, doctree):
+    """Use the library description before Meerkat reads the first paragraph."""
+    if pagename == "index":
+        context["meta"] = dict(context.get("meta") or {})
+        context["meta"]["description"] = (
+            "Read and write eOn CON files, check the simulation cell and work with "
+            "atomic positions and velocities from Python, C or Rust."
+        )
+
+
 def setup(app):
+    app.connect("html-page-context", _manual_intro, priority=570)
     app.add_css_file("meerkat-services.css")
     app.add_css_file("custom.css")
