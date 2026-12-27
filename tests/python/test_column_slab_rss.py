@@ -4,7 +4,9 @@ This is a correctness check of the resident set, not a timing benchmark.
 The plain file is 50 frames of 40000 atoms. Coordinates change on every
 frame, so the read does not take the repeated-tile path. The copying
 fill sits within about 8 MB of read_con, so the plain-file bound is
-read_con minus 20 MB. A fresh interpreter measures each sample.
+read_con minus 20 MB. A fresh interpreter measures each sample. A sample
+is the peak minus the resident set right before the read, taken once no
+other process maps library pages into the interpreter any more.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ _CHILD = textwrap.dedent(
     """
     import hashlib
     import sys
+    import time
 
     import numpy as np
 
@@ -34,12 +37,35 @@ _CHILD = textwrap.dedent(
     n_frames = int(n_frames)
     n_atoms = int(n_atoms)
 
-    def vmhwm() -> int:
+    def status(key) -> int:
         with open("/proc/self/status", encoding="ascii") as handle:
             for line in handle:
-                if line.startswith("VmHWM:"):
+                if line.startswith(key + ":"):
                     return int(line.split()[1])
-        raise SystemExit("VmHWM missing")
+        raise SystemExit(key + " missing")
+
+    def settle() -> None:
+        # GitHub's runner agent reads each new process through
+        # /proc/<pid>/mem. Those reads map library pages here for about
+        # 0.1 s after the import, up to 11 MB, and VmHWM counts them. The
+        # read that takes longer would be charged for more of them.
+        size = status("RssFile")
+        quiet = time.monotonic()
+        limit = quiet + 5.0
+        while (now := time.monotonic()) < limit and now - quiet < 0.15:
+            time.sleep(0.01)
+            seen = status("RssFile")
+            if seen != size:
+                size = seen
+                quiet = time.monotonic()
+
+    settle()
+    with open("/proc/self/clear_refs", "w", encoding="ascii") as handle:
+        handle.write("5")
+    start = status("VmRSS")
+
+    def vmhwm() -> int:
+        return status("VmHWM") - start
 
     digest = ""
     copies = 0
