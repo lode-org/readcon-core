@@ -395,9 +395,18 @@ fn sdist_maturin_pins_the_library_toolchain() {
 
 #[test]
 fn changelog_records_the_1_91_1_requirement() {
-    let text = read("changelog.d/+rust-1-91-1.misc.md");
-    assert!(text.contains("1.91.1"), "{text}");
-    assert!(text.contains("1.88.0"), "{text}");
+    let text = read("CHANGELOG.md");
+    let start = text
+        .find("## v0.27.4 ")
+        .expect("CHANGELOG.md has no v0.27.4 section");
+    let rest = &text[start..];
+    let end = rest[1..]
+        .find("\n## ")
+        .map(|index| index + 1)
+        .unwrap_or(rest.len());
+    let section = &rest[..end];
+    assert!(section.contains("1.91.1"), "{section}");
+    assert!(section.contains("1.88.0"), "{section}");
 }
 
 #[test]

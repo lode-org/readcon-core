@@ -507,8 +507,10 @@ fn serial_coord_rows(
     let mut flags = Vec::with_capacity(n);
     let mut pos = 0usize;
     let mut default_id = 0u64;
+    let mut plain = true;
     for _ in 0..n {
         let ((row, fixed, atom_id), next) = parse_coord_row_at(bytes, pos, spec, default_id)?;
+        plain &= fixed == [false, false, false] && atom_id == default_id;
         push_xyz(&mut xyz, row);
         ids.push(atom_id);
         flags.push(fixed);
@@ -521,6 +523,7 @@ fn serial_coord_rows(
         flags,
         atoms: Vec::new(),
         consumed: pos,
+        plain,
     })
 }
 

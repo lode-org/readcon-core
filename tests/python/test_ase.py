@@ -294,6 +294,85 @@ class TestAseSinglePointResults:
             assert atoms.get_potential_energy() == frame.energy
 
 
+class TestFromAseCalculator:
+    """The calculator's energy and forces reach the frame and the file."""
+
+    FORCES = np.arange(9.0).reshape(3, 3) + 1.0
+
+    def _water(self, **results):
+        from ase.calculators.singlepoint import SinglePointCalculator
+
+        atoms = ase.Atoms("OH2", np.eye(3), cell=[9, 9, 9], pbc=True)
+        atoms.calc = SinglePointCalculator(atoms, **results)
+        return atoms
+
+    @staticmethod
+    def _written(atoms):
+        frame = readcon.ConFrame.from_ase(atoms)
+        return readcon.read_con_string(readcon.write_con_string([frame]))[0]
+
+    def test_energy_and_forces_round_trip(self):
+        frame = self._written(self._water(energy=-1.25, forces=self.FORCES))
+        assert frame.energy == -1.25
+        back = frame.to_ase()
+        assert back.get_potential_energy() == -1.25
+        np.testing.assert_array_equal(back.get_forces(), self.FORCES)
+
+    @pytest.mark.parametrize("energy", [-1.25, np.float64(-1.25), np.array([-1.25])])
+    def test_energy_without_forces(self, energy):
+        frame = self._written(self._water(energy=energy))
+        assert frame.energy == -1.25
+        assert not frame.has_forces
+
+    def test_held_atom_keeps_its_force(self):
+        from ase.constraints import FixAtoms, FixCartesian
+
+        atoms = self._water(energy=-1.25, forces=self.FORCES)
+        atoms.set_constraint([FixAtoms([0]), FixCartesian(1, [False, False, True])])
+        back = self._written(atoms).to_ase()
+        np.testing.assert_array_equal(
+            back.get_forces(apply_constraint=False), self.FORCES
+        )
+        np.testing.assert_array_equal(back.get_forces(), atoms.get_forces())
+
+    def test_results_of_other_positions_are_left_out(self):
+        atoms = self._water(energy=-1.25, forces=self.FORCES)
+        atoms.positions[0, 0] += 0.1
+        frame = self._written(atoms)
+        assert frame.energy is None
+        assert not frame.has_forces
+
+    def test_live_calculator_is_evaluated(self):
+        from ase.build import bulk
+        from ase.calculators.emt import EMT
+
+        atoms = bulk("Cu", cubic=True)
+        atoms.rattle(0.05, seed=1)
+        atoms.calc = EMT()
+        frame = self._written(atoms)
+        assert frame.energy == atoms.get_potential_energy()
+        np.testing.assert_array_equal(
+            [[a.fx, a.fy, a.fz] for a in frame.atoms], atoms.get_forces()
+        )
+
+    def test_failed_calculation_warns(self):
+        from ase.calculators.calculator import Calculator
+
+        class Failing(Calculator):
+            implemented_properties = ["energy", "forces"]
+
+            def calculate(self, *args, **kwargs):
+                raise RuntimeError("SCF did not converge")
+
+        atoms = ase.Atoms("H", cell=[9, 9, 9])
+        atoms.calc = Failing()
+        with pytest.warns(RuntimeWarning, match="SCF did not converge") as caught:
+            frame = readcon.ConFrame.from_ase(atoms)
+        assert len(caught) == 2
+        assert frame.energy is None
+        assert not frame.has_forces
+
+
 class TestRestartDefects:
     """Regressions for defects found while resuming saddle searches."""
 

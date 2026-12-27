@@ -897,6 +897,7 @@ impl PyConFrame {
             xyz_owned: None,
             source_text: None,
             source_coord_hash: None,
+            unwritten_major: self.unwritten_major,
         })
     }
 

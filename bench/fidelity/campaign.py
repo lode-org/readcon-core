@@ -81,10 +81,10 @@ CITE_PARSE_VEL = "src/parser.rs:1984 set_velocity stores the parsed numbers"
 CITE_FROM_ASE = "src/python.rs:3616 from_ase writes the natural time unit"
 CITE_TO_ASE = "src/python.rs:3274 to_ase scales file velocities into that unit"
 CITE_PLUGIN_BULK = (
-    "ase-readcon/ase_readcon/io.py:155 _read_bulk builds Atoms without an atom_id array"
+    "ase-readcon/ase_readcon/io.py:147 _read_bulk builds Atoms without an atom_id array"
 )
-CITE_PLUGIN_CON = "ase-readcon/ase_readcon/io.py:63 write_readcon_con omits velocities"
-CITE_PLUGIN_VEL = "ase-readcon/ase_readcon/io.py:68 write_readcon_convel writes them"
+CITE_PLUGIN_CON = "ase-readcon/ase_readcon/io.py:67 write_readcon_con omits velocities"
+CITE_PLUGIN_VEL = "ase-readcon/ase_readcon/io.py:72 write_readcon_convel writes them"
 
 FIELDS = (
     "atom_ids",
