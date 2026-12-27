@@ -9370,7 +9370,11 @@ mod nonfile_phased {
         assert!(prefix.len() <= libc::PIPE_BUF);
         // SAFETY: `out` is the open write end. Only this FIFO is resized.
         let rc = unsafe { libc::fcntl(out.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
-        assert!(rc >= 4096, "F_SETPIPE_SZ: {}", std::io::Error::last_os_error());
+        assert!(
+            rc >= 4096,
+            "F_SETPIPE_SZ: {}",
+            std::io::Error::last_os_error()
+        );
         let capacity = usize::try_from(rc).expect("positive capacity");
         assert!(prefix.len() <= capacity);
         capacity
