@@ -16,13 +16,6 @@ All notable changes to this project will be documented in this file. See [conven
 
 ### Features
 
-- `read_column_slabs(path, n_threads=1)` reads a CON file whose frames share one atom count into one array per column: positions, masses, fixed flags, cell, ids, atomic numbers, and every section some frame carries.
-  The values match `read_con`, and a frame without a section is zero there, as in `columns()`.
-  A bad file raises the error `read_con` raises, with its line and frame.
-  Unequal atom counts raise the `ValueError` of `columns()`.
-  A file with no frames gives empty arrays.
-  Standard files are streamed, so peak memory stays near `read_con`.
-
 - Python `write_coords` takes an optional `metadata` list with one line-2 dict
   per frame, and `read_coords` returns that list under `metadata`.
   Without it the file is the same as before.
@@ -30,17 +23,6 @@ All notable changes to this project will be documented in this file. See [conven
 ### Bugfixes
 
 - The Meson wrap for the C++ sources records the SHA-256 of the published `readcon-core-cxx-0.27.4.tar.gz`.
-
-- `read_column_slabs` keeps one coordinate frame on one thread at or under the peak memory of `read_con` at 20,000 and 70,000 atoms.
-  The line window stays at 8 KiB and is taken before the columns, and a frame under 700 KiB is read in one pass whatever its atom count.
-  A larger plain file of repeated coordinate frames continues from the first painted frame instead of reading the file again.
-
-- `read_con` keeps a charge, spin, energy, or magmom section declared before velocities or forces.
-  The values used to be dropped from the atoms without an error.
-
-- When `c++` is clang, the chemfiles build from sources finds GCC's C++ headers, and the rust-lld link of the static library finds `libstdc++`.
-
-- The docs export keeps its private ox-rst directory in the temporary directory Emacs already uses.
 
 - The rlib consumer test takes its pyo3 version from Cargo.toml, so
   the offline consumer build uses the pyo3 this crate already fetched.
@@ -99,58 +81,12 @@ All notable changes to this project will be documented in this file. See [conven
   `UserWarning`, because such a file is version 4. `write_con` also no longer
   loses the first frame of a generator.
 
-- `scripts/source-date-epoch.sh` reads the commit date when the global git
-  config cannot be written. It marks the checkout as `safe.directory` on
-  each git lookup instead of saving that setting in the global config.
-
-- The Python coverage run builds readcon with the `zstd` feature, so the compressed extended XYZ tests can write `.zst` files.
-  The coverage environment `.venv-coverage-python` is ignored, and the release-rerun test copies an untracked directory instead of failing on it.
-- The cross-binding rewrite check starts Open MPI when it runs as root.
-
-- `ase convert` through the `ase-readcon` plugin turns a `.con` file into extended XYZ, also when it has an energy.
-  The plugin gives `atom_id` as signed integers, because ASE writes no unsigned ones.
-  It no longer repeats the energy in `atoms.info["energy"]`, which ASE's writer refuses.
-  Use `atoms.get_potential_energy()`.
-  `to_ase()` keeps both.
-
-- The `ase-readcon` plugin reads a file without a `pbc` key as periodic on every route, as the format says.
-  A read of the whole file gave no periodic direction, and a read of some frames gave three.
-
-- A chemfiles import of a LAMMPS dump with a type and an element column names the atoms by element.
-  It named them by type number.
-  Without an element the number stays the symbol, and Python gives a `UserWarning`.
-
-- A chemfiles import of a LAMMPS dump with an element column and no mass column gives each atom the standard mass of its element.
-  Every atom had mass 1.
-  A mass in the file still counts, also a mass of 1.
-  A dump with types alone still gives mass 1, because nothing in it tells the element.
-
-- Python `write_con_string` warns only about the frames it writes.
-  A slice of a `read_con` result warned about a frame outside that slice.
-
 ### Improved Documentation
-
-- The Org export keeps the committed spacing and numbering of the manual pages
-  across Org 9.3 and Org 9.7.
 
 - The manual links to its public dashboard, usage figures and citations and
   lets readers display one sentence per line.
 
 ### Misc
-
-- The benchmark noise check accepts a memory peak of 0.
-  No change on a zero peak stays inside the band.
-  The path-read timing writes a valid file before it reads it.
-
-- The MPI bindings check uses the compiler wrappers of the chosen launcher.
-
-- The Python coverage report drops raw profiles that rustc's llvm-profdata cannot merge.
-  A profile from another LLVM version stopped the whole merge.
-
-- Closing or merging a pull request cancels its workflow runs.
-  The closed run starts no job.
-
-- The release dist archives are built on the runners without a container.
 
 - readcon-core requires Rust 1.91.1, and its CI, Meson and pixi toolchains use
   1.91.1.
