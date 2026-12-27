@@ -175,6 +175,9 @@ readcon_cargo = custom_target(
     build_by_default: true,
     install: true,
     install_dir: [get_option('libdir'), get_option('libdir')],
+    # Meson guesses the tag of a .so, not that of a .dylib. An install of the
+    # runtime files leaves out a library without a tag.
+    install_tag: ['runtime', 'devel'],
 )
 
 install_headers(
