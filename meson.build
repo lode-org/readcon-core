@@ -235,10 +235,23 @@ if get_option('with_tests')
             depends: readcon_cargo,
         )
     endif
+    # Compile the test binaries before the test clock starts. Cargo tracks
+    # fixtures and new integration tests that Meson cannot infer from src/.
+    _test_args = ['test', '--manifest-path', _msproot / 'Cargo.toml', '--locked']
+    cargo_test_build = custom_target(
+        'readcon-test-binaries',
+        output: 'cargo-test-build.log',
+        command: [cargo_prog] + _test_args + ['--no-run'],
+        capture: true,
+        depends: readcon_cargo,
+        build_by_default: true,
+        build_always_stale: true,
+    )
     test(
         'cargo-tests',
         cargo_prog,
-        args: ['test', '--manifest-path', _msproot / 'Cargo.toml', '--locked'],
+        args: _test_args,
+        depends: cargo_test_build,
         timeout: 300,
     )
     c_golden = executable(

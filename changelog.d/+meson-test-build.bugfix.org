@@ -1,0 +1,2 @@
+With =-Dwith_tests=true=, =meson compile= builds the Rust test binaries.
+The full locked Cargo suite keeps its 300 second limit in =meson test=.
