@@ -201,7 +201,11 @@ def _repair_enums(lines: list[str]) -> list[str]:
             lines[i] = f"{match.group(1)}{new}. {match.group(3)}"
             if not delta:
                 continue
-            nxt = group[group.index(i) + 1] if group.index(i) + 1 < len(group) else len(lines)
+            nxt = (
+                group[group.index(i) + 1]
+                if group.index(i) + 1 < len(group)
+                else len(lines)
+            )
             for j in range(i + 1, nxt):
                 line = lines[j]
                 if line == "":
