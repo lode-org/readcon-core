@@ -270,7 +270,7 @@ jobs:
   github-release:
     name: Attach wheels to GitHub Release
     needs: [sdist, wheels]
-    if: ${{ github.event.action != 'closed' && always() && startsWith(github.ref, 'refs/tags/v') && needs.sdist.result == 'success' }}
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs.sdist.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -293,7 +293,7 @@ jobs:
     name: Publish to PyPI
     needs: [sdist, wheels]
     runs-on: ubuntu-latest
-    if: ${{ github.event.action != 'closed' && always() && startsWith(github.ref, 'refs/tags/v') && needs.sdist.result == 'success' }}
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs.sdist.result == 'success' }}
     environment:
       name: pypi
       url: https://pypi.org/p/readcon
