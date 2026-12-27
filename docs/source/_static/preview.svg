@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630" role="img" aria-labelledby="title desc">
+  <title id="title">readcon-core</title>
+  <desc id="desc">Read and write eOn CON files, check the simulation cell and work with atomic positions and velocities from Python, C or Rust.</desc>
+  <rect width="1200" height="630" fill="#132137"/>
+  <path d="M712 0h488v630H712z" fill="#a7e7ed"/>
+  <g font-family="DejaVu Sans, sans-serif" fill="#faf7ed">
+    <text x="62" y="90" fill="#a7e7ed" font-size="22" font-weight="bold" letter-spacing="4">LODE</text>
+    <text x="56" y="285" font-weight="bold" font-size="76" letter-spacing="-3">readcon-core</text>
+    <text x="61" y="407" font-size="35">Reading and writing</text>
+    <text x="61" y="455" font-size="35">atomistic structures</text>
+    <path d="M62 533h585" stroke="#6b7889"/>
+    <text x="62" y="579" font-family="DejaVu Sans Mono, monospace" font-size="20" fill="#a7e7ed">lode-org.github.io/readcon-core</text>
+  </g>
+  <g transform="translate(780 140)">
+    <path d="M17 94L222 26" stroke="#132137" stroke-width="4" fill="none"/>
+    <path d="M17 94L133 194" stroke="#132137" stroke-width="4" fill="none"/>
+    <path d="M222 26L337 125" stroke="#132137" stroke-width="4" fill="none"/>
+    <path d="M337 125L133 194" stroke="#132137" stroke-width="4" fill="none"/>
+    <path d="M17 94L17 238" stroke="#132137" stroke-width="4" fill="none"/>
+    <path d="M222 26L222 169" stroke="#132137" stroke-width="4" fill="none"/>
+    <path d="M337 125L337 270" stroke="#132137" stroke-width="4" fill="none"/>
+    <path d="M133 194L133 339" stroke="#132137" stroke-width="4" fill="none"/>
+    <path d="M17 238L222 169" stroke="#132137" stroke-width="4" fill="none"/>
+    <path d="M17 238L133 339" stroke="#132137" stroke-width="4" fill="none"/>
+    <path d="M222 169L337 270" stroke="#132137" stroke-width="4" fill="none"/>
+    <path d="M337 270L133 339" stroke="#132137" stroke-width="4" fill="none"/>
+    <circle cx="17" cy="94" r="18" fill="#132137"/>
+    <circle cx="14" cy="90" r="9" fill="#fffbef"/>
+    <circle cx="222" cy="26" r="18" fill="#132137"/>
+    <circle cx="219" cy="22" r="9" fill="#fffbef"/>
+    <circle cx="337" cy="125" r="18" fill="#132137"/>
+    <circle cx="334" cy="121" r="9" fill="#fffbef"/>
+    <circle cx="133" cy="194" r="18" fill="#132137"/>
+    <circle cx="130" cy="190" r="9" fill="#fffbef"/>
+    <circle cx="17" cy="238" r="18" fill="#132137"/>
+    <circle cx="14" cy="234" r="9" fill="#fffbef"/>
+    <circle cx="222" cy="169" r="18" fill="#132137"/>
+    <circle cx="219" cy="165" r="9" fill="#fffbef"/>
+    <circle cx="337" cy="270" r="18" fill="#132137"/>
+    <circle cx="334" cy="266" r="9" fill="#fffbef"/>
+    <circle cx="133" cy="339" r="18" fill="#132137"/>
+    <circle cx="130" cy="335" r="9" fill="#fffbef"/>
+    <path d="M128 131L185 178" stroke="#132137" stroke-width="9" fill="none"/>
+    <path d="M185 178L229 139" stroke="#132137" stroke-width="9" fill="none"/>
+    <circle cx="128" cy="131" r="15" fill="#fffbef"/>
+    <circle cx="185" cy="178" r="30" fill="#e65a36"/>
+    <circle cx="229" cy="139" r="15" fill="#fffbef"/>
+
+  </g>
+</svg>
