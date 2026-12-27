@@ -237,7 +237,9 @@ intersphinx_mapping = {
 
 meerkat_og_image = "_static/preview.png"
 meerkat_og_image_alt = "Reading and writing atomistic structures with readcon-core"
-meerkat_site_description = "Tools for working with eOn structures in Python, C and Rust."
+meerkat_site_description = (
+    "Tools for working with eOn structures in Python, C and Rust."
+)
 
 
 def _manual_intro(app, pagename, templatename, context, doctree):
