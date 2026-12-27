@@ -17,6 +17,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -923,11 +924,51 @@ LIBRARY_FILES = {
 LIBRARY_TREES = ("src/", "include/", "cmake/", "third_party/metatensor-sys/")
 
 
+def _meson_inputs() -> set[str]:
+    """The wrap needs every case in the corpus and exactly its valid goldens."""
+    root = "resources/conformance"
+    manifest = f"{root}/manifest.toml"
+    cases = tomllib.loads((ROOT / manifest).read_text(encoding="utf-8"))
+    return {
+        manifest,
+        *(f"{root}/{case['path']}" for case in cases["valid"] + cases["invalid"]),
+        *(f"{root}/golden/{case['id']}.json" for case in cases["valid"]),
+        "bench/fidelity/fixtures/neb_band_3.con",
+        "bench/h2h/fixtures/small-1.extxyz",
+        "bench/h2h/fixtures/small-n.extxyz",
+        "docs/orgmode/spec.org",
+        "resources/examples/cuh2_band.con",
+        "resources/test/cuh2.con",
+        "resources/test/near_flat_slab.con",
+        "resources/test/sulfolene.con",
+        "resources/test/tiny_cuh2.con",
+        "resources/test/tiny_cuh2.convel",
+        "resources/test/tiny_cuh2_charges_spins_magmoms.con",
+        "resources/test/tiny_cuh2_displacements.con",
+        "resources/test/tiny_cuh2_forces.con",
+        "resources/test/tiny_cuh2_spreads.con",
+        "resources/test/tiny_cuh2_strict_invalid.con",
+        "resources/test/tiny_cuh2_vel_forces.con",
+        "resources/test/tiny_multi_cuh2.convel",
+        "resources/test/v30_fs_label.convel",
+        "scripts/check_shared_library_identity.py",
+        "tests/c/test_cell_finite.cpp",
+        "tests/c/test_conformance_goldens.c",
+        "tests/c/test_cpp_positions.cpp",
+        "tests/c/test_positions.c",
+        "tests/c/test_trajectory.c",
+        "tests/corpus31/make_corpus31.py",
+        "tests/corpus31/manifest.toml",
+        "tests/fixtures/minor_token_probes.json",
+        "tests/fixtures/version_field_forms.json",
+    }
+
+
 class CxxArchiveAgainstBasePinTest(unittest.TestCase):
     def test_every_change_from_the_base_pin_archive_is_the_manifest_an_exclusion_or_library_source(
         self,
     ) -> None:
-        from test_cargo_package_list import allowed
+        from test_cargo_package_list import _tracked, allowed
 
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp) / "base"
@@ -954,14 +995,29 @@ class CxxArchiveAgainstBasePinTest(unittest.TestCase):
                 / "head-out"
                 / f"readcon-core-cxx-{_tree_version(head)}.tar.gz"
             )
+        inputs = _meson_inputs()
+        sources = {path for path in _tracked() if allowed(path)}
+        helpers = {
+            "tests/cmake-project/CMakeLists.txt",
+            "tests/cmake-project/README.md",
+            "tests/cmake-project/main.c",
+            "tests/meson-wrap/main.c",
+            "tests/meson-wrap/meson.build",
+        }
+        patch = {p for p in _tracked() if p.startswith("third_party/metatensor-sys/")}
+        generated = {"Cargo.toml.orig", "README.cxx.md"}
+        self.assertEqual(set(new), sources | helpers | patch | generated | inputs)
+        for name in sorted(inputs | helpers):
+            with self.subTest(path=name):
+                self.assertEqual(new[name], (ROOT / name).read_bytes())
         changed = sorted(name for name in new if old.get(name) != new[name])
         removed = sorted(set(old) - set(new))
         library = [
             name
             for name in changed
-            if name in LIBRARY_FILES or name.startswith(LIBRARY_TREES)
+            if name in LIBRARY_FILES or name in inputs or name.startswith(LIBRARY_TREES)
         ]
-        # Every change is an edited manifest or a library source; anything else is a leak.
+        # Only manifest, library and verified test inputs can differ from the pin.
         self.assertEqual(set(changed), {*EDITED, *library})
         self.assertEqual(
             [
