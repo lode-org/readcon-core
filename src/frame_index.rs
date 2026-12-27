@@ -187,7 +187,7 @@ pub fn validate_utf8_sliced(bytes: &[u8]) -> Result<&str, std::str::Utf8Error> {
     cuts.push(0usize);
     for k in 1..n_slices {
         let target = utf8_slice_target(bytes.len(), k, n_slices);
-        let prev = *cuts.last().unwrap();
+        let prev = cuts.last().copied().unwrap_or(0);
         if target <= prev || target >= bytes.len() {
             continue;
         }
@@ -579,8 +579,9 @@ fn encode(fp: Fingerprint, idx: &FrameIndex) -> Vec<u8> {
     out
 }
 
-fn u64_at(b: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+fn u64_at(b: &[u8], at: usize) -> Option<u64> {
+    let slice: [u8; 8] = b.get(at..at + 8)?.try_into().ok()?;
+    Some(u64::from_le_bytes(slice))
 }
 
 /// Decode a sidecar and check it against `text`; `None` means stale or
@@ -590,24 +591,27 @@ fn decode(bytes: &[u8], text: &str) -> Option<FrameIndex> {
     if bytes.len() < HEADER_LEN + 8 || &bytes[..8] != MAGIC {
         return None;
     }
-    if u32::from_le_bytes(bytes[8..12].try_into().unwrap()) != VERSION {
+    let version_bytes: [u8; 4] = bytes.get(8..12)?.try_into().ok()?;
+    if u32::from_le_bytes(version_bytes) != VERSION {
         return None;
     }
     let body = &bytes[..bytes.len() - 8];
-    if fnv1a(FNV_OFFSET, body) != u64_at(bytes, bytes.len() - 8) {
+    if fnv1a(FNV_OFFSET, body) != u64_at(bytes, bytes.len() - 8)? {
         return None;
     }
-    let size = u64_at(bytes, 16);
+    let size = u64_at(bytes, 16)?;
     if size != text.len() as u64 {
         return None;
     }
-    let n = usize::try_from(u64_at(bytes, COUNT_AT)).ok()?;
+    let n = usize::try_from(u64_at(bytes, COUNT_AT)?).ok()?;
     let table = n.checked_mul(8)?;
     let expected = HEADER_LEN.checked_add(table)?;
     if body.len() != expected {
         return None;
     }
-    let offsets: Vec<u64> = (0..n).map(|i| u64_at(bytes, HEADER_LEN + i * 8)).collect();
+    let offsets: Vec<u64> = (0..n)
+        .map(|i| u64_at(bytes, HEADER_LEN + i * 8))
+        .collect::<Option<Vec<u64>>>()?;
     let ordered = offsets.windows(2).all(|w| w[0] < w[1]);
     if !ordered || offsets.last().is_some_and(|&o| o >= size) {
         return None;

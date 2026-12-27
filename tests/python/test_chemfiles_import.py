@@ -193,3 +193,22 @@ def test_select_methods_on_frame_with_bonds():
     angles = frame.select("angles: all")
     assert angles["context_size"] == 3
     assert len(angles["matches"]) >= 1
+
+
+def test_hydrogen_and_deuterium_keep_their_masses(tmp_path: Path):
+    dump = tmp_path / "hdo.lammpstrj"
+    dump.write_text(
+        "ITEM: TIMESTEP\n0\nITEM: NUMBER OF ATOMS\n3\n"
+        "ITEM: BOX BOUNDS pp pp pp\n0.0 10.0\n0.0 10.0\n0.0 10.0\n"
+        "ITEM: ATOMS id element mass x y z\n"
+        "1 O 15.999 5.0 5.0 5.0\n2 H 1.008 5.76 5.59 5.0\n3 H 2.014 4.24 5.59 5.0\n",
+        encoding="utf-8",
+    )
+    path = tmp_path / "hdo.con"
+    readcon.write_con(str(path), readcon.read_chemfiles(str(dump)))
+    (frame,) = readcon.read_con(str(path))
+    assert [(atom.symbol, atom.mass) for atom in frame.atoms] == [
+        ("O", 15.999),
+        ("H", 1.008),
+        ("H", 2.014),
+    ]

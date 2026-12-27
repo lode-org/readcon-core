@@ -215,7 +215,7 @@ Workflows
     +---------------------------+----------------------------+---------------------------------------+------------------------------------------------------------+
     | Workflow                  | File                       | Trigger                               | Purpose                                                    |
     +===========================+============================+=======================================+============================================================+
-    | Prek                      | ``ci_prek.yml``            | push, PR                              | ``prek run -a`` (whitespace, ruff, taplo, codespell)       |
+    | Prek                      | ``policy.yml``             | push, PR                              | ``prek run -a`` (whitespace, ruff, taplo, codespell)       |
     +---------------------------+----------------------------+---------------------------------------+------------------------------------------------------------+
     | Documentation             | ``ci_docs.yml``            | push, PR                              | ``pixi r -e docs docbld`` then lychee on HTML              |
     +---------------------------+----------------------------+---------------------------------------+------------------------------------------------------------+
@@ -229,7 +229,7 @@ Workflows
     +---------------------------+----------------------------+---------------------------------------+------------------------------------------------------------+
     | Coverage                  | ``coverage.yml``           | push, PR                              | Code coverage via tarpaulin                                |
     +---------------------------+----------------------------+---------------------------------------+------------------------------------------------------------+
-    | Lint                      | ``lint.yml``               | PR                                    | Conventional commit check + large file audit               |
+    | Policy                    | ``policy.yml``             | push, PR, weekly                      | Commit subjects, large files, workflows, advisories        |
     +---------------------------+----------------------------+---------------------------------------+------------------------------------------------------------+
     | Release                   | ``release.yml``            | PR plan, ``v*`` tag                   | cargo-dist plan on PRs; GitHub Release on tag              |
     +---------------------------+----------------------------+---------------------------------------+------------------------------------------------------------+
@@ -261,7 +261,7 @@ Two-workflow pattern for safe PR comments:
    (``asv_bench_memray``). Tool versions are pinned in
    ``benchmarks/workflow/requirements.txt`` and ``asv.conf.json``.
    ``ci_benchmark.yml`` also pins rustc 1.91.1, Actions commits, uv 0.13.6,
-   Python 3.12.16, and exact cmake/gcc/g++ packages.
+   Python 3.12.16, the cmake package, and gcc and g++ 11.4.0.
    The job writes ``results/comparison.txt`` and
    ``results/row-bounds.txt`` (benchmark, within upper, between upper, upper).
 

@@ -174,7 +174,9 @@ impl Array for CudaF64Array {
     fn copy(&self) -> Box<dyn Array> {
         // Deep copy on device: host round-trip (sufficient for correctness tests).
         let host = self.to_host().unwrap_or_default();
-        Box::new(Self::from_host(&self.shape, &host, self.device_id).expect("cuda copy"))
+        let copied = Self::from_host(&self.shape, &host, self.device_id)
+            .unwrap_or_else(|err| panic!("cuda copy failed: {err}"));
+        Box::new(copied)
     }
 }
 
@@ -239,8 +241,8 @@ impl Array for CudaArrayHandle {
     }
     fn copy(&self) -> Box<dyn Array> {
         let host = self.0.to_host().unwrap_or_default();
-        let inner =
-            CudaF64Array::from_host(&self.0.shape, &host, self.0.device_id).expect("cuda copy");
+        let inner = CudaF64Array::from_host(&self.0.shape, &host, self.0.device_id)
+            .unwrap_or_else(|err| panic!("cuda copy failed: {err}"));
         Box::new(CudaArrayHandle(Arc::new(inner)))
     }
 }

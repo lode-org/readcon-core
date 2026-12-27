@@ -54,8 +54,10 @@ that same shape, ``masses`` is ``(frames, atoms)``, and ``cell`` is
 is one list of ``(symbol, count)`` runs when every frame uses that order,
 and one list per frame when a later frame does not. ``has_section`` is
 true when a frame carries velocities or another per-atom section.
-``partial_fixed`` is true when a mask holds some axes only. The dict also
-carries ``n_frames``, ``n_atoms``, ``parse_s``, ``convert_s``, and
+``partial_fixed`` is true when a mask holds some axes only. ``metadata``
+is one dict per frame with the keys of line 2, for example ``energy`` and
+``pbc``, without the version and the section list. It is ``None`` when no
+frame has such a key. The dict also carries ``n_frames``, ``n_atoms``, ``parse_s``, ``convert_s``, and
 ``copy_s``. A file whose frames do not share one atom count raises
 ``ValueError``.
 
@@ -283,7 +285,8 @@ or a nudged elastic band (NEB), and returns ``None`` when every frame names the 
 ``frames[0]``. A single frame checks that its ids are unique.
 ``minimum_image_displacements`` returns a ``float64`` array of shape
 ``(N, 3)`` in ``reference`` order. The cell and the periodic flags are the
-reference frame's.
+reference frame's. Each row goes to the closest periodic image, in a cell of
+any shape.
 
 Duplicate ids, a missing or extra id, and a symbol mismatch fail in both
 modes. ``strict=True`` also requires the masses (within ``1e-8``) and the

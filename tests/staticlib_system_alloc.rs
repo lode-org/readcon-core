@@ -101,13 +101,33 @@ fn static_archive_does_not_install_mimalloc() {
     let status = Command::new("python3")
         .arg(root.join("scripts/meson_cargo_build.py"))
         .args([
+            "--cargo",
             "cargo",
+            "--src-root",
             root.to_str().unwrap(),
+            "--target-dir",
             work.join("cargo-target").to_str().unwrap(),
+            "--profile",
             "release",
+            "--separate-crate-types",
+            "--cdylib-features",
+            "capi,mimalloc-allocator",
+            "--staticlib-features",
+            "capi,static_system_alloc",
+            "--staticlib-no-lto",
+            "--cxx-link-features",
+            "zstd,chemfiles",
+            "--meson-cc-file-env",
+            "READCON_MESON_CC_FILE",
+            "--meson-link-args-file-env",
+            "READCON_MESON_LINK_ARGS_FILE",
+            "--shared-name",
             "libreadcon_core.so",
+            "--static-name",
             "libreadcon_core.a",
+            "--out-shared",
             work.join("libreadcon_core.so").to_str().unwrap(),
+            "--out-static",
             work.join("libreadcon_core.a").to_str().unwrap(),
         ])
         .status()

@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import meerkat
+
 project = "readcon-core"
 copyright = "2025--present, LODE developers"
 author = "LODE developers"
@@ -17,13 +19,9 @@ extensions = [
     "sphinx_copybutton",
     "sphinx_design",
     "sphinxcontrib.mermaid",
+    "sphinx_sitemap",
+    "meerkat.sphinx_discoverability",
 ]
-try:
-    import sphinx_sitemap  # noqa: F401
-
-    extensions.append("sphinx_sitemap")
-except ImportError:
-    pass
 
 bibtex_bibfiles = ["references.bib"]
 bibtex_default_style = "alpha"
@@ -62,15 +60,23 @@ mermaid.initialize({
 });
 """
 
+_MEERKAT_STATIC = str(
+    Path(meerkat.__file__).resolve().parent / "sphinx_site" / "static"
+)
+
 # Pre-generated crate RST under docs/source/crates/ (no sphinxcontrib-rust in CI)
 html_theme = "shibuya"
-html_static_path = ["_static"]
+html_static_path = ["_static", _MEERKAT_STATIC]
 # Serve the metadata JSON Schema at its $id URL (…/schema/con-metadata.schema.json)
-html_extra_path = ["_extra", "robots.txt", "../../llms.txt", "llms-full.txt"]
+html_extra_path = ["_extra", "../../llms.txt", "llms-full.txt"]
 html_favicon = "_static/favicon.svg"
 html_title = "readcon-core documentation"
 html_baseurl = "https://lode-org.github.io/readcon-core/"
 sitemap_url_scheme = "{link}"
+
+meerkat_antics_token = "9680f71a548d4bb7a2455e1c73ca8849"
+meerkat_snapper_enable = True
+meerkat_snapper_engine = "wasm"
 
 # Edit-this-page + repo-stats sidebars (Shibuya / rgpot / rgpycrumbs parity)
 html_context = {
@@ -229,5 +235,24 @@ intersphinx_mapping = {
 }
 
 
+meerkat_og_image = "_static/preview.png"
+meerkat_og_image_alt = "Reading and writing atomistic structures with readcon-core"
+meerkat_site_description = (
+    "Tools for working with eOn structures in Python, C and Rust."
+)
+
+
+def _manual_intro(app, pagename, templatename, context, doctree):
+    """Use the library description before Meerkat reads the first paragraph."""
+    if pagename == "index":
+        context["meta"] = dict(context.get("meta") or {})
+        context["meta"]["description"] = (
+            "Read and write eOn CON files, check the simulation cell and work with "
+            "atomic positions and velocities from Python, C or Rust."
+        )
+
+
 def setup(app):
+    app.connect("html-page-context", _manual_intro, priority=570)
+    app.add_css_file("meerkat-services.css")
     app.add_css_file("custom.css")

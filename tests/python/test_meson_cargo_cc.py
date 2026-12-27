@@ -66,34 +66,30 @@ def test_extra_args_become_a_wrapper(tmp_path: Path) -> None:
 
 def test_android_links_the_ndk_runtime() -> None:
     module = _load()
-    assert module._cxx_link_args("zstd", "aarch64-linux-android") == [
-        "-Clink-arg=-lc++"
-    ]
+    assert module.cxx_link_args(
+        ["zstd"], ["zstd", "chemfiles"], "aarch64-linux-android"
+    ) == ["-Clink-arg=-lc++"]
 
 
 def test_androideabi_links_the_ndk_runtime() -> None:
     module = _load()
-    assert module._cxx_link_args("zstd", "armv7-linux-androideabi") == [
-        "-Clink-arg=-lc++"
-    ]
+    assert module.cxx_link_args(
+        ["zstd"], ["zstd", "chemfiles"], "armv7-linux-androideabi"
+    ) == ["-Clink-arg=-lc++"]
 
 
 def test_android_does_not_take_the_host_libstdcxx_dir() -> None:
     module = _load()
     host = "/usr/lib/gcc/x86_64-linux-gnu/13"
     assert (
-        module._host_libstdcxx_library_path(
+        module.host_libstdcxx_library_path(
             "armv7-linux-androideabi", host, "/opt/ndk/lib"
         )
         is None
     )
+    assert module.host_libstdcxx_library_path("aarch64-linux-android", host, "") is None
     assert (
-        module._host_libstdcxx_library_path("aarch64-linux-android", host, "") is None
-    )
-    assert (
-        module._host_libstdcxx_library_path(
-            "x86_64-unknown-linux-gnu", host, "/opt/lib"
-        )
+        module.host_libstdcxx_library_path("x86_64-unknown-linux-gnu", host, "/opt/lib")
         == f"{host}:/opt/lib"
     )
 
@@ -179,23 +175,23 @@ def test_linker_key_is_the_cargo_target(tmp_path: Path) -> None:
 
 def test_artifact_dir_honors_cargo_build_target(tmp_path: Path) -> None:
     module = _load()
-    assert module._artifact_dir(str(tmp_path), "release", "") == tmp_path / "release"
+    assert module.artifact_dir(str(tmp_path), "release", "") == tmp_path / "release"
     assert (
-        module._artifact_dir(str(tmp_path), "release", TARGET)
+        module.artifact_dir(str(tmp_path), "release", TARGET)
         == tmp_path / TARGET / "release"
     )
     assert (
-        module._artifact_dir(str(tmp_path), "debug", "/opt/targets/custom-target.json")
+        module.artifact_dir(str(tmp_path), "debug", "/opt/targets/custom-target.json")
         == tmp_path / "custom-target" / "debug"
     )
 
 
 def test_shared_link_args_follow_artifact_extension() -> None:
     module = _load()
-    assert module._shared_link_args("libreadcon_core.so") == [
+    assert module.shared_link_args("libreadcon_core.so") == [
         "-Clink-arg=-Wl,-soname,libreadcon_core.so"
     ]
-    assert module._shared_link_args("libreadcon_core.dylib") == [
+    assert module.shared_link_args("libreadcon_core.dylib") == [
         "-Clink-arg=-Wl,-install_name,@rpath/libreadcon_core.dylib"
     ]
-    assert module._shared_link_args("readcon_core.dll") == []
+    assert module.shared_link_args("readcon_core.dll") == []

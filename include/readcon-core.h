@@ -188,8 +188,8 @@ namespace readcon {
  * Absolute mass difference allowed between atoms of the same CON type.
  *
  * CON line 9 stores one mass per type. [`Self::build_with_permutation`]
- * rejects a later atom of an already-seen symbol whose mass differs
- * from the first of that type by more than this value.
+ * opens another type block with the same symbol for an atom whose mass
+ * differs by more than this value, so H and D can share a frame.
  */
 #define ConFrameBuilder_TYPE_MASS_ABS_TOL 1e-8
 
@@ -563,8 +563,8 @@ enum RKRStatus rkr_frames_check_atom_ids(const struct RKRConFrame *const *frames
 /**
  * Row-major `(N, 3)` minimum-image displacements of frame A's atoms
  * toward the same `atom_id` in frame B. The cell is frame A's.
- * An open axis is not wrapped through the full 3D inverse; only the
- * periodic lattice vectors are searched.
+ * Each row goes to the closest periodic image, in a cell of any shape.
+ * The images are taken along the periodic lattice vectors only.
  * `out_len` counts doubles and must be at least `3 * N`.
  *
  * # Safety

@@ -226,30 +226,17 @@ jobs:
             -e CARGO_HTTP_TIMEOUT=120
             -e CMAKE_POLICY_VERSION_MINIMUM=3.5
 
-      # The free-threaded Python 3.13 interpreter is present in this image
-      # on both native Linux architectures. Python 3.14t uses the main build.
-      - name: Build the free-threaded Python 3.13 wheel
-        if: runner.os == 'Linux' && hashFiles('dist/*-cp313-cp313t-*.whl') == ''
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
-        with:
-          target: ${{ matrix.target }}
-          rust-toolchain: 1.91.1
-          container: quay.io/pypa/manylinux_2_28_${{ matrix.target }}:2025.10.10-1
-          manylinux: '2_28'
-          args: --release --out dist --features ${{ matrix.features }} -i /opt/python/cp313-cp313t/bin/python
-          docker-options: >-
-            -e RUSTFLAGS
-            -e CARGO_ENCODED_RUSTFLAGS
-            -e CMAKE_POLICY_VERSION_MINIMUM=3.5
-
-      - name: Read a CON file with the installed free-threaded Python 3.13 wheel
+      # pyo3-ffi 0.29 requires >= 3.14 for free-threaded builds, and numpy
+      # publishes only manylinux_2_27/2_28 cp314t wheels, so a manylinux2014
+      # container cannot satisfy --only-binary :all: numpy.
+      - name: Read a CON file with the installed free-threaded Python 3.14 wheel
         if: runner.os == 'Linux'
         run: |
-          mkdir -p "$RUNNER_TEMP/cp313t-check"
-          docker run --rm -i -v "$PWD:/src:ro" -v "$RUNNER_TEMP/cp313t-check:/runner-temp" \
+          mkdir -p "$RUNNER_TEMP/cp314t-check"
+          docker run --rm -i -v "$PWD:/src:ro" -v "$RUNNER_TEMP/cp314t-check:/runner-temp" \
             quay.io/pypa/manylinux_2_28_${{ matrix.target }}:2025.10.10-1 bash -seu <<'CHECK'
-          /opt/python/cp313-cp313t/bin/python -m venv /runner-temp/check
-          /runner-temp/check/bin/pip install --only-binary :all: numpy /src/dist/*-cp313-cp313t-*.whl
+          /opt/python/cp314-cp314t/bin/python -m venv /runner-temp/check
+          /runner-temp/check/bin/pip install --only-binary :all: numpy /src/dist/*-cp314-cp314t-*.whl
           /runner-temp/check/bin/python -I - <<'PYTHON'
           import sysconfig
           import readcon

@@ -434,11 +434,10 @@ impl FrameMeta {
     }
 
     fn cached_mut(&mut self) -> &mut BTreeMap<String, serde_json::Value> {
-        if self.map.get().is_none() {
-            let parsed = metadata_map_from_line(&self.raw);
-            let _ = self.map.set(parsed);
-        }
-        self.map.get_mut().expect("metadata map")
+        let _ = self.map.get_or_init(|| metadata_map_from_line(&self.raw));
+        self.map
+            .get_mut()
+            .unwrap_or_else(|| unreachable!("metadata map initialized above"))
     }
 
     /// Owned map. Does not keep the map on this value when it was still a line.
@@ -779,6 +778,14 @@ impl PartialEq for FrameHeader {
 /// The underlying `BTreeMap` is the source of truth -- these helpers
 /// provide ergonomic typed access without changing storage.
 impl FrameHeader {
+    /// Sum of the per-type atom counts, or `None` when it overflows
+    /// `usize`. A header read from a file can hold any count.
+    pub fn typed_atom_count(&self) -> Option<usize> {
+        self.natms_per_type
+            .iter()
+            .try_fold(0usize, |total, count| total.checked_add(*count))
+    }
+
     /// Saturating `con_spec_minor` (`0` when absent; [`SATURATED_SPEC_MINOR`]
     /// when the frame's minor exceeds `u64::MAX`).
     pub fn con_spec_minor_saturating(&self) -> u64 {
@@ -2438,18 +2445,16 @@ impl AtomDatum {
             || displacement.is_some()
             || spread.is_some()
         {
-            let only_velocity = velocity.is_some()
-                && force.is_none()
+            let no_other = force.is_none()
                 && energy.is_none()
                 && charge.is_none()
                 && spin.is_none()
                 && magmom.is_none()
                 && displacement.is_none()
                 && spread.is_none();
-            atom.install(if only_velocity {
-                AtomSections::velocity(velocity.unwrap())
-            } else {
-                AtomSections::from_full(AtomTail {
+            atom.install(match (velocity, no_other) {
+                (Some(vel), true) => AtomSections::velocity(vel),
+                _ => AtomSections::from_full(AtomTail {
                     velocity,
                     force,
                     energy,
@@ -2458,7 +2463,7 @@ impl AtomDatum {
                     magmom,
                     displacement,
                     spread,
-                })
+                }),
             });
         }
         atom
@@ -2548,10 +2553,9 @@ impl AtomDatum {
                     && full.spin.is_none()
                     && full.magmom.is_none()
                     && full.displacement.is_none()
-                    && full.spread.is_none()
-                    && full.velocity.is_some() =>
+                    && full.spread.is_none() =>
             {
-                Some(AtomSections::velocity(full.velocity.unwrap()))
+                full.velocity.map(AtomSections::velocity)
             }
             _ => None,
         };
@@ -2644,6 +2648,9 @@ impl AtomDatum {
                 if let Some(v) = value {
                     Self::write3(slot.vel, v);
                 } else {
+                    // The atom reports nothing from here on, and the writer emits
+                    // zeros for it, so the column row reads the same.
+                    Self::write3(slot.vel, [0.0; 3]);
                     slot.vel = std::ptr::null_mut();
                 }
                 return;
@@ -2675,6 +2682,7 @@ impl AtomDatum {
             if let Some(v) = value {
                 Self::write3(slot.force, v);
             } else {
+                Self::write3(slot.force, [0.0; 3]);
                 slot.force = std::ptr::null_mut();
             }
             return;
@@ -3418,6 +3426,16 @@ impl ConFrame {
         if self.velocities.nrows() != n || n == 0 {
             return;
         }
+        // A column slot replaces the atom tail. Charge, spin, energy,
+        // magmom, displacement, and spread live on that tail, so a later
+        // velocity section must copy into it instead of dropping it.
+        if self.scalar_sections_block_column() {
+            for i in 0..n {
+                let row = self.velocities.as_f64_row(i);
+                self.atom_data[i].set_velocity(Some(row));
+            }
+            return;
+        }
         let Some(ptr) = self.velocities.f64_allocation_ptr() else {
             for i in 0..n {
                 let row = self.velocities.as_f64_row(i);
@@ -3433,6 +3451,13 @@ impl ConFrame {
         if self.forces.nrows() != n || n == 0 {
             return;
         }
+        if self.scalar_sections_block_column() {
+            for i in 0..n {
+                let row = self.forces.as_f64_row(i);
+                self.atom_data[i].set_force(Some(row));
+            }
+            return;
+        }
         let Some(ptr) = self.forces.f64_allocation_ptr() else {
             for i in 0..n {
                 let row = self.forces.as_f64_row(i);
@@ -3441,6 +3466,13 @@ impl ConFrame {
             return;
         };
         self.point_column(true, ptr);
+    }
+
+    /// True when any atom holds a section other than velocity or force.
+    ///
+    /// `point_column` would drop that section.
+    fn scalar_sections_block_column(&self) -> bool {
+        self.atom_data.iter().any(|atom| !atom.holds_only_motion())
     }
 
     fn point_column(&mut self, force: bool, base: *mut f64) {
@@ -3740,28 +3772,40 @@ impl ConFrame {
                     self.forces = store_rows(dt.forces, n, data).into();
                 }
                 SECTION_ENERGIES => {
-                    let data = pack_col(n, |i| self.atom_data[i].energy().unwrap_or(0.0));
+                    let Some(data) = pack_col_if_present(n, |i| self.atom_data[i].energy()) else {
+                        continue;
+                    };
                     self.atom_energies = store_col(dt.energies, n, data).into();
                 }
                 SECTION_CHARGES => {
-                    let data = pack_col(n, |i| self.atom_data[i].charge().unwrap_or(0.0));
+                    let Some(data) = pack_col_if_present(n, |i| self.atom_data[i].charge()) else {
+                        continue;
+                    };
                     self.charges = store_col(dt.energies, n, data).into();
                 }
                 SECTION_SPINS => {
-                    let data = pack_col(n, |i| self.atom_data[i].spin().unwrap_or(0.0));
+                    let Some(data) = pack_col_if_present(n, |i| self.atom_data[i].spin()) else {
+                        continue;
+                    };
                     self.spins = store_col(dt.energies, n, data).into();
                 }
                 SECTION_MAGMOMS => {
-                    let data = pack_rows(n, |i| self.atom_data[i].magmom().unwrap_or([0.0; 3]));
+                    let Some(data) = pack_rows_if_present(n, |i| self.atom_data[i].magmom()) else {
+                        continue;
+                    };
                     self.magmoms = store_rows(dt.forces, n, data).into();
                 }
                 SECTION_DISPLACEMENTS => {
-                    let data =
-                        pack_rows(n, |i| self.atom_data[i].displacement().unwrap_or([0.0; 3]));
+                    let Some(data) = pack_rows_if_present(n, |i| self.atom_data[i].displacement())
+                    else {
+                        continue;
+                    };
                     self.displacements = store_rows(dt.forces, n, data).into();
                 }
                 SECTION_SPREADS => {
-                    let data = pack_rows(n, |i| self.atom_data[i].spread().unwrap_or([0.0; 3]));
+                    let Some(data) = pack_rows_if_present(n, |i| self.atom_data[i].spread()) else {
+                        continue;
+                    };
                     self.spreads = store_rows(dt.forces, n, data).into();
                 }
                 _ => {}
@@ -4045,8 +4089,8 @@ impl ConFrame {
 
 /// A builder for constructing `ConFrame` objects from in-memory data.
 ///
-/// Atoms are accumulated and grouped by symbol on [`ConFrameBuilder::build`]
-/// to compute the header fields (`natm_types`, `natms_per_type`,
+/// Atoms are accumulated and grouped by symbol and mass on
+/// [`ConFrameBuilder::build`] to compute the header fields (`natm_types`, `natms_per_type`,
 /// `masses_per_type`). CON cannot represent an interleaved type layout, so
 /// insertion order is not preserved; [`AtomDatum::atom_id`] is the recovery
 /// path, and [`ConFrameBuilder::build_with_permutation`] returns the
@@ -4119,7 +4163,7 @@ fn arc_push_row(arr: &mut ndarray::ArcArray2<f64>, row: ndarray::ArrayView1<f64>
     let mut owned = taken.into_owned();
     owned
         .push_row(row)
-        .expect("push_row failed (standard layout invariant)");
+        .unwrap_or_else(|err| panic!("push_row failed (standard layout invariant): {err}"));
     *arr = owned.into_shared();
 }
 
@@ -4130,7 +4174,7 @@ fn arc_push_u64(arr: &mut ndarray::ArcArray1<u64>, value: u64) {
     let mut owned = taken.into_owned();
     owned
         .push(ndarray::Axis(0), ndarray::aview0(&value))
-        .expect("atom_ids push failed");
+        .unwrap_or_else(|err| panic!("atom_ids push failed: {err}"));
     *arr = owned.into_shared();
 }
 
@@ -4141,8 +4185,24 @@ fn arc_push_f64_1d(arr: &mut ndarray::ArcArray1<f64>, value: f64) {
     let mut owned = taken.into_owned();
     owned
         .push(ndarray::Axis(0), ndarray::aview0(&value))
-        .expect("push failed");
+        .unwrap_or_else(|err| panic!("push failed: {err}"));
     *arr = owned.into_shared();
+}
+
+fn contiguous_slice<'a, T, D: ndarray::Dimension>(
+    arr: &'a ndarray::ArcArray<T, D>,
+    name: &str,
+) -> &'a [T] {
+    arr.as_slice_memory_order()
+        .unwrap_or_else(|| panic!("{name} standard layout invariant violated"))
+}
+
+fn contiguous_slice_mut<'a, T: Clone, D: ndarray::Dimension>(
+    arr: &'a mut ndarray::ArcArray<T, D>,
+    name: &str,
+) -> &'a mut [T] {
+    arr.as_slice_memory_order_mut()
+        .unwrap_or_else(|| panic!("{name} standard layout invariant violated"))
 }
 
 #[derive(Debug, Clone)]
@@ -4234,9 +4294,14 @@ impl ConFrameBuilder {
     /// Absolute mass difference allowed between atoms of the same CON type.
     ///
     /// CON line 9 stores one mass per type. [`Self::build_with_permutation`]
-    /// rejects a later atom of an already-seen symbol whose mass differs
-    /// from the first of that type by more than this value.
+    /// opens another type block with the same symbol for an atom whose mass
+    /// differs by more than this value, so H and D can share a frame.
     pub const TYPE_MASS_ABS_TOL: f64 = 1e-8;
+
+    /// Whether two masses of one symbol need separate type blocks.
+    pub(crate) fn masses_differ(a: f64, b: f64) -> bool {
+        (a - b).abs() > Self::TYPE_MASS_ABS_TOL
+    }
 
     /// Creates a new builder with the given cell dimensions and angles.
     ///
@@ -4838,9 +4903,8 @@ impl ConFrameBuilder {
     }
 
     /// Updates the mass of an existing atom. CON line 9 stores one mass
-    /// per type. [`Self::build`] keeps the first-encountered mass for a
-    /// symbol and returns [`crate::error::ParseError::MassMismatch`] if
-    /// later atoms of that symbol disagree.
+    /// per type. [`Self::build`] gives each mass of a symbol its own type
+    /// block, see [`Self::TYPE_MASS_ABS_TOL`].
     pub fn set_atom_mass(
         &mut self,
         i: usize,
@@ -5005,10 +5069,11 @@ impl ConFrameBuilder {
         }
         // Standard-layout Array2 is row-major contiguous; safe to use
         // as_slice_memory_order_mut for a one-shot bulk copy.
-        let dst = self
-            .positions
-            .as_slice_memory_order_mut()
-            .expect("positions standard layout invariant violated");
+        let dst = self.positions.as_slice_memory_order_mut().ok_or_else(|| {
+            crate::error::ParseError::ValidationError(
+                "positions standard layout invariant violated".into(),
+            )
+        })?;
         dst.copy_from_slice(positions);
         Ok(self)
     }
@@ -5030,10 +5095,11 @@ impl ConFrameBuilder {
             self.forces = ndarray::ArcArray2::<f64>::zeros((n, 3));
             self.has_forces = true;
         }
-        let dst = self
-            .forces
-            .as_slice_memory_order_mut()
-            .expect("forces standard layout invariant violated");
+        let dst = self.forces.as_slice_memory_order_mut().ok_or_else(|| {
+            crate::error::ParseError::ValidationError(
+                "forces standard layout invariant violated".into(),
+            )
+        })?;
         dst.copy_from_slice(forces);
         Ok(self)
     }
@@ -5059,7 +5125,11 @@ impl ConFrameBuilder {
         let dst = self
             .displacements
             .as_slice_memory_order_mut()
-            .expect("displacements standard layout invariant violated");
+            .ok_or_else(|| {
+                crate::error::ParseError::ValidationError(
+                    "displacements standard layout invariant violated".into(),
+                )
+            })?;
         dst.copy_from_slice(displacements);
         Ok(self)
     }
@@ -5088,10 +5158,11 @@ impl ConFrameBuilder {
             self.spreads = ndarray::ArcArray2::<f64>::zeros((n, 3));
             self.has_spreads = true;
         }
-        let dst = self
-            .spreads
-            .as_slice_memory_order_mut()
-            .expect("spreads standard layout invariant violated");
+        let dst = self.spreads.as_slice_memory_order_mut().ok_or_else(|| {
+            crate::error::ParseError::ValidationError(
+                "spreads standard layout invariant violated".into(),
+            )
+        })?;
         dst.copy_from_slice(spreads);
         Ok(self)
     }
@@ -5116,7 +5187,11 @@ impl ConFrameBuilder {
         let dst = self
             .atom_energies
             .as_slice_memory_order_mut()
-            .expect("atom_energies standard layout invariant violated");
+            .ok_or_else(|| {
+                crate::error::ParseError::ValidationError(
+                    "atom_energies standard layout invariant violated".into(),
+                )
+            })?;
         dst.copy_from_slice(energies);
         Ok(self)
     }
@@ -5235,17 +5310,13 @@ impl ConFrameBuilder {
     /// length `3 * atom_count()`. Panics if the ndarray loses its
     /// standard-layout invariant (which our internal API never does).
     pub fn positions(&self) -> &[f64] {
-        self.positions
-            .as_slice_memory_order()
-            .expect("positions standard layout invariant violated")
+        contiguous_slice(&self.positions, "positions")
     }
 
     /// Mutable row-major positions slice; FFI exposes the same pointer
     /// for zero-copy in-place updates from C / C++ / Python / Julia.
     pub fn positions_mut(&mut self) -> &mut [f64] {
-        self.positions
-            .as_slice_memory_order_mut()
-            .expect("positions standard layout invariant violated")
+        contiguous_slice_mut(&mut self.positions, "positions")
     }
 
     /// Typed 2D `(N, 3) f64` view onto positions. Preferred over the
@@ -5263,9 +5334,7 @@ impl ConFrameBuilder {
     /// else an empty slice.
     pub fn velocities(&self) -> &[f64] {
         if self.has_velocities {
-            self.velocities
-                .as_slice_memory_order()
-                .expect("velocities standard layout invariant violated")
+            contiguous_slice(&self.velocities, "velocities")
         } else {
             &[]
         }
@@ -5280,9 +5349,7 @@ impl ConFrameBuilder {
             self.velocities = ndarray::ArcArray2::<f64>::zeros((n, 3));
             self.has_velocities = true;
         }
-        self.velocities
-            .as_slice_memory_order_mut()
-            .expect("velocities standard layout invariant violated")
+        contiguous_slice_mut(&mut self.velocities, "velocities")
     }
 
     /// Typed 2D `(N, 3) f64` view onto velocities (empty `(0, 3)` when
@@ -5295,9 +5362,7 @@ impl ConFrameBuilder {
     /// an empty slice.
     pub fn forces(&self) -> &[f64] {
         if self.has_forces {
-            self.forces
-                .as_slice_memory_order()
-                .expect("forces standard layout invariant violated")
+            contiguous_slice(&self.forces, "forces")
         } else {
             &[]
         }
@@ -5310,9 +5375,7 @@ impl ConFrameBuilder {
             self.forces = ndarray::ArcArray2::<f64>::zeros((n, 3));
             self.has_forces = true;
         }
-        self.forces
-            .as_slice_memory_order_mut()
-            .expect("forces standard layout invariant violated")
+        contiguous_slice_mut(&mut self.forces, "forces")
     }
 
     /// Typed 2D `(N, 3) f64` view onto forces.
@@ -5324,9 +5387,7 @@ impl ConFrameBuilder {
     /// an empty slice.
     pub fn displacements(&self) -> &[f64] {
         if self.has_displacements {
-            self.displacements
-                .as_slice_memory_order()
-                .expect("displacements standard layout invariant violated")
+            contiguous_slice(&self.displacements, "displacements")
         } else {
             &[]
         }
@@ -5339,9 +5400,7 @@ impl ConFrameBuilder {
             self.displacements = ndarray::ArcArray2::<f64>::zeros((n, 3));
             self.has_displacements = true;
         }
-        self.displacements
-            .as_slice_memory_order_mut()
-            .expect("displacements standard layout invariant violated")
+        contiguous_slice_mut(&mut self.displacements, "displacements")
     }
 
     /// Typed 2D `(N, 3) f64` view onto displacements.
@@ -5353,9 +5412,7 @@ impl ConFrameBuilder {
     /// an empty slice.
     pub fn spreads(&self) -> &[f64] {
         if self.has_spreads {
-            self.spreads
-                .as_slice_memory_order()
-                .expect("spreads standard layout invariant violated")
+            contiguous_slice(&self.spreads, "spreads")
         } else {
             &[]
         }
@@ -5368,9 +5425,7 @@ impl ConFrameBuilder {
             self.spreads = ndarray::ArcArray2::<f64>::zeros((n, 3));
             self.has_spreads = true;
         }
-        self.spreads
-            .as_slice_memory_order_mut()
-            .expect("spreads standard layout invariant violated")
+        contiguous_slice_mut(&mut self.spreads, "spreads")
     }
 
     /// Typed 2D `(N, 3) f64` view onto spreads.
@@ -5381,9 +5436,7 @@ impl ConFrameBuilder {
     /// Per-atom energies slice if the energies section is populated.
     pub fn atom_energies(&self) -> &[f64] {
         if self.has_energies {
-            self.atom_energies
-                .as_slice_memory_order()
-                .expect("atom_energies standard layout invariant violated")
+            contiguous_slice(&self.atom_energies, "atom_energies")
         } else {
             &[]
         }
@@ -5396,30 +5449,22 @@ impl ConFrameBuilder {
             self.atom_energies = ndarray::ArcArray1::<f64>::zeros(n);
             self.has_energies = true;
         }
-        self.atom_energies
-            .as_slice_memory_order_mut()
-            .expect("atom_energies standard layout invariant violated")
+        contiguous_slice_mut(&mut self.atom_energies, "atom_energies")
     }
 
     /// Per-atom masses slice (length `atom_count()`).
     pub fn masses(&self) -> &[f64] {
-        self.masses
-            .as_slice_memory_order()
-            .expect("masses standard layout invariant violated")
+        contiguous_slice(&self.masses, "masses")
     }
 
     /// Mutable per-atom masses slice.
     pub fn masses_mut(&mut self) -> &mut [f64] {
-        self.masses
-            .as_slice_memory_order_mut()
-            .expect("masses standard layout invariant violated")
+        contiguous_slice_mut(&mut self.masses, "masses")
     }
 
     /// Per-atom atom_id slice (length `atom_count()`).
     pub fn atom_ids(&self) -> &[u64] {
-        self.atom_ids
-            .as_slice_memory_order()
-            .expect("atom_ids standard layout invariant violated")
+        contiguous_slice(&self.atom_ids, "atom_ids")
     }
 
     // ----- Crate-internal ndarray refs --------------------------------------
@@ -5584,21 +5629,23 @@ impl ConFrameBuilder {
 
     /// Consumes the builder and produces a `ConFrame`.
     ///
-    /// CON groups atoms by type (symbol, first-encounter order) so the
+    /// CON groups atoms by type (symbol and mass, first-encounter order) so the
     /// returned frame's `atom_data` order is not the insertion order.
     /// `atom_id` (column 5) is the recovery path for the original index.
     /// Use [`Self::build_with_permutation`] when a parallel array must
     /// be remapped with the insertion-to-grouped index map.
     ///
-    /// Atoms of the same symbol must share one mass (CON line 9). A
-    /// mismatch beyond [`Self::TYPE_MASS_ABS_TOL`] returns
-    /// [`crate::error::ParseError::MassMismatch`].
+    /// CON line 9 stores one mass per type. Isotopes of one element are
+    /// separate types that repeat the symbol: HDO is `O`, `H` at 1.008 and
+    /// `H` at 2.014.
     ///
     /// # Errors
     ///
     /// Returns [`crate::error::ParseError::MassMismatch`] when two atoms
-    /// share a symbol and their masses differ by more than
-    /// [`Self::TYPE_MASS_ABS_TOL`]. Returns
+    /// share a symbol, their masses differ by more than
+    /// [`Self::TYPE_MASS_ABS_TOL`], and one of the masses is not a positive
+    /// finite number. A mass left at 0 is a missing mass, not an isotope.
+    /// Returns
     /// [`crate::error::ParseError::UnsupportedVersion`] when
     /// [`Self::spec_version`] named a major above [`crate::CON_SPEC_VERSION`].
     pub fn build(self) -> Result<ConFrame, crate::error::ParseError> {
@@ -5608,7 +5655,7 @@ impl ConFrameBuilder {
     /// Consumes the builder and produces a `ConFrame` plus the
     /// insertion-to-grouped index map.
     ///
-    /// CON groups atoms by type (symbol, first-encounter order). The
+    /// CON groups atoms by type (symbol and mass, first-encounter order). The
     /// returned `Vec<usize>` has length `N` (insertion count) and
     /// `perm[i]` is the index of insertion-`i` in the built
     /// `frame.atom_data`. Insertion order is not preserved; `atom_id`
@@ -5616,9 +5663,8 @@ impl ConFrameBuilder {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::error::ParseError::MassMismatch`] when two atoms
-    /// share a symbol and their masses differ by more than
-    /// [`Self::TYPE_MASS_ABS_TOL`]. CON line 9 stores one mass per type.
+    /// Returns [`crate::error::ParseError::MassMismatch`] under the rule of
+    /// [`Self::build`].
     ///
     /// Returns [`crate::error::ParseError::NonFiniteValue`] when a cell
     /// length or angle is NaN or infinite. The message names the field
@@ -5647,7 +5693,7 @@ impl ConFrameBuilder {
             major => major,
         };
         // Single-pass grouping: assign each atom a type index in encounter
-        // order and bucket its position. The buckets preserve per-symbol
+        // order and bucket its position. The buckets preserve per-type
         // input order so the final flatten yields atoms grouped by type.
         let n = self.symbols.len();
         let mut type_order: Vec<String> = Vec::new();
@@ -5658,10 +5704,26 @@ impl ConFrameBuilder {
         for i in 0..n {
             let symbol = &self.symbols[i];
             let mass = self.masses[i];
-            let idx = match type_order.iter().position(|s| s == symbol) {
+            let mut same_symbol = None;
+            let known = (0..type_order.len()).find(|&t| {
+                if type_order[t] != *symbol {
+                    return false;
+                }
+                same_symbol.get_or_insert(type_masses[t]);
+                !Self::masses_differ(mass, type_masses[t])
+            });
+            let idx = match known {
                 Some(idx) => {
-                    let first = type_masses[idx];
-                    if (mass - first).abs() > Self::TYPE_MASS_ABS_TOL {
+                    type_counts[idx] += 1;
+                    idx
+                }
+                None => {
+                    // An unset mass is 0. Writing it as an isotope would
+                    // hide the caller's omission.
+                    let is_mass = |m: f64| m.is_finite() && m > 0.0;
+                    if let Some(first) = same_symbol
+                        && !(is_mass(first) && is_mass(mass))
+                    {
                         return Err(crate::error::ParseError::MassMismatch {
                             symbol: symbol.clone(),
                             first_mass: first,
@@ -5669,10 +5731,6 @@ impl ConFrameBuilder {
                             atom_index: i,
                         });
                     }
-                    type_counts[idx] += 1;
-                    idx
-                }
-                None => {
                     type_order.push(symbol.clone());
                     type_counts.push(1);
                     type_masses.push(mass);
@@ -5683,7 +5741,7 @@ impl ConFrameBuilder {
             buckets[idx].push(i);
         }
 
-        // One Arc<str> per type so all atoms of the same symbol share storage.
+        // One Arc<str> per type so all atoms of a type share storage.
         let type_symbols: Vec<Arc<str>> =
             type_order.iter().map(|s| Arc::from(s.as_str())).collect();
 
@@ -5956,12 +6014,27 @@ fn pack_rows(n: usize, mut one: impl FnMut(usize) -> [f64; 3]) -> Vec<f64> {
     data
 }
 
-fn pack_col(n: usize, mut one: impl FnMut(usize) -> f64) -> Vec<f64> {
+/// A declared scalar section is stored only when every atom has a value.
+/// A missing value stays absent. Packing `unwrap_or(0.0)` would publish it
+/// as a real zero.
+fn pack_col_if_present(n: usize, mut one: impl FnMut(usize) -> Option<f64>) -> Option<Vec<f64>> {
     let mut data = Vec::with_capacity(n);
     for i in 0..n {
-        data.push(one(i));
+        data.push(one(i)?);
     }
-    data
+    Some(data)
+}
+
+fn pack_rows_if_present(
+    n: usize,
+    mut one: impl FnMut(usize) -> Option<[f64; 3]>,
+) -> Option<Vec<f64>> {
+    let mut data = Vec::with_capacity(n.saturating_mul(3));
+    for i in 0..n {
+        let row = one(i)?;
+        data.extend_from_slice(&row);
+    }
+    Some(data)
 }
 
 /// Value carried by a slot into `column`.
@@ -6796,10 +6869,39 @@ mod tests {
     }
 
     #[test]
-    fn test_build_mass_mismatch_h_vs_d_same_symbol() {
+    fn test_build_gives_each_isotope_a_type_block() {
         let mut builder = ConFrameBuilder::new([10.0, 10.0, 10.0], [90.0, 90.0, 90.0]);
         builder.add_atom("H", 0.0, 0.0, 0.0, [false; 3], 0, 1.008);
         builder.add_atom("H", 1.0, 0.0, 0.0, [false; 3], 1, 2.014);
+        builder.add_atom("O", 2.0, 0.0, 0.0, [false; 3], 2, 15.999);
+        builder.add_atom("H", 3.0, 0.0, 0.0, [false; 3], 3, 1.008 + 1e-9);
+        let (frame, perm) = builder.build_with_permutation().unwrap();
+        assert_eq!(perm, vec![0, 2, 3, 1]);
+        assert_eq!(frame.header.natm_types, 3);
+        assert_eq!(frame.header.natms_per_type, vec![2, 1, 1]);
+        assert_eq!(frame.header.masses_per_type, vec![1.008, 2.014, 15.999]);
+        let atoms: Vec<_> = frame
+            .atom_data
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.symbol.to_string(), a.atom_id, frame.masses.get_f64(i)))
+            .collect();
+        assert_eq!(
+            atoms,
+            vec![
+                ("H".to_string(), 0, 1.008),
+                ("H".to_string(), 3, 1.008),
+                ("H".to_string(), 1, 2.014),
+                ("O".to_string(), 2, 15.999),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_build_mass_mismatch_when_a_mass_is_missing() {
+        let mut builder = ConFrameBuilder::new([10.0, 10.0, 10.0], [90.0, 90.0, 90.0]);
+        builder.add_atom("H", 0.0, 0.0, 0.0, [false; 3], 0, 1.008);
+        builder.add_atom("H", 1.0, 0.0, 0.0, [false; 3], 1, 0.0);
         let err = builder.build_with_permutation().unwrap_err();
         match err {
             crate::error::ParseError::MassMismatch {
@@ -6810,13 +6912,13 @@ mod tests {
             } => {
                 assert_eq!(symbol, "H");
                 assert!((first_mass - 1.008).abs() < 1e-12);
-                assert!((found_mass - 2.014).abs() < 1e-12);
+                assert_eq!(found_mass, 0.0);
                 assert_eq!(atom_index, 1);
             }
             other => panic!("expected MassMismatch, got {other:?}"),
         }
         let mut builder = ConFrameBuilder::new([10.0, 10.0, 10.0], [90.0, 90.0, 90.0]);
-        builder.add_atom("H", 0.0, 0.0, 0.0, [false; 3], 0, 1.008);
+        builder.add_atom("H", 0.0, 0.0, 0.0, [false; 3], 0, 0.0);
         builder.add_atom("H", 1.0, 0.0, 0.0, [false; 3], 1, 2.014);
         assert!(matches!(
             builder.build(),
@@ -8003,6 +8105,36 @@ mod tests {
         frame.velocities.set_f64_row(3, [8.0, 8.0, 8.0]);
         assert_eq!(frame.atom_data[3].velocity(), Some([8.0, 8.0, 8.0]));
         assert_eq!(frame.atom_data[0].energy(), Some(-1.0));
+    }
+
+    /// A declared section the atoms do not carry stays empty.
+    ///
+    /// Packing `unwrap_or(0.0)` would store a column of zeros.
+    #[test]
+    fn a_declared_scalar_with_no_atom_value_is_not_packed_as_zero() {
+        let text = uniform_frame_text(1);
+        let mut frame = crate::iterators::ConFrameIterator::new(&text)
+            .next()
+            .expect("frame")
+            .expect("parse");
+        assert!(frame.atom_data[0].charge().is_none());
+        for name in [
+            SECTION_CHARGES,
+            SECTION_SPINS,
+            SECTION_ENERGIES,
+            SECTION_MAGMOMS,
+            SECTION_DISPLACEMENTS,
+            SECTION_SPREADS,
+        ] {
+            frame.header.sections.push(name.to_string());
+        }
+        frame.install_declared_section_soa();
+        assert!(frame.charges.is_empty());
+        assert!(frame.spins.is_empty());
+        assert!(frame.atom_energies.is_empty());
+        assert_eq!(frame.magmoms.nrows(), 0);
+        assert_eq!(frame.displacements.nrows(), 0);
+        assert_eq!(frame.spreads.nrows(), 0);
     }
 
     #[test]

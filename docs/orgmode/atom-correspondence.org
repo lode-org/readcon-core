@@ -28,7 +28,7 @@ in a separate repository. These calls are that correspondence.
 | =reorder_like= | B in A's order. Positions, velocities, forces, and the other per-atom sections move with the atom. Bond endpoints are remapped |
 | =subframe= | The atoms of one frame at the given =atom_data= indices, in that order, as a frame of their own. Each keeps its position, symbol, mass, fixed flags, =atom_id= and its row of every per-atom section; the cell, the header lines and the metadata are the frame's. A bond is kept when both of its atoms are selected |
 | =check_atom_id_consistency= | The first frame in a trajectory or NEB band that disagrees with frame 0, and the atom |
-| =minimum_image_displacements= | Wrapped =r_B - r_A= for each matched pair, shape =(N, 3)= in A's order |
+| =minimum_image_displacements= | =r_B - r_A= to the closest periodic image for each matched pair, shape =(N, 3)= in A's order |
 
 Duplicate ids, a missing id, an extra id, and a symbol mismatch fail in
 both modes. =strict= (the default) also requires the mass and the fixed
@@ -39,12 +39,12 @@ checks and allows a mass or mask difference.
 The displacement uses the reference frame's cell. =FrameHeader::cell_matrix=
 supplies the lattice (a stored =lattice_vectors= matrix, otherwise the
 matrix built from lines 3–4) and =pbc_effective= supplies the periodic
-axes. A missing =pbc= key is fully periodic. With every axis periodic the
-helper inverts that matrix. An open axis is not wrapped through the full
-inverse: only the periodic lattice vectors are searched, and the component
-normal to them is left unchanged. On two periodic axes that search
-Gauss-reduces the pair and can differ from the per-axis fractional wrap
-that three periodic axes still use.
+axes. A missing =pbc= key is fully periodic. Each displacement goes to the
+closest image over the periodic lattice vectors, in a cell of any shape. The
+component normal to those vectors is left unchanged. Rounding each fraction
+to the nearest integer finds that image only where the periodic vectors are
+perpendicular, so any other cell is first reduced to short vectors of the
+same lattice. When two images are equally close, the rounded one is kept.
 
 * Rust
 

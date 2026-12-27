@@ -247,20 +247,20 @@ class TestSequence:
         assert left != "frame"
         assert (left == object()) is False
 
-    def test_mass_disagreement_stays_until_write(self):
+    def test_missing_mass_stays_until_write(self):
         frame = make_frame(
             atom("H", 0.0, mass=1.0),
-            atom("H", 4.0, mass=2.0),
+            atom("H", 4.0, mass=0.0),
         )
         assert symbols(frame) == ["H", "H"]
         assert xs(frame) == [0.0, 4.0]
-        assert [item.mass for item in frame] == [1.0, 2.0]
+        assert [item.mass for item in frame] == [1.0, 0.0]
         with pytest.raises(ValueError, match="inconsistent masses"):
             readcon.write_con_string([frame])
         agreed = make_frame(atom("H", 0.0, mass=1.0), atom("H", 4.0, mass=1.0))
-        agreed[1].mass = 2.0
+        agreed[1].mass = 0.0
         assert agreed[0].mass == 1.0
-        assert agreed[1].mass == 2.0
+        assert agreed[1].mass == 0.0
         assert float(agreed.xyz[1, 0]) == 4.0
         with pytest.raises(ValueError, match="inconsistent masses"):
             readcon.write_con_string([agreed])

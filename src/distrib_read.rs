@@ -353,7 +353,9 @@ fn block_bytes(idx: &FrameIndex, r: &std::ops::Range<usize>) -> (usize, usize, V
         return (0, 0, Vec::new());
     }
     let lo = idx.offsets[r.start] as usize;
-    let hi = idx.range(r.end - 1).unwrap().end;
+    let hi = idx
+        .range(r.end - 1)
+        .map_or(idx.data_len as usize, |range| range.end);
     let offs = idx.offsets[r.clone()]
         .iter()
         .map(|&o| o as usize - lo)
@@ -513,10 +515,16 @@ fn read_tiled(
         Ok(Vec::new())
     };
     let decided = match bcast_result(comm, packed) {
-        Ok(bytes) if bytes.len() == 16 => Some((
-            u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize,
-            u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize,
-        )),
+        Ok(bytes) if bytes.len() == 16 => {
+            let span_bytes: Option<[u8; 8]> = bytes[0..8].try_into().ok();
+            let n_bytes: Option<[u8; 8]> = bytes[8..16].try_into().ok();
+            span_bytes.zip(n_bytes).map(|(s, n)| {
+                (
+                    u64::from_le_bytes(s) as usize,
+                    u64::from_le_bytes(n) as usize,
+                )
+            })
+        }
         _ => None,
     };
     let Some((span, n)) = decided else {
@@ -798,7 +806,9 @@ pub unsafe extern "C" fn rkr_mpi_read_block_f(
         );
         return std::ptr::null_mut();
     }
-    let (path, mode) = args.unwrap();
+    let Some((path, mode)) = args else {
+        return std::ptr::null_mut();
+    };
     let threads = (n_threads > 0).then_some(n_threads);
     match read_block(&comm, Path::new(path), mode, threads) {
         Ok(rf) => unsafe {

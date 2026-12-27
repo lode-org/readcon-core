@@ -277,8 +277,8 @@ fn write_correspondence_outs(
 
 /// Row-major `(N, 3)` minimum-image displacements of frame A's atoms
 /// toward the same `atom_id` in frame B. The cell is frame A's.
-/// An open axis is not wrapped through the full 3D inverse; only the
-/// periodic lattice vectors are searched.
+/// Each row goes to the closest periodic image, in a cell of any shape.
+/// The images are taken along the periodic lattice vectors only.
 /// `out_len` counts doubles and must be at least `3 * N`.
 ///
 /// # Safety
@@ -720,7 +720,7 @@ thread_local! {
 
 fn set_last_error(code: i32, message: &str, line: u32, frame_index: u64) {
     let cleaned = message.replace('\0', "");
-    let message = CString::new(cleaned).unwrap_or_else(|_| CString::new("error").unwrap());
+    let message = CString::new(cleaned).unwrap_or_else(|_| CString::from(c"error"));
     LAST_ERROR.with(|cell| {
         let mut slot = cell.borrow_mut();
         *slot = Some(LastErrorSlot {
@@ -1544,8 +1544,9 @@ fn export_catoms(
 ) -> Result<Vec<CAtom>, crate::writer::WriteError> {
     let coords = crate::writer::frame_coords(frame)?;
     let atoms = &frame.atom_data;
-    let typed: usize = frame.header.natms_per_type.iter().sum();
-    if typed != atoms.len() {
+    let typed = frame.header.typed_atom_count();
+    if typed != Some(atoms.len()) {
+        let typed = typed.map_or_else(|| "more than usize::MAX".to_string(), |n| n.to_string());
         return Err(crate::writer::WriteError::Format(
             crate::error::ParseError::ValidationError(format!(
                 "the header types {typed} atoms but the frame holds {}",
@@ -2045,7 +2046,7 @@ pub unsafe extern "C" fn create_writer_from_path_append_c(
     filename_c: *const c_char,
 ) -> *mut RKRConFrameWriter {
     let Some(filename) = (unsafe { cstr_path(filename_c) }) else {
-        return ptr::null_mut();
+        return null_err::<_>(RKRStatus::RKR_STATUS_INTERNAL_ERROR);
     };
     match crate::writer::open_uncompressed_append(Path::new(filename)) {
         Ok(file) => into_rkr_writer(Box::new(file), None),
@@ -2073,7 +2074,7 @@ pub unsafe extern "C" fn create_writer_from_path_append_with_precision_c(
     precision: u8,
 ) -> *mut RKRConFrameWriter {
     let Some(filename) = (unsafe { cstr_path(filename_c) }) else {
-        return ptr::null_mut();
+        return null_err::<_>(RKRStatus::RKR_STATUS_INTERNAL_ERROR);
     };
     match crate::writer::open_uncompressed_append(Path::new(filename)) {
         Ok(file) => into_rkr_writer(Box::new(file), Some(precision)),
@@ -5939,7 +5940,7 @@ fn copy_array1_f64(
         // Only the mass column is optional here; the header gives one
         // mass per type run.
         let header = &frame.header;
-        if header.natms_per_type.iter().sum::<usize>() != n {
+        if header.typed_atom_count() != Some(n) {
             return note_validation("no mass column, and the type counts do not cover the atoms");
         }
         let mut at = 0;

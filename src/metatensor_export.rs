@@ -74,7 +74,10 @@ pub fn frame_positions_block(frame: &ConFrame) -> Result<TensorBlock, metatensor
         data.extend_from_slice(&frame.xyz_at(index));
     }
     let values = Array2::from_shape_vec((n, 3), data)
-        .expect("array shape mismatch when building positions block")
+        .map_err(|e| metatensor::Error {
+            code: Some(mts_sys::MTS_INVALID_PARAMETER_ERROR),
+            message: format!("array shape mismatch when building positions block: {e}"),
+        })?
         .into_dyn();
 
     let samples = build_atom_id_samples(frame)?;
@@ -96,7 +99,10 @@ pub fn frame_velocities_block(frame: &ConFrame) -> Result<Option<TensorBlock>, m
         data.extend_from_slice(&[vx, vy, vz]);
     }
     let values = Array2::from_shape_vec((n, 3), data)
-        .expect("array shape mismatch when building velocities block")
+        .map_err(|e| metatensor::Error {
+            code: Some(mts_sys::MTS_INVALID_PARAMETER_ERROR),
+            message: format!("array shape mismatch when building velocities block: {e}"),
+        })?
         .into_dyn();
 
     let samples = build_atom_id_samples(frame)?;
@@ -118,7 +124,10 @@ pub fn frame_forces_block(frame: &ConFrame) -> Result<Option<TensorBlock>, metat
         data.extend_from_slice(&[fx, fy, fz]);
     }
     let values = Array2::from_shape_vec((n, 3), data)
-        .expect("array shape mismatch when building forces block")
+        .map_err(|e| metatensor::Error {
+            code: Some(mts_sys::MTS_INVALID_PARAMETER_ERROR),
+            message: format!("array shape mismatch when building forces block: {e}"),
+        })?
         .into_dyn();
 
     let samples = build_atom_id_samples(frame)?;
@@ -140,7 +149,10 @@ pub fn frame_energies_block(frame: &ConFrame) -> Result<Option<TensorBlock>, met
         .map(|a| a.energy().unwrap_or(0.0))
         .collect();
     let values = Array2::from_shape_vec((n, 1), data)
-        .expect("array shape mismatch when building energies block")
+        .map_err(|e| metatensor::Error {
+            code: Some(mts_sys::MTS_INVALID_PARAMETER_ERROR),
+            message: format!("array shape mismatch when building energies block: {e}"),
+        })?
         .into_dyn();
 
     let samples = build_atom_id_samples(frame)?;

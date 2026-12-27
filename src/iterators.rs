@@ -197,15 +197,13 @@ impl<'a> MemchrLines<'a> {
             return None;
         }
         let len = self.bytes.len();
-        let line_no = {
-            let nl = self.newlines.as_deref().unwrap();
-            if self.pos == line_start_pos(nl, len, self.index_line) {
-                self.index_line
-            } else {
-                line_no_for_pos(nl, len, self.pos)
-            }
+        let nl = self.newlines.as_deref()?;
+        let line_no = if self.pos == line_start_pos(nl, len, self.index_line) {
+            self.index_line
+        } else {
+            line_no_for_pos(nl, len, self.pos)
         };
-        let span = indexed_span(self.newlines.as_deref().unwrap(), self.bytes, line_no)?;
+        let span = indexed_span(nl, self.bytes, line_no)?;
         let trimmed = &self.bytes[span.start..span.content_end];
         if self.check_utf8 {
             match std::str::from_utf8(trimmed) {
@@ -899,7 +897,9 @@ impl<'a> ConFrameIterator<'a> {
     fn advance_lines_indexed(&mut self, n: usize) -> Result<(), error::ParseError> {
         let len = self.lines.bytes.len();
         let step = {
-            let nl = self.lines.newlines.as_deref().unwrap();
+            let Some(nl) = self.lines.newlines.as_deref() else {
+                return self.advance_lines(n);
+            };
             let nlines = line_count(nl, len);
             let line_no = if self.lines.pos == line_start_pos(nl, len, self.lines.index_line) {
                 self.lines.index_line
@@ -4437,10 +4437,23 @@ pub fn read_coord_columns(
     path: &Path,
     num_threads: Option<usize>,
 ) -> Result<CoordColumns, Box<dyn std::error::Error>> {
+    read_coord_columns_with_metadata(path, num_threads).map(|(columns, _)| columns)
+}
+
+type ColumnsWithMetadata = (CoordColumns, Option<Vec<types::FrameMeta>>);
+
+/// [`read_coord_columns`] and the line-2 metadata of every frame.
+///
+/// The metadata is `None` for a certified file. The column walker certifies
+/// a frame only when line 2 is no JSON or holds the format's own keys alone.
+pub(crate) fn read_coord_columns_with_metadata(
+    path: &Path,
+    num_threads: Option<usize>,
+) -> Result<ColumnsWithMetadata, Box<dyn std::error::Error>> {
     let bytes = crate::compression::read_file_bytes(path)?;
     if !persistent_ids_declared(&bytes) {
         match certified_columns(&bytes, num_threads, true) {
-            Ok(Some(columns)) => return Ok(columns),
+            Ok(Some(columns)) => return Ok((columns, None)),
             Ok(None) => {}
             Err(err) => return Err(err.into()),
         }
@@ -4463,14 +4476,18 @@ pub fn read_coord_columns(
             .into());
         }
     }
-    Ok(columns_from_frames(&frames))
+    let metadata = frames
+        .iter()
+        .map(|frame| frame.header.metadata.clone())
+        .collect();
+    Ok((columns_from_frames(&frames), Some(metadata)))
 }
 
 /// True when a frame sets `ids_persistent` to true.
 ///
 /// The column walk does not apply CON-id.11. Those files use the frame parser,
 /// which does.
-fn persistent_ids_declared(bytes: &[u8]) -> bool {
+pub(crate) fn persistent_ids_declared(bytes: &[u8]) -> bool {
     let key = b"\"ids_persistent\"";
     let mut start = 0;
     while let Some(at) = bytes[start..]
@@ -5409,13 +5426,19 @@ where
                     Some(Err(error)) => {
                         failed = true;
                         let line = share_cursor(iter.error_line(&error), bytes, byte_start);
-                        fail_lines.lock().expect("fail lines").push((i, line));
+                        fail_lines
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push((i, line));
                         Err(error)
                     }
                     None => {
                         failed = true;
                         let line = share_cursor(iter.lines.line_no(), bytes, byte_start);
-                        fail_lines.lock().expect("fail lines").push((i, line));
+                        fail_lines
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push((i, line));
                         Err(error::ParseError::IncompleteFrame)
                     }
                 };
@@ -5438,7 +5461,10 @@ where
                     }
                 };
                 let line = share_cursor(iter.error_line(&error), bytes, byte_start);
-                fail_lines.lock().expect("fail lines").push((i, line));
+                fail_lines
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((i, line));
                 unsafe {
                     slots_ptr.write_slot(i, Err(error));
                 }
@@ -5882,14 +5908,13 @@ fn finish_results(
     pool: Option<&rayon::ThreadPool>,
     slots: Vec<Result<types::ConFrame, error::ParseError>>,
 ) -> Result<Vec<types::ConFrame>, error::ParseError> {
-    if slots.len() < 2 || pool.is_none() {
+    let Some(pool) = pool.filter(|_| slots.len() >= 2) else {
         let mut frames = Vec::with_capacity(slots.len());
         for part in slots {
             frames.push(part?);
         }
         return Ok(frames);
-    }
-    let pool = pool.expect("pool");
+    };
     pool.install(|| {
         use rayon::prelude::*;
         if let Some(index) = slots.par_iter().position_first(|item| item.is_err()) {
@@ -5898,10 +5923,7 @@ fn finish_results(
                 _ => error::ParseError::IncompleteFrame,
             });
         }
-        Ok(slots
-            .into_par_iter()
-            .map(|item| item.expect("ok"))
-            .collect())
+        Ok(slots.into_par_iter().filter_map(Result::ok).collect())
     })
 }
 
@@ -6945,6 +6967,7 @@ fn piped_stock_frames(
         std::sync::Mutex::new(Vec::new());
     let ready = AtomicBool::new(false);
     let failed = AtomicBool::new(false);
+    let all_plain = AtomicBool::new(true);
     let spec = std::sync::atomic::AtomicU32::new(0);
     let row_origin = std::sync::atomic::AtomicUsize::new(0);
     let mut xyz = Vec::<f64>::with_capacity(n.saturating_mul(3));
@@ -6971,6 +6994,7 @@ fn piped_stock_frames(
                 let error = &error;
                 let ready = &ready;
                 let failed = &failed;
+                let all_plain = &all_plain;
                 let spec = &spec;
                 let row_origin = &row_origin;
                 scope.spawn(move |_| {
@@ -7009,8 +7033,9 @@ fn piped_stock_frames(
                                     Some((parsed, syms, origin)) => {
                                         spec.store(parsed.spec_version, Ordering::Release);
                                         row_origin.store(origin, Ordering::Release);
-                                        *symbols.lock().unwrap() = syms;
-                                        *header.lock().unwrap() = Some(parsed);
+                                        *symbols.lock().unwrap_or_else(|p| p.into_inner()) = syms;
+                                        *header.lock().unwrap_or_else(|p| p.into_inner()) =
+                                            Some(parsed);
                                         ready.store(true, Ordering::Release);
                                     }
                                     None => {
@@ -7034,8 +7059,11 @@ fn piped_stock_frames(
                                 std::thread::yield_now();
                             }
                             if symbol.is_none() {
-                                symbol =
-                                    symbols.lock().unwrap().first().map(|(sym, _)| sym.clone());
+                                symbol = symbols
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .first()
+                                    .map(|(sym, _)| sym.clone());
                             }
                             let Some(symbol) = symbol.as_ref() else {
                                 return Err("indexed frame has no species".into());
@@ -7060,6 +7088,7 @@ fn piped_stock_frames(
                                     ids: ids_ptr,
                                     flags: flags_ptr,
                                     atoms: atoms_ptr,
+                                    all_plain,
                                 },
                             ) {
                                 return Err(err.to_string());
@@ -7067,7 +7096,7 @@ fn piped_stock_frames(
                             Ok(())
                         });
                         if let Err(err) = parsed {
-                            *error.lock().unwrap() = Some(err);
+                            *error.lock().unwrap_or_else(|p| p.into_inner()) = Some(err);
                             failed.store(true, Ordering::Release);
                             return;
                         }
@@ -7099,6 +7128,12 @@ fn piped_stock_frames(
     let positions = crate::storage_dtype::FloatArray2::from_f64_row_major(n, 3, xyz);
     let atoms = owned_initialized_atoms(atoms, n);
     crate::types::mark_uniform_symbol_drop(&atoms);
+    // The frame reads this flag from the calling thread, not from the
+    // workers that parsed the rows.
+    crate::parser::reset_sequential_plain();
+    if !all_plain.load(Ordering::Relaxed) {
+        crate::parser::note_not_sequential_plain();
+    }
     let frame = crate::types::con_frame_coords_only_with_ids(header, atoms, positions, ids);
     Ok(Some((vec![frame], alloc_s, scope_s)))
 }
@@ -7709,7 +7744,7 @@ fn frames_from_bytes_phased_located(
         if let Some(workers) = num_threads.filter(|n| *n >= 2 && declared_wide_frame(bytes)) {
             return wide_frame_phased(bytes, workers);
         }
-        let requested = Some(num_threads.expect("workers"));
+        let requested = num_threads;
         let timed = parse_bytes_timed(bytes, requested);
         let t_finish = std::time::Instant::now();
         let frames = if timed.slots.iter().any(|item| item.is_err()) {
@@ -7868,7 +7903,9 @@ pub fn pack_position_slab(frames: &[types::ConFrame], workers: usize) -> Option<
                         base += take_frames;
                     }
                     for handle in handles {
-                        handle.join().expect("slab worker");
+                        handle
+                            .join()
+                            .unwrap_or_else(|err| std::panic::resume_unwind(err));
                     }
                 });
             }
@@ -7966,11 +8003,10 @@ pub fn touch_option_checksum(
     }
     let one = |index: usize| {
         let start = index * stride;
-        one_frame_touch(
-            frames[index].as_ref().expect("slot"),
-            &positions[start..start + stride],
-            index as u64,
-        )
+        match frames[index].as_ref() {
+            Some(frame) => one_frame_touch(frame, &positions[start..start + stride], index as u64),
+            None => 0,
+        }
     };
     Some(reduce_touch(frames.len(), workers, one))
 }

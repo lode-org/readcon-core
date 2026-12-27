@@ -507,8 +507,10 @@ fn serial_coord_rows(
     let mut flags = Vec::with_capacity(n);
     let mut pos = 0usize;
     let mut default_id = 0u64;
+    let mut plain = true;
     for _ in 0..n {
         let ((row, fixed, atom_id), next) = parse_coord_row_at(bytes, pos, spec, default_id)?;
+        plain &= fixed == [false, false, false] && atom_id == default_id;
         push_xyz(&mut xyz, row);
         ids.push(atom_id);
         flags.push(fixed);
@@ -521,6 +523,7 @@ fn serial_coord_rows(
         flags,
         atoms: Vec::new(),
         consumed: pos,
+        plain,
     })
 }
 
@@ -701,8 +704,14 @@ fn parse_repeated_copies(
             if failed.is_some() {
                 break;
             }
-            if let Err(err) = guard.join().expect("frame parser panicked") {
-                failed = Some(err);
+            match guard.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => failed = Some(err),
+                Err(_) => {
+                    failed = Some(ParseError::ValidationError(
+                        "frame parser thread panicked".into(),
+                    ));
+                }
             }
         }
     });
@@ -991,10 +1000,16 @@ fn fill_tiled_frames(
             }));
         }
         for guard in guards {
-            if let Err(err) = guard.join().expect("tiled frame parser panicked")
-                && failed.is_none()
-            {
-                failed = Some(err);
+            match guard.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) if failed.is_none() => failed = Some(err),
+                Ok(Err(_)) => {}
+                Err(_) if failed.is_none() => {
+                    failed = Some(ParseError::ValidationError(
+                        "tiled frame parser thread panicked".into(),
+                    ));
+                }
+                Err(_) => {}
             }
         }
     });
@@ -1525,7 +1540,14 @@ fn parse_one_frame(
     let boxl = parse_cell_line(box_line, "boxl")?;
     let ang_line = utf8_line(read_line(bytes, pos)?)?;
     let angles = parse_cell_line(ang_line, "angles")?;
-    let angles_arr: [f64; 3] = angles.as_slice().try_into().unwrap();
+    let angles_arr: [f64; 3] =
+        angles
+            .as_slice()
+            .try_into()
+            .map_err(|_| ParseError::InvalidVectorLength {
+                expected: 3,
+                found: angles.len(),
+            })?;
     let meta_line = std::str::from_utf8(meta).unwrap_or("");
     let has_lattice = crate::parser::line_declares_lattice(meta_line);
     crate::parser::reject_impossible_cell(angles_arr, has_lattice)?;
@@ -1634,7 +1656,9 @@ fn parse_one_frame(
                         out.masses.extend(std::iter::repeat_n(mass_value, *count));
                     }
                 }
-                *out.wide_chunks.last_mut().expect("frame chunks") = chunks;
+                if let Some(slot) = out.wide_chunks.last_mut() {
+                    *slot = chunks;
+                }
                 *pos = end;
                 n += *count;
             }
