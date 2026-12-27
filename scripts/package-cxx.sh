@@ -258,8 +258,8 @@ directory = "vendor"
 EOF
 fi
 
-# Cargo.toml selects the Meson consumers and fixtures under tests/ and bench/.
-rm -rf "$DEST/benches" "$DEST/benchmarks" "$DEST/fuzz" \
+# Drop crate-only trees. Keep CMake/Meson consume tests.
+rm -rf "$DEST/tests" "$DEST/bench" "$DEST/benches" "$DEST/benchmarks" "$DEST/fuzz" \
     "$DEST/julia" "$DEST/fortran" "$DEST/docs" "$DEST/addl" || true
 # The wrap digest names this archive. Leaving that file inside the archive
 # makes the digest change every time the file is updated.
@@ -273,6 +273,29 @@ find "$DEST" -type f -name '*.pyc' -delete
 mkdir -p "$DEST/tests"
 cp -a "$PACKAGE_ROOT/tests/cmake-project" "$DEST/tests/"
 cp -a "$PACKAGE_ROOT/tests/meson-wrap" "$DEST/tests/"
+
+# The Rust package excludes tests and benchmarks. Take the exact inputs for
+# the C++ archive from the tree being packed, including for an older release.
+cargo metadata --offline --no-deps --format-version 1 > "$TMP_DIR/metadata.json"
+python3 - "$TMP_DIR/metadata.json" "$DEST" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+meta, dest = map(Path, sys.argv[1:])
+packages = json.loads(meta.read_text(encoding="utf-8"))["packages"]
+crate, = (package for package in packages if package["name"] == "readcon-core")
+source = Path(crate["manifest_path"]).parent.resolve()
+settings = crate["metadata"] or {}
+for name in settings.get("cxx", {}).get("test-inputs", []):
+    path = source / name
+    if Path(name).is_absolute() or ".." in path.parts or path.resolve() != path or not path.is_file():
+        raise SystemExit(f"Invalid C++ test input: {name}")
+    target = dest / path.relative_to(source)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("xb") as output:
+        output.write(path.read_bytes())
+PY
 
 # Sorted names, uid 0, SOURCE_DATE_EPOCH, and gzip -n. Two builds of one
 # tree share a digest. The wrap pin is not a member of this archive.

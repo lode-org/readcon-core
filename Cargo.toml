@@ -12,9 +12,9 @@ documentation = "https://docs.rs/readcon-core"
 keywords = ["Parser", "comp-chem", "file-format"]
 categories = ["filesystem", "parser-implementations", "science"]
 license = "MIT"
-# The package is the library and the cxx wrap surface, nothing else. The cxx
-# wrap archive is built from it, so a file outside this list cannot move the
-# archive digest. Each path is anchored at the package root. Besides the
+# The crate carries the library and its build files. The C++ packager
+# adds the consumers and fixtures in package.metadata.cxx separately.
+# Each path is anchored at the package root. Besides the
 # library sources, the build needs VERSION (build.rs), grammar/readcon.pest
 # (pest_derive), support/metatensor_install.rs and
 # support/chemfiles_link.rs (build.rs), and schema/ReadCon.capnp
@@ -39,7 +39,6 @@ include = [
   "/meson.build",
   "/meson_options.txt",
   "/scripts/meson_cargo_build.py",
-  "/scripts/check_shared_library_identity.py",
   "/examples/c_api_sample.c",
   "/examples/frame_builder_consume.c",
   "/examples/cpp_api_sample.cpp",
@@ -49,22 +48,7 @@ include = [
   "/examples/cpp_trajectory.cpp",
   "/examples/cpp_v31_units_roundtrip.cpp",
   "/examples/print_neb_band.cpp",
-  # Meson builds these consumers and runs the library tests from the archive.
-  "/tests/meson-wrap/main.c",
-  "/tests/c/test_conformance_goldens.c",
-  "/tests/c/test_trajectory.c",
-  "/tests/c/test_positions.c",
-  "/tests/c/test_cpp_positions.cpp",
-  "/tests/c/test_cell_finite.cpp",
-  "/tests/corpus31/make_corpus31.py",
-  "/tests/corpus31/manifest.toml",
-  "/tests/fixtures/minor_token_probes.json",
-  "/tests/fixtures/version_field_forms.json",
-  "/bench/h2h/fixtures/small-1.extxyz",
-  "/bench/h2h/fixtures/small-n.extxyz",
-  "/bench/fidelity/fixtures/neb_band_3.con",
-  "/resources/conformance/**",
-  "/resources/test/**",
+  "/resources/test/tiny_multi_cuh2.con",
   "/resources/examples/neb_band.con",
 ]
 
@@ -373,6 +357,83 @@ pyo3-build-config = { version = "0.29", optional = true, features = [
 # OUT_DIR/nested-cargo-target. Same version, same sources, that one change.
 [patch.crates-io]
 metatensor-sys = { path = "third_party/metatensor-sys" }
+
+# Only the C++ archive carries the test inputs. Cargo leaves their paths
+# out of the library package. Keep the source tree and archive in sync.
+[package.metadata.cxx]
+test-inputs = [
+  "bench/fidelity/fixtures/neb_band_3.con",
+  "bench/h2h/fixtures/small-1.extxyz",
+  "bench/h2h/fixtures/small-n.extxyz",
+  "docs/orgmode/spec.org",
+  "resources/conformance/golden/column-4-spec1-all-fixed.json",
+  "resources/conformance/golden/column-4-spec2-all-fixed.json",
+  "resources/conformance/golden/column-4-spec2-x-only.json",
+  "resources/conformance/golden/column-4-spec2-xz.json",
+  "resources/conformance/golden/column-4-spec2-y-only.json",
+  "resources/conformance/golden/empty-header-both.json",
+  "resources/conformance/golden/empty-line2.json",
+  "resources/conformance/golden/empty-user-line-two.json",
+  "resources/conformance/golden/empty-user-line.json",
+  "resources/conformance/golden/energy-matches-rows.json",
+  "resources/conformance/golden/major3-minor2-widgets.json",
+  "resources/conformance/golden/major4-minor1-widgets.json",
+  "resources/conformance/golden/v2-minimal.json",
+  "resources/conformance/golden/v3-units.json",
+  "resources/conformance/golden/zero-atom-eof.json",
+  "resources/conformance/golden/zero-atom-then-frame.json",
+  "resources/conformance/golden/zero-atom.json",
+  "resources/conformance/invalid/column4_out_of_range.con",
+  "resources/conformance/invalid/missing_spec_version.con",
+  "resources/conformance/invalid/per_type_zero.con",
+  "resources/conformance/invalid/unknown_section.con",
+  "resources/conformance/invalid/unsupported_spec_version.con",
+  "resources/conformance/invalid/v3_bad_units.con",
+  "resources/conformance/invalid/v3_missing_units.con",
+  "resources/conformance/invalid/validate_true_missing_sections.con",
+  "resources/conformance/manifest.toml",
+  "resources/conformance/valid/column4_spec1_all_fixed.con",
+  "resources/conformance/valid/column4_spec2_all_fixed.con",
+  "resources/conformance/valid/column4_spec2_x_only.con",
+  "resources/conformance/valid/column4_spec2_xz.con",
+  "resources/conformance/valid/column4_spec2_y_only.con",
+  "resources/conformance/valid/empty_header_both.con",
+  "resources/conformance/valid/empty_line2.con",
+  "resources/conformance/valid/empty_user_line.con",
+  "resources/conformance/valid/empty_user_line_two.con",
+  "resources/conformance/valid/energy_matches_rows.con",
+  "resources/conformance/valid/major3_minor2_widgets.con",
+  "resources/conformance/valid/major4_minor1_widgets.con",
+  "resources/conformance/valid/v2_minimal.con",
+  "resources/conformance/valid/v3_units.con",
+  "resources/conformance/valid/zero_atom.con",
+  "resources/conformance/valid/zero_atom_eof.con",
+  "resources/conformance/valid/zero_atom_then_frame.con",
+  "resources/examples/cuh2_band.con",
+  "resources/test/cuh2.con",
+  "resources/test/near_flat_slab.con",
+  "resources/test/sulfolene.con",
+  "resources/test/tiny_cuh2.con",
+  "resources/test/tiny_cuh2.convel",
+  "resources/test/tiny_cuh2_charges_spins_magmoms.con",
+  "resources/test/tiny_cuh2_displacements.con",
+  "resources/test/tiny_cuh2_forces.con",
+  "resources/test/tiny_cuh2_spreads.con",
+  "resources/test/tiny_cuh2_strict_invalid.con",
+  "resources/test/tiny_cuh2_vel_forces.con",
+  "resources/test/tiny_multi_cuh2.convel",
+  "resources/test/v30_fs_label.convel",
+  "scripts/check_shared_library_identity.py",
+  "tests/c/test_cell_finite.cpp",
+  "tests/c/test_conformance_goldens.c",
+  "tests/c/test_cpp_positions.cpp",
+  "tests/c/test_positions.c",
+  "tests/c/test_trajectory.c",
+  "tests/corpus31/make_corpus31.py",
+  "tests/corpus31/manifest.toml",
+  "tests/fixtures/minor_token_probes.json",
+  "tests/fixtures/version_field_forms.json",
+]
 
 [package.metadata.capi]
 min_version = "0.10.17"
