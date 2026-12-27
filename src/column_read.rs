@@ -2018,6 +2018,12 @@ impl<R: Read> DirectFrame<R> {
 }
 
 #[cfg(feature = "python")]
+pub(crate) enum DirectErr {
+    NotStock,
+    Located(crate::error::LocatedParseError),
+}
+
+#[cfg(feature = "python")]
 pub(crate) struct MoreFrames<R: Read> {
     lines: LineIn<R>,
     scratch: Vec<u8>,
@@ -2035,69 +2041,153 @@ impl<R: Read> MoreFrames<R> {
         positions: &mut Vec<f64>,
         ids: &[u64],
         fixed: &[f64],
-    ) -> Result<usize, ()> {
+    ) -> Result<usize, DirectErr> {
         let n_atoms = self.n_atoms;
-        let n3 = n_atoms.checked_mul(3).ok_or(())?;
+        let n3 = n_atoms.checked_mul(3).ok_or(DirectErr::NotStock)?;
         if positions.len() != n3 || ids.len() < n_atoms || fixed.len() < n3 {
-            return Err(());
+            return Err(DirectErr::NotStock);
         }
-        if let Some(budget) = self.lines.budget {
-            let frame_bytes = self.lines.emitted.max(1);
-            let guess = usize::try_from(budget / frame_bytes).unwrap_or(1).max(1);
-            let want = guess.saturating_add(1).checked_mul(n3).ok_or(())?;
-            positions.reserve(want.saturating_sub(n3));
-        }
-        let mut later_ids = vec![0u64; n_atoms];
-        let mut later_fixed = vec![0.0; n3];
+        let frame_bytes = self.lines.emitted.max(1);
+        let mut reserved = false;
         let mut frames = 1usize;
         let mut seed = std::mem::take(&mut self.next);
         loop {
-            let start = positions.len();
-            positions.resize(start.checked_add(n3).ok_or(())?, 0.0);
-            let dest = frame_dest(
-                RawSlabs {
-                    positions: positions[start..].as_mut_ptr(),
-                    velocities: None,
-                    forces: None,
-                    energies: None,
-                    charges: None,
-                    spins: None,
-                    magmoms: None,
-                    displacements: None,
-                    spreads: None,
-                },
-                0,
-                n_atoms,
-            );
-            let frame = read_stock_frame(
-                &mut self.lines,
-                &seed,
-                &mut self.scratch,
-                Some(n_atoms),
-                Some(dest),
-                Some((&mut later_ids, &mut later_fixed)),
-            )
-            .map_err(|_| ())?;
-            if frame.n_atoms != n_atoms
-                || frame.sections != SectionFlags::default()
-                || frame.prefix != self.prefix
-                || later_ids[..] != ids[..n_atoms]
-                || later_fixed[..] != fixed[..n3]
+            let StockHeader {
+                counts,
+                n_atoms: frame_atoms,
+                plan,
+                spec,
+                mut prefix,
+                mut header_text,
+            } = read_stock_header(&mut self.lines, &seed, &mut self.scratch, Some(n_atoms))
+                .map_err(|_| DirectErr::NotStock)?;
+            if frame_atoms != n_atoms
+                || !plan.is_empty()
+                || !self.prefix.starts_with(&prefix)
+                || atom_reserve(n_atoms, self.lines.row_budget()).is_none()
             {
-                return Err(());
+                return Err(DirectErr::NotStock);
+            }
+            let mut atom = 0usize;
+            let mut default_id = 0u64;
+            for (component, &count) in counts.iter().enumerate() {
+                stock_line(&mut self.lines, &mut self.scratch).map_err(|_| DirectErr::NotStock)?;
+                append_line(&mut prefix, &mut header_text, &self.scratch, false);
+                let _ = line_str(&self.scratch).map_err(|_| DirectErr::NotStock)?;
+                stock_line(&mut self.lines, &mut self.scratch).map_err(|_| DirectErr::NotStock)?;
+                append_line(&mut prefix, &mut header_text, &self.scratch, false);
+                let label = line_str(&self.scratch).map_err(|_| DirectErr::NotStock)?;
+                if !coord_label(label, component) || !self.prefix.starts_with(&prefix) {
+                    return Err(DirectErr::NotStock);
+                }
+                if !rows_fit(atom, count, n_atoms) {
+                    return Err(DirectErr::NotStock);
+                }
+                for _ in 0..count {
+                    match self.lines.next_line(&mut self.scratch) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            self.lines.note_eof();
+                            return Err(DirectErr::Located(crate::error::LocatedParseError::new(
+                                crate::error::ParseError::IncompleteFrame,
+                                self.lines.line_no,
+                                frames as u64,
+                            )));
+                        }
+                        Err(()) => {
+                            return Err(DirectErr::Located(crate::error::LocatedParseError::new(
+                                crate::error::ParseError::IncompleteFrame,
+                                self.lines.line_no,
+                                frames as u64,
+                            )));
+                        }
+                    }
+                    if self.scratch.is_empty() {
+                        return Err(DirectErr::Located(crate::error::LocatedParseError::new(
+                            crate::error::ParseError::InvalidVectorLength {
+                                expected: 5,
+                                found: 0,
+                            },
+                            self.lines.line_no,
+                            frames as u64,
+                        )));
+                    }
+                    let ((xyz, row_fixed, atom_id), _) =
+                        match crate::parser::parse_coord_row_at(&self.scratch, 0, spec, default_id)
+                        {
+                            Ok(parsed) => parsed,
+                            Err(error) => {
+                                return Err(DirectErr::Located(
+                                    crate::error::LocatedParseError::new(
+                                        error,
+                                        self.lines.line_no,
+                                        frames as u64,
+                                    ),
+                                ));
+                            }
+                        };
+                    let at = atom.saturating_mul(3);
+                    if atom_id != ids[atom]
+                        || f64::from(u8::from(row_fixed[0])).to_bits() != fixed[at].to_bits()
+                        || f64::from(u8::from(row_fixed[1])).to_bits() != fixed[at + 1].to_bits()
+                        || f64::from(u8::from(row_fixed[2])).to_bits() != fixed[at + 2].to_bits()
+                    {
+                        return Err(DirectErr::NotStock);
+                    }
+                    if !reserved {
+                        if let Some(budget) = self.lines.budget {
+                            let guess = usize::try_from(budget / frame_bytes).unwrap_or(1).max(1);
+                            let want = guess
+                                .saturating_add(1)
+                                .checked_mul(n3)
+                                .ok_or(DirectErr::NotStock)?;
+                            positions.reserve(want.saturating_sub(positions.len()));
+                        }
+                        reserved = true;
+                    }
+                    positions.extend_from_slice(&xyz);
+                    atom += 1;
+                    default_id = default_id.saturating_add(1);
+                }
+            }
+            if atom != n_atoms || prefix != self.prefix {
+                return Err(DirectErr::NotStock);
+            }
+            match read_velocity_section(&mut self.lines, &mut self.scratch, &counts, spec, None) {
+                Ok(false) => {}
+                Ok(true) | Err(FrameErr::NotStock) => return Err(DirectErr::NotStock),
+                Err(FrameErr::Bad(error)) => {
+                    return Err(DirectErr::Located(crate::error::LocatedParseError::new(
+                        error,
+                        self.lines.line_no,
+                        frames as u64,
+                    )));
+                }
+                Err(FrameErr::Next(error, line)) => {
+                    return Err(DirectErr::Located(crate::error::LocatedParseError::new(
+                        error,
+                        line,
+                        frames as u64 + 1,
+                    )));
+                }
             }
             frames += 1;
-            match self.lines.next_line(&mut self.scratch)? {
-                None => break,
-                Some(_) => {
+            match self.lines.next_line(&mut self.scratch) {
+                Ok(None) => break,
+                Ok(Some(_)) => {
                     if matches!(line_kind(&self.scratch), LineKind::Text) {
                         seed.clone_from(&self.scratch);
-                    } else if self.lines.rest_is_ascii_whitespace()? {
+                    } else if self
+                        .lines
+                        .rest_is_ascii_whitespace()
+                        .map_err(|_| DirectErr::NotStock)?
+                    {
                         break;
                     } else {
-                        return Err(());
+                        return Err(DirectErr::NotStock);
                     }
                 }
+                Err(()) => return Err(DirectErr::NotStock),
             }
         }
         Ok(frames)

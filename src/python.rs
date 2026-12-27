@@ -6093,19 +6093,37 @@ fn plain_budget(path: &Path) -> Option<u64> {
     }
 }
 
+enum DirectTry {
+    Painted(ColumnSlabPack),
+    Reader(CountFail),
+    Fallback,
+}
+
 // The stock probe leaves its line window in the mimalloc arena, and the
 // last output column then faults one more huge page.
-fn try_direct_coordinate(path: &Path) -> Option<ColumnSlabPack> {
-    let budget = plain_budget(path)?;
-    let file = std::fs::File::open(path).ok()?;
-    let frame = crate::column_read::DirectFrame::open(file, Some(budget))?;
-    paint_direct_columns(frame, "", true).ok()
+fn try_direct_coordinate(path: &Path) -> DirectTry {
+    let Some(budget) = plain_budget(path) else {
+        return DirectTry::Fallback;
+    };
+    let Ok(file) = std::fs::File::open(path) else {
+        return DirectTry::Fallback;
+    };
+    let Some(frame) = crate::column_read::DirectFrame::open(file, Some(budget)) else {
+        return DirectTry::Fallback;
+    };
+    match paint_direct_columns(frame, "", true) {
+        Ok(pack) => DirectTry::Painted(pack),
+        Err(SlabFail::Reader(err)) => DirectTry::Reader(err),
+        Err(SlabFail::Message(_)) => DirectTry::Fallback,
+    }
 }
 
 #[inline(never)]
 fn compressed_slabs(path: &Path, threads: usize, shown: &str) -> Result<ColumnSlabPack, SlabFail> {
-    if let Some(pack) = try_direct_coordinate(path) {
-        return Ok(pack);
+    match try_direct_coordinate(path) {
+        DirectTry::Painted(pack) => return Ok(pack),
+        DirectTry::Reader(err) => return Err(SlabFail::Reader(err)),
+        DirectTry::Fallback => {}
     }
     let budget = plain_budget(path);
     let src = open_slab_reader(path)?;
@@ -6394,10 +6412,16 @@ fn paint_direct_columns<R: std::io::Read>(
     let n3 = n_atoms
         .checked_mul(3)
         .ok_or_else(|| fail("stock paint did not match the scan"))?;
-    // Short columns first. mimalloc puts them at the start of the huge
-    // page they fault, and the coordinate columns fit in what remains.
-    let mut atomic_numbers: Vec<u64> = Vec::with_capacity(n_atoms);
-    let mut masses: Vec<f64> = Vec::with_capacity(n_atoms);
+    // Short columns first for a single-frame paint so mimalloc puts them
+    // at the start of the huge page they fault, and the coordinate
+    // columns fit in what remains. Multi-frame direct paints defer them
+    // until all frames validate so an error on a later frame does not
+    // fault pages for unpopulated columns.
+    let (mut atomic_numbers, mut masses) = if keep_more {
+        (Vec::new(), Vec::new())
+    } else {
+        (Vec::with_capacity(n_atoms), Vec::with_capacity(n_atoms))
+    };
     let mut ids = vec![0u64; n_atoms];
     let mut positions = vec![0.0; n3];
     let mut fixed = vec![0.0; n3];
@@ -6427,7 +6451,18 @@ fn paint_direct_columns<R: std::io::Read>(
     if let Some(mut more) = rest {
         n_frames = more
             .read_rest(&mut positions, &ids, &fixed)
-            .map_err(|_| fail("stock paint did not match the scan"))?;
+            .map_err(|err| match err {
+                crate::column_read::DirectErr::NotStock => {
+                    fail("stock paint did not match the scan")
+                }
+                crate::column_read::DirectErr::Located(located) => {
+                    SlabFail::Reader(count_fail_located(&located))
+                }
+            })?;
+    }
+    if keep_more {
+        masses.reserve_exact(n_atoms);
+        atomic_numbers.reserve_exact(n_atoms);
     }
     if identity.header.natms_per_type.len() != identity.header.masses_per_type.len() {
         return Err(fail("header type counts do not match masses"));
