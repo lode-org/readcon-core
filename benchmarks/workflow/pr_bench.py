@@ -35,6 +35,11 @@ Threshold, fixed before looking at a given run:
   granule is inside the band. The granule is the usable size of a one-byte
   malloc. On a base peak of P bytes the ratio band includes
   1 + granule/P. Timing does not use that granule.
+* A memory peak of 0 is a valid result: memray sees no allocation when
+  mimalloc serves a small read from memory it already holds. 0 against 0 is
+  no change. Growth from 0 by one granule or less is no change either, and
+  growth by more than one granule is an infinite ratio, so it is a
+  significant slowdown. A drop to 0 is a ratio of 0.
 * A base-vs-head ratio (head median / base median) is a significant slowdown
   when it is above the upper bound, a significant speedup when it is below
   the lower bound, and not significant otherwise.
@@ -656,6 +661,13 @@ def time_samples_by_label(path: Path) -> dict[str, list[float]]:
     return found
 
 
+def peak_ratio(before: float, after: float, granule: int) -> float:
+    """``after / before`` for memory peaks, where ``before`` may be 0."""
+    if before > 0:
+        return after / before
+    return 1.0 if after <= granule else math.inf
+
+
 def _ratio_row(
     label: str, kind: str, earlier: list[float], later: list[float]
 ) -> float:
@@ -666,6 +678,14 @@ def _ratio_row(
         )
     med_earlier = median(earlier)
     med_later = median(later)
+    if kind == "memory":
+        ratio = peak_ratio(med_earlier, med_later, allocator_granule())
+        if math.isinf(ratio):
+            raise SystemExit(
+                f"{label}: main against itself grew from 0 to {med_later:.0f} bytes, "
+                "so it has no noise band"
+            )
+        return ratio
     if med_earlier <= 0 or med_later <= 0:
         raise SystemExit(f"{label}: non-positive median")
     return med_later / med_earlier
@@ -759,10 +779,15 @@ def _collect_memory(
         peaks = [value for rep in mem_reps for value in (snap[label] for snap in rep)]
         peak = median(peaks)
         granule = allocator_granule()
-        granule_lower, granule_upper = memory_granule_bounds(peak, granule)
         # One granule on the base peak is the smallest change memray can
         # charge. A one-byte request is one granule or less. Timing does
         # not use this width. The granule is not a timing threshold.
+        # A zero peak has no such ratio. peak_ratio applies the granule there,
+        # and the band only has to contain 1, the ratio of no change.
+        if peak > 0:
+            granule_lower, granule_upper = memory_granule_bounds(peak, granule)
+        else:
+            granule_lower = granule_upper = 1.0
         info["upper"] = max(info["upper"], granule_upper)
         info["lower"] = min(info["lower"], granule_lower)
         info["allocator_granule"] = granule
@@ -816,7 +841,9 @@ def _noise_document(n_time: int, benchmarks: dict, alpha: float | None) -> dict:
             "memory repetitions. "
             "Memory: successive one-round asv runs, odd rounds vs even rounds, then "
             "widened by one allocator granule over the median base peak. The granule "
-            "is malloc_usable_size of a one-byte malloc. Memray returns one peak per "
+            "is malloc_usable_size of a one-byte malloc. A peak of 0 is valid: growth "
+            "from 0 by more than one granule is an infinite ratio, and less is no "
+            "change. Memray returns one peak per "
             "invocation and asv does not store that scalar in samples across rounds, "
             "so memory rounds are separate asv runs. Timing does not use the granule."
         ),
@@ -961,18 +988,26 @@ def _judge(
         }
     before = median(base_samples)
     after = median(head_samples)
-    if before <= 0:
-        ratio_num = math.inf
-        ratio_text = "n/a"
-    else:
+    if kind == "memory":
+        granule = band.get("allocator_granule") or allocator_granule()
+        ratio_num = peak_ratio(before, after, granule)
+    elif before > 0:
         ratio_num = after / before
+    else:
+        ratio_num = math.nan
+    if math.isnan(ratio_num):
+        ratio_text = "n/a"
+    elif math.isinf(ratio_num):
+        # The comment action is JavaScript: parseFloat reads "Infinity", not "inf".
+        ratio_text = "Infinity"
+    else:
         ratio_text = format_lossless(ratio_num)
     upper = band["upper"]
     lower = band["lower"]
-    if math.isfinite(ratio_num) and ratio_num > upper:
+    if ratio_num > upper:
         mark = "+"
         call = "significant slowdown"
-    elif math.isfinite(ratio_num) and ratio_num < lower:
+    elif ratio_num < lower:
         mark = "-"
         call = "significant speedup"
     else:
@@ -1125,6 +1160,7 @@ def render_noise_block(noise: dict) -> str:
         "timing derivation: the widest side-median ratio, the pairwise 99th percentile, and median + 3*median absolute deviation of those side ratios are recorded below and do not set the bound",
         "timing noise band: wider upper bound and smaller lower bound of the within-run and between-run bounds",
         "memory noise band: the within-run bound, widened by one allocator granule over the median base peak. Timing does not use that granule",
+        "a memory peak of 0 is valid: growth from 0 by more than one allocator granule is an infinite ratio, and less is no change",
         "a row is significant only when the head/base median ratio is outside that benchmark's noise band",
         "a blank Change mark is not significant; the ratio is prefixed with ~",
         "+ is a significant slowdown; - is a significant speedup; ! is missing samples or no noise band",

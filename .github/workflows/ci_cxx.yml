@@ -10,11 +10,21 @@ on:
       - develop
       - "bench/**"
   pull_request:
+    types: [opened, synchronize, reopened, closed]
   workflow_dispatch:
 
+# A new push to a pull request cancels its older run, and so does closing or
+# merging it: that run joins the group and starts no job. The group takes the
+# number, because github.ref names the target branch after a merge.
+# A run on main or a tag is never cancelled.
 concurrency:
-  group: cxx-dist-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: >-
+    cxx-dist-${{
+    github.event_name == 'pull_request' &&
+    format('refs/pull/{0}/merge', github.event.pull_request.number)
+    || github.ref != 'refs/heads/main' && github.ref
+    || github.run_id }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
   contents: read
@@ -23,6 +33,7 @@ jobs:
   cxx-dist:
     runs-on: ubuntu-22.04
     name: CMake + Meson + pkg-config (no cbindgen)
+    if: github.event.action != 'closed'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 

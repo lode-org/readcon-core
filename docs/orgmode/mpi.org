@@ -166,3 +166,5 @@ readcon.write_con("out.con", mine, comm=comm, mode="mpiio")
 =.github/workflows/ci_mpi.yml= runs on MPICH and Open MPI with 1 to 4
 ranks and compares sha256 against the serial path for C, C++, Fortran,
 Python and Rust.
+=scripts/mpi_bindings_check.sh= compiles with the wrappers of the chosen launcher.
+=ci_mpi.yml= sets =MPICC= to the compiler of that MPI.

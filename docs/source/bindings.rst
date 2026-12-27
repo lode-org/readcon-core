@@ -235,7 +235,7 @@ Usage
     frames = readcon.read_con("path/to/file.con")
     positions = readcon.read_positions("path/to/file.con")  # (frames, atoms, 3)
     coords = readcon.read_coords("path/to/file.con")        # positions, masses, cell
-    coords["metadata"]              # line-2 dict per frame, or None when there is none
+    coords["metadata"]              # line-2 dict per frame, or None: only version and Å, eV
     first = readcon.read_first_frame("path/to/file.con")
     for frame in readcon.iter_con("path/to/file.con"):
         pass
@@ -1067,7 +1067,6 @@ by another tool.
 The path readers decompress the whole file into memory before they parse it.
 ``compression::open_decoded(path)`` returns the decoded bytes as a stream instead, and ``stream::ConFrameReader`` parses frames from any ``std::io::Read`` with about one frame buffered.
 Python reaches the same reader through ``iter_con(path, stream=True)``.
-
 
 Fortran (fpm ReadCon, ISO\_C\_BINDING)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
