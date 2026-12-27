@@ -10,18 +10,27 @@ on:
       - develop
       - "bench/**"
   pull_request:
+    types: [opened, synchronize, reopened, closed]
     branches: [main, develop]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# A new push to a pull request cancels its older run, and so does closing or
+# merging it: that run joins the group and starts no job. The group takes the
+# number, because github.ref names the target branch after a merge.
 concurrency:
-  group: docs-${{ github.ref }}
+  group: >-
+    docs-${{
+    github.event_name == 'pull_request' &&
+    format('refs/pull/{0}/merge', github.event.pull_request.number)
+    || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   examples:
+    if: github.event.action != 'closed'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -45,6 +54,7 @@ jobs:
         run: bash scripts/run_doc_examples.sh
 
   build:
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

@@ -153,6 +153,40 @@ class SourceDateEpochTest(unittest.TestCase):
         self.assertEqual(done.stdout.strip(), expected)
         self.assertNotEqual(done.stdout.strip(), "222")
 
+    def test_readonly_global_config_still_reads_the_commit_date(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "locked"
+            root.mkdir()
+            (root / "VERSION").write_text("9.9.9\n", encoding="utf-8")
+            _git(root, "init", "-b", "main")
+            _git(root, "add", "VERSION")
+            commit_env = {
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+                "GIT_AUTHOR_DATE": "2020-01-02T03:04:05-0600",
+                "GIT_COMMITTER_DATE": "2020-01-02T03:04:05-0600",
+            }
+            _git(root, "commit", "-m", "locked", env=commit_env)
+            expected = subprocess.run(
+                ["git", "-C", str(root), "log", "-1", "--format=%ct"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            done = _run(
+                EPOCH_SCRIPT,
+                [str(root)],
+                {
+                    "HOME": tmp,
+                    "GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                },
+            )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.strip(), expected)
+
     def test_root_owned_checkout_without_a_pin(self) -> None:
         if shutil.which("sudo") is None:
             self.skipTest("sudo is required")

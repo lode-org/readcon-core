@@ -81,8 +81,22 @@ def run(cmd: list[str], **kwargs) -> None:
         raise SystemExit(f"command failed ({proc.returncode}): {' '.join(cmd)}")
 
 
+def openmpi_allows_root_flag() -> bool:
+    # Open MPI refuses root unless this flag is given. MPICH has no such flag.
+    proc = subprocess.run(
+        ["mpirun", "--help"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    return "--allow-run-as-root" in (proc.stdout + proc.stderr)
+
+
 def mpi_launch(n: int, args: list[str]) -> list[str]:
-    return ["mpirun", "--oversubscribe", "-n", str(n), *args]
+    launch = ["mpirun", "--oversubscribe"]
+    if hasattr(os, "geteuid") and os.geteuid() == 0 and openmpi_allows_root_flag():
+        launch.append("--allow-run-as-root")
+    return [*launch, "-n", str(n), *args]
 
 
 def compile_mpi(work: Path, lib: Path, env: dict[str, str]) -> tuple[Path, Path]:
@@ -299,6 +313,9 @@ def main() -> None:
                 str(Path(mpi_lib).parent) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
             )
             env.setdefault("UCX_TLS", "tcp")
+            env.setdefault("OMPI_ALLOW_RUN_AS_ROOT", "1")
+            env.setdefault("OMPI_ALLOW_RUN_AS_ROOT_CONFIRM", "1")
+            env.setdefault("PRTE_MCA_prte_allow_run_as_root", "1")
             env.setdefault("OMPI_MCA_btl", "tcp,self")
             env.setdefault("OMPI_MCA_pml", "ob1")
             cxx_bin, fort_bin = compile_mpi(work, Path(mpi_lib), env)

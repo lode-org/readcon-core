@@ -101,7 +101,13 @@ def _sync_uncommitted(src: Path, dst: Path) -> None:
             target.unlink(missing_ok=True)
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src / rel, target)
+        source = src / rel
+        if source.is_dir() and not source.is_symlink():
+            if target.exists():
+                shutil.rmtree(target)
+            shutil.copytree(source, target, symlinks=True)
+            continue
+        shutil.copy2(source, target)
 
 
 def _isolated_clean_repo(tmp_path: Path) -> Path:
