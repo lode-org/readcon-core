@@ -1,0 +1,2 @@
+The C++ source archives include the C and C++ consumers, shared library
+check and data files needed for =meson setup -Dwith_tests=true=.

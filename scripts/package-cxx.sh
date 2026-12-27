@@ -6,9 +6,10 @@
 #   readcon-core-cxx-$VERSION/
 #     Cargo.toml Cargo.lock VERSION src/ include/ build.rs
 #     CMakeLists.txt cmake/ meson.build meson_options.txt
-#     scripts/meson_cargo_build.py
+#     scripts/meson_cargo_build.py scripts/check_shared_library_identity.py
+#     tests/c/ tests/meson-wrap/ tests/cmake-project/
 #     examples/c_api_sample.c examples/cpp_api_sample.cpp examples/meson.build
-#     resources/test/tiny_multi_cuh2.con
+#     resources/test/ resources/conformance/ and the Rust test fixtures
 #     LICENSE README.cxx.md
 #     [.cargo/config.toml + vendor/ when --vendor]
 #
@@ -257,8 +258,8 @@ directory = "vendor"
 EOF
 fi
 
-# Drop crate-only trees. Keep CMake/Meson consume tests.
-rm -rf "$DEST/tests" "$DEST/bench" "$DEST/benches" "$DEST/benchmarks" "$DEST/fuzz" \
+# Cargo.toml selects the Meson consumers and fixtures under tests/ and bench/.
+rm -rf "$DEST/benches" "$DEST/benchmarks" "$DEST/fuzz" \
     "$DEST/julia" "$DEST/fortran" "$DEST/docs" "$DEST/addl" || true
 # The wrap digest names this archive. Leaving that file inside the archive
 # makes the digest change every time the file is updated.

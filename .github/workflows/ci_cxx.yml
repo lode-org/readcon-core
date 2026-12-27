@@ -133,6 +133,11 @@ jobs:
             echo "cxx tarball must not ship cbindgen.toml or a cbindgen binary" >&2
             exit 1
           fi
+          mkdir -p build/cxx-source
+          tar -xzf "$TAR" --strip-components=1 -C build/cxx-source
+          meson setup build/meson-tarball build/cxx-source --buildtype=release -Dwith_tests=true
+          meson compile -C build/meson-tarball
+          meson test -C build/meson-tarball --no-rebuild --print-errorlogs
           SHA=$(sha256sum "$TAR" | awk '{print $1}')
           cmake -S tests/cmake-project -B build/cmake-tarball \
             -DREADCON_CORE_FETCH_URL="$TAR" \
