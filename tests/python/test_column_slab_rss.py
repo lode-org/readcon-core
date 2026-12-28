@@ -4,7 +4,10 @@ This is a correctness check of the resident set, not a timing benchmark.
 The plain file is 50 frames of 40000 atoms. Coordinates change on every
 frame, so the read does not take the repeated-tile path. The copying
 fill sits within about 8 MB of read_con, so the plain-file bound is
-read_con minus 20 MB. A fresh interpreter measures each sample.
+read_con minus 20 MB. A fresh interpreter measures each sample. A sample
+is the peak minus the resident set right before the read. It starts from
+the same mapped pages in every interpreter, also when another process has
+read its memory.
 """
 
 from __future__ import annotations
@@ -22,8 +25,11 @@ _PLAIN_MARGIN_KB = 20 * 1024
 
 _CHILD = textwrap.dedent(
     """
+    import ctypes
     import hashlib
+    import os
     import sys
+    import time
 
     import numpy as np
 
@@ -34,12 +40,100 @@ _CHILD = textwrap.dedent(
     n_frames = int(n_frames)
     n_atoms = int(n_atoms)
 
-    def vmhwm() -> int:
+    def status(key) -> int:
         with open("/proc/self/status", encoding="ascii") as handle:
             for line in handle:
-                if line.startswith("VmHWM:"):
+                if line.startswith(key + ":"):
                     return int(line.split()[1])
-        raise SystemExit("VmHWM missing")
+        raise SystemExit(key + " missing")
+
+    # GitHub's runner agent reads each new process through /proc/<pid>/mem
+    # for about 0.1 s after the import. That maps library pages here, which
+    # VmHWM counts. It also maps the zero page into untouched parts of the
+    # mimalloc arena, and the first write there then takes 4 KiB instead of
+    # a 2 MiB huge page, which hides a read that touches one more of them.
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+    huge = 2 * 1024 * 1024
+
+    def mappings() -> list:
+        found = []
+        with open("/proc/self/smaps", encoding="utf-8") as handle:
+            for line in handle:
+                words = line.split()
+                if words[0] == "VmFlags:":
+                    found.append((low, high, perms, name, words[1:]))
+                elif not words[0].endswith(":"):
+                    low, high = (int(end, 16) for end in words[0].split("-"))
+                    perms = words[1]
+                    name = line.split(None, 5)[5].strip() if len(words) > 5 else ""
+        return found
+
+    def unmap(low, size) -> None:
+        # 4 is MADV_DONTNEED.
+        if libc.madvise(low, size, 4) != 0:
+            raise SystemExit("madvise: " + os.strerror(ctypes.get_errno()))
+
+    def give_back_zero_pages() -> int:
+        # In the top byte of a pagemap entry, 0x80 is present, 0x40 is
+        # swapped, and 0x01 is mapped only here, which a zero page never is.
+        # A chunk without a page of its own reads as zeros either way.
+        given = 0
+        with open("/proc/self/pagemap", "rb", buffering=0) as handle:
+            for low, high, _, _, flags in mappings():
+                if "hg" not in flags:
+                    continue
+                for at in range(-(-low // huge) * huge, high // huge * huge, huge):
+                    handle.seek(at // 4096 * 8)
+                    tops = handle.read(huge // 4096 * 8)[7::8]
+                    if any(top & 0x80 for top in tops) and not any(
+                        top & 0x41 for top in tops
+                    ):
+                        unmap(at, huge)
+                        given += 1
+        return given
+
+    def settle() -> None:
+        size = status("RssFile")
+        quiet = time.monotonic()
+        limit = quiet + 5.0
+        while (now := time.monotonic()) < limit and now - quiet < 0.15:
+            time.sleep(0.01)
+            seen = status("RssFile")
+            if give_back_zero_pages() or seen != size:
+                size = seen
+                quiet = time.monotonic()
+
+    def fix_library_pages() -> None:
+        # Every library is mapped in full, so neither the agent nor the read
+        # adds to it. The code of readcon alone is unmapped again: a read
+        # that enters more of it still counts, always from the same start.
+        home = os.path.dirname(readcon.__file__) + "/"
+        with open("/proc/self/mem", "rb", buffering=0) as handle:
+            for low, high, perms, name, _ in mappings():
+                if not (perms.startswith("r") and name.startswith("/")):
+                    continue
+                for at in range(low, high, 65536):
+                    handle.seek(at)
+                    try:
+                        handle.read(min(65536, high - at))
+                    except OSError:
+                        break
+        for low, high, perms, name, _ in mappings():
+            if perms == "r-xp" and name.startswith(home):
+                unmap(low, high - low)
+                break
+        else:
+            raise SystemExit("no code of readcon is mapped")
+
+    settle()
+    fix_library_pages()
+    with open("/proc/self/clear_refs", "w", encoding="ascii") as handle:
+        handle.write("5")
+    start = status("VmRSS")
+
+    def vmhwm() -> int:
+        return status("VmHWM") - start
 
     digest = ""
     copies = 0
