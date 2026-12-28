@@ -320,14 +320,17 @@ The [[https://github.com/lode-org/readcon-core/tree/008d3982e89a37b0980a52a883d4
 =1M= label counts atoms in that frame. The files entered the repository
 after the release. A later checkout can contain the same measurements.
 
-From the root of a checkout that contains the record, read the table
-and its host file together.
+Read the table and its host file together. Run this example from the
+root of a checkout that contains the record, or set =READCON_TUT_ROOT=
+to that directory.
 
 #+begin_src python
 import json
+import os
 from pathlib import Path
 
-record = Path("bench/h2h/million/v0.27.2")
+root = Path(os.environ.get("READCON_TUT_ROOT", Path.cwd()))
+record = root / "bench/h2h/million/v0.27.2"
 table = json.loads((record / "cross-format.json").read_text())
 host = json.loads((record / "host.json").read_text())
 assert table["measured_commit"] == host["commit"]
