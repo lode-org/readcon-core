@@ -286,6 +286,7 @@ fn is_fresh(path: &Path) -> bool {
 fn usable(path: &Path, python_extension: bool) -> bool {
     path.is_file()
         && is_fresh(path)
+        && !exports_symbol(path, "rkr_mpi_write_block_f")
         && exports_symbol(path, "PyInit_readcon") == python_extension
         && (python_extension || exports_symbol(path, "rkr_library_version"))
 }
@@ -382,27 +383,15 @@ fn accepted_corpus_rewrites_are_byte_identical() {
         }
     }
     let (plain, python) = binding_libraries();
-    let mut lib_path = plain.parent().unwrap_or(Path::new(".")).to_path_buf();
-    if let Some(py_parent) = python.parent()
-        && py_parent != lib_path.as_path()
-    {
-        lib_path = PathBuf::from(format!("{}:{}", lib_path.display(), py_parent.display()));
-    }
+    // Keep the launcher's search path for dependencies such as libmpi.
+    // The driver selects a different ReadCon directory for each binding.
     let script = repo_root().join("tests/cross_binding_rewrite.py");
     let mut cmd = Command::new("python3");
     cmd.arg(&script)
         .env("READCON_CORE_LIB", &plain)
-        .env("READCON_PYTHON_LIB", &python)
-        .env("LD_LIBRARY_PATH", &lib_path);
+        .env("READCON_PYTHON_LIB", &python);
     if let Some(mpi_lib) = mpi_library() {
-        let mut path = lib_path.clone();
-        if let Some(parent) = mpi_lib.parent()
-            && parent != path.as_path()
-        {
-            path = PathBuf::from(format!("{}:{}", parent.display(), path.display()));
-        }
-        cmd.env("READCON_MPI_LIB", &mpi_lib)
-            .env("LD_LIBRARY_PATH", &path);
+        cmd.env("READCON_MPI_LIB", mpi_lib);
     }
     let status = cmd
         .status()

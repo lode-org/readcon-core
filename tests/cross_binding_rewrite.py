@@ -98,6 +98,7 @@ def compile_mpi(work: Path, lib: Path, env: dict[str, str]) -> tuple[Path, Path]
             f"-I{ROOT / 'include'}",
             str(ROOT / "examples" / "eon_mpi_band.cpp"),
             f"-L{lib_dir}",
+            str(work / "check_readcon_library.o"),
             "-lreadcon_core",
             "-ldl",
             "-lpthread",
@@ -148,6 +149,7 @@ def compile_mpi(work: Path, lib: Path, env: dict[str, str]) -> tuple[Path, Path]
             str(mpi_obj),
             str(base),
             f"-L{lib_dir}",
+            str(work / "check_readcon_library.o"),
             "-lreadcon_core",
             "-ldl",
             "-lpthread",
@@ -213,6 +215,17 @@ def show_diff(label: str, expected: bytes, actual: bytes) -> None:
     sys.stderr.writelines(diff)
 
 
+def library_env(lib: Path) -> dict[str, str]:
+    """Prefer one ReadCon build while retaining the runtime's dependencies."""
+    env = os.environ.copy()
+    search = [str(lib.parent)]
+    if env.get("LD_LIBRARY_PATH"):
+        search.append(env["LD_LIBRARY_PATH"])
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(search)
+    env["READCON_CORE_LIB"] = str(lib)
+    return env
+
+
 def main() -> None:
     lib = Path(os.environ["READCON_CORE_LIB"])
     py_lib = Path(os.environ.get("READCON_PYTHON_LIB", str(lib)))
@@ -224,14 +237,25 @@ def main() -> None:
     if not files:
         raise SystemExit("manifest has no accepted files")
 
-    env = os.environ.copy()
+    env = library_env(lib)
     lib_dir = str(lib.parent)
-    env["LD_LIBRARY_PATH"] = lib_dir + os.pathsep + env.get("LD_LIBRARY_PATH", "")
-    env["READCON_CORE_LIB"] = str(lib)
     env["READCON_CORE_ROOT"] = str(ROOT)
 
     with tempfile.TemporaryDirectory(prefix="readcon-rewrite-") as tmp:
         work = Path(tmp)
+        run(
+            [
+                "cc",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-c",
+                str(ROOT / "tests" / "c" / "check_readcon_library.c"),
+                "-o",
+                str(work / "check_readcon_library.o"),
+            ],
+            env=env,
+        )
         py_dir = work / "pyimport"
         py_dir.mkdir()
         shutil.copy(py_lib, py_dir / "readcon.so")
@@ -246,8 +270,10 @@ def main() -> None:
                 f"-I{ROOT / 'include'}",
                 str(ROOT / "tests" / "c" / "rewrite_corpus.c"),
                 f"-L{lib_dir}",
+                str(work / "check_readcon_library.o"),
                 "-lreadcon_core",
                 *py_link,
+                "-ldl",
                 "-lpthread",
                 "-o",
                 str(cc),
@@ -278,8 +304,10 @@ def main() -> None:
                 str(ROOT / "tests" / "fortran" / "rewrite_corpus.f90"),
                 str(work / "readcon.o"),
                 f"-L{lib_dir}",
+                str(work / "check_readcon_library.o"),
                 "-lreadcon_core",
                 *py_link,
+                "-ldl",
                 "-lpthread",
                 "-lstdc++",
                 "-o",
@@ -289,19 +317,21 @@ def main() -> None:
         )
 
         julia_snippet = (
-            "using ReadCon\nframes = read_con(ARGS[1])\nwrite_con(ARGS[2], frames)\n"
+            "using ReadCon, Libdl\n"
+            "frames = read_con(ARGS[1])\n"
+            "loaded = Libdl.dlpath(ReadCon._get_lib())\n"
+            '@assert samefile(loaded, ENV["READCON_CORE_LIB"]) loaded\n'
+            "write_con(ARGS[2], frames)\n"
         )
 
         mpi_lib = os.environ.get("READCON_MPI_LIB")
         cxx_bin = fort_bin = None
         if mpi_lib:
-            env["LD_LIBRARY_PATH"] = (
-                str(Path(mpi_lib).parent) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
-            )
-            env.setdefault("UCX_TLS", "tcp")
-            env.setdefault("OMPI_MCA_btl", "tcp,self")
-            env.setdefault("OMPI_MCA_pml", "ob1")
-            cxx_bin, fort_bin = compile_mpi(work, Path(mpi_lib), env)
+            mpi_env = library_env(Path(mpi_lib))
+            mpi_env.setdefault("UCX_TLS", "tcp")
+            mpi_env.setdefault("OMPI_MCA_btl", "tcp,self")
+            mpi_env.setdefault("OMPI_MCA_pml", "ob1")
+            cxx_bin, fort_bin = compile_mpi(work, Path(mpi_lib), mpi_env)
 
         mismatches = 0
         for src in files:
@@ -315,12 +345,15 @@ def main() -> None:
                     sys.executable,
                     "-c",
                     (
-                        "import readcon, sys\n"
+                        "import os, readcon, sys\n"
+                        "if not os.path.samefile(readcon.__file__, sys.argv[3]):\n"
+                        "    raise SystemExit(f'Unexpected extension: {readcon.__file__}')\n"
                         "frames = readcon.read_con(sys.argv[1])\n"
                         "readcon.write_con(sys.argv[2], frames)\n"
                     ),
                     str(src),
                     str(py_out),
+                    str(py_dir / "readcon.so"),
                 ],
                 env=env,
             )
@@ -345,7 +378,9 @@ def main() -> None:
                     show_diff(f"{label} {src.name}", py_bytes, got)
             print(f"ok {src.name} ({len(py_bytes)} bytes)")
             if cxx_bin is not None and fort_bin is not None:
-                mismatches += mpi_rewrites(src, py_bytes, work, env, cxx_bin, fort_bin)
+                mismatches += mpi_rewrites(
+                    src, py_bytes, work, mpi_env, cxx_bin, fort_bin
+                )
 
     if mismatches:
         raise SystemExit(f"{mismatches} rewrite(s) were not byte-identical")
