@@ -257,14 +257,15 @@ Usage
             if atom.has_velocity:
                 print(atom.vx, atom.vy, atom.vz)
 
-    # Construct frames (v0.4.0+)
-    atom = readcon.Atom(symbol="Cu", x=0.0, y=0.0, z=0.0,
+    # Supply masses in atomic mass units for the ASE round trip.
+    atom = readcon.Atom(symbol="Cu", x=0.0, y=0.0, z=0.0, mass=63.546,
                         fixed=[False, False, False], atom_id=1)
     frame = readcon.ConFrame(cell=[10.0, 10.0, 10.0],
                              angles=[90.0, 90.0, 90.0],
                              atoms=[atom])
     frame.metadata["generator"] = "my-tool 1.0"
-    frame.atoms.append(readcon.Atom(symbol="H", x=1.0, y=0.0, z=0.0))
+    frame.atoms.append(readcon.Atom(symbol="H", x=1.0, y=0.0, z=0.0,
+                                    mass=1.008, atom_id=2))
 
     # Write frames (with optional precision)
     readcon.write_con("output.con", frames)
@@ -278,6 +279,8 @@ Usage
     # ASE conversion (v0.4.0+, requires ase)
     ase_atoms = frame.to_ase()
     frame2 = readcon.ConFrame.from_ase(ase_atoms)
+    assert [(a.symbol, a.mass) for a in frame2] == [("Cu", 63.546), ("H", 1.008)]
+    assert not frame2.has_velocities
 
     # Symbol <-> Z (H..U, ceiling Z = 92; D/T -> 1; unknown -> 0 / "X")
     readcon.symbol_to_atomic_number("Fe")   # 26
