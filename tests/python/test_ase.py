@@ -1,4 +1,5 @@
 import os
+import warnings
 
 import pytest
 
@@ -147,6 +148,22 @@ class TestAseVelocities:
         assert frame.has_velocities
         assert frame.atoms[0].vx == pytest.approx(0.1)
         assert frame.atoms[1].vz == pytest.approx(0.6)
+
+    def test_missing_momenta_with_zero_masses(self):
+        atoms = ase.Atoms(
+            "CuH", positions=[[0, 0, 0], [1, 0, 0]], masses=[0.0, 0.0], cell=[10] * 3
+        )
+        assert not atoms.has("momenta")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            frame = readcon.ConFrame.from_ase(atoms)
+        assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+        assert not frame.has_velocities
+        assert [atom.mass for atom in frame] == [0.0, 0.0]
+        for atom in frame:
+            assert not atom.has_velocity
+            assert (atom.vx, atom.vy, atom.vz) == (None, None, None)
+        assert not frame.to_ase().has("momenta")
 
     def test_from_ase_no_velocities(self):
         atoms = ase.Atoms(

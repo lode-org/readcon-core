@@ -7997,18 +7997,17 @@ fn pyconframe_from_ase(py: Python<'_>, ase_atoms: &Bound<'_, PyAny>) -> PyResult
         (0..n_atoms).map(|i| i as u64).collect()
     };
 
-    // Extract velocities from ASE (None if not set or all zero)
-    let velocities: Option<Vec<Vec<f64>>> = ase_atoms
-        .call_method0("get_velocities")
-        .ok()
-        .and_then(|v| {
-            // get_velocities() returns None when not set
-            if v.is_none() {
-                return None;
-            }
-            v.call_method0("tolist").ok()
-        })
-        .and_then(|v| v.extract().ok());
+    // Without momenta ASE divides a synthetic zero array by the masses.
+    // A zero mass then looks like motion because NaN compares unequal to zero.
+    let has_momenta = ase_atoms
+        .call_method1("has", ("momenta",))?
+        .extract::<bool>()?;
+    let velocities: Option<Vec<Vec<f64>>> = if has_momenta {
+        let values = ase_atoms.call_method0("get_velocities")?;
+        Some(values.call_method0("tolist")?.extract()?)
+    } else {
+        None
+    };
 
     let has_velocities = velocities
         .as_ref()
