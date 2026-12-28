@@ -345,27 +345,58 @@ intervals; it is not part of the PR gate.
 Head to head
 ------------
 
-``benchmarks/workflow/Snakefile`` target ``h2h`` runs one rule per reader.
-Each rule calls an asv class under ``bench/h2h/asv/``.
-The class sets ``timeout = 600`` and defines ``time_*`` and ``track_*`` methods.
-Measured numbers come from those rules.
-The same-file table reads one con file: readcon from C, Fortran, and Python, the upstream eon client, eon Python, and the Atomic Simulation Environment (ASE) with the eon format.
-The nearest-native table reads different files that carry the same atoms and the same cell.
-NumPy reads an npy coordinate array, which has no cell.
-ASE and chemfiles read extended xyz.
-``OVITO`` reads extended xyz.
-pymatgen reads a POSCAR.
-MDAnalysis reads a PDB file with a CRYST1 record.
-``scripts/check_version_sot.sh`` scans the tree for the package version string.
-It allows that string only in a fixed list of packaging files and in ``docs/source`` rst pages.
-A file outside that list fails the scan.
-The 207 library tests do not run that scan.
-A row passes only when the atom count, the cell, and the coordinates match.
-NumPy has no cell, so that row fails the cell check.
-The host line is Intel Xeon Processor, the ``uname -m`` value, ``nproc``, and the memory total.
-Every arm is pinned with ``taskset -c 0``.
-The in-process Python read and the fresh-process Python read are separate rows.
-The measured medians are in ``bench/h2h/SUMMARY.md``.
+The `reader comparison <https://github.com/lode-org/readcon-core/blob/008d3982e89a37b0980a52a883d419bf8e168e12/bench/h2h/SUMMARY.md>`_ asks two questions.
+
+- How fast can each reader load the same CON file? Compare the C,
+  Fortran and Python interfaces with the eOn client, eOn Python and
+  ASE. Choose the Python row that matches how you run your code. A
+  fresh process pays for startup on every read.
+
+- What does it cost to load the same geometry in each program's native
+  format? Check the atom count, cell and coordinates before comparing
+  times. The NumPy array preserves the positions but omits the cell.
+  That row cannot tell you how fast a program loads a periodic system.
+
+The ``h2h`` target in ``benchmarks/workflow/Snakefile`` runs one rule per
+reader. The asv classes in ``bench/h2h/asv/`` record times and check the
+results. The published comparison pins each reader to CPU 0 and reports
+the median and interquartile range of six repeats.
+
+Which revision did the million-atom run measure?
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The `v0.27.2 record <https://github.com/lode-org/readcon-core/tree/008d3982e89a37b0980a52a883d419bf8e168e12/bench/h2h/million/v0.27.2>`_ contains one frame with 1,000,000 atoms. The
+``1M`` label counts atoms in that frame. The files entered the repository
+after the release. A later checkout can contain the same measurements.
+
+From the root of a checkout that contains the record, read the table
+and its host file together.
+
+.. code:: python
+
+    import json
+    from pathlib import Path
+
+    record = Path("bench/h2h/million/v0.27.2")
+    table = json.loads((record / "cross-format.json").read_text())
+    host = json.loads((record / "host.json").read_text())
+    assert table["measured_commit"] == host["commit"]
+    assert table["tree"] == host["tree"]
+    print(table["measured_commit"])
+    for frame in table["frames"]:
+        print(frame["structure"], frame["n_frames"], frame["n_atoms"])
+
+The second line reads ``1M 1 1000000``. Compare the first line with
+``git rev-parse 'v0.27.2^{commit}'`` in a checkout with the release tags.
+Use the measured commit when citing a result. A matching host file
+alone cannot tie the result to a different release.
+
+The ``million`` target in ``bench/h2h/Snakefile`` writes a separate result
+directory for each revision. It can mark an older record as superseded
+once it has written the new table. For timing comparisons, match the
+reader, format, operation and cache setting. The recorded ``cold`` runs
+request a cache drop before the timed read. The driver does not check
+whether that request succeeded.
 
 Reproduce (one place)
 ---------------------
