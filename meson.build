@@ -247,11 +247,31 @@ if get_option('with_tests')
         build_by_default: true,
         build_always_stale: true,
     )
+    _test_deps = [cargo_test_build]
+    _test_env = {}
+    # The C++ source archive contains the binding consumers only. Full
+    # checkouts also exercise the Linux PyO3 and allocator integration tests.
+    if host_machine.system() == 'linux' and fs.is_file(_msproot / 'tests/python_rlib_dlopen.rs')
+        _fixture_manifest = 'cargo-test-fixtures.sha256'
+        _test_deps += [custom_target(
+            'readcon-test-consumers',
+            output: _fixture_manifest,
+            command: [
+                _py, files('tests/consumer_fixtures/stage.py'),
+                'build', '@OUTPUT@', rustc_prog.full_path(),
+            ],
+            depends: cargo_test_build,
+            build_by_default: true,
+            build_always_stale: true,
+        )]
+        _test_env = {'READCON_MESON_TEST_FIXTURES': _mbproot / _fixture_manifest}
+    endif
     test(
         'cargo-tests',
         cargo_prog,
         args: _test_args,
-        depends: cargo_test_build,
+        depends: _test_deps,
+        env: _test_env,
         timeout: 300,
     )
     c_golden = executable(

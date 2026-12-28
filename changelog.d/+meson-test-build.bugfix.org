@@ -1,2 +1,6 @@
 With =-Dwith_tests=true=, =meson compile= builds the Rust test binaries.
-The full locked Cargo suite keeps its 300 second limit in =meson test=.
+On Linux it also builds the Python consumer and the static and shared
+allocator fixtures. The tests verify the file digests before they inspect
+the symbols, relocations and Python imports. The full locked Cargo suite
+keeps its 300 second limit in =meson test=. Running =cargo test= directly
+builds the same fixtures as part of the tests.

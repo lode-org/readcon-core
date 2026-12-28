@@ -8,6 +8,13 @@ use std::path::Path;
 use std::process::Command;
 
 #[cfg(target_os = "linux")]
+#[path = "consumer_fixtures/allocator.rs"]
+mod allocator;
+#[cfg(target_os = "linux")]
+#[path = "consumer_fixtures/work.rs"]
+mod work;
+
+#[cfg(target_os = "linux")]
 static BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(target_os = "linux")]
@@ -94,45 +101,8 @@ fn alloc_work(name: &str) -> std::path::PathBuf {
 #[test]
 fn static_archive_does_not_install_mimalloc() {
     let _build = lock_build();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let work = alloc_work("staticlib-system-alloc");
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work).expect("workdir");
-    let status = Command::new("python3")
-        .arg(root.join("scripts/meson_cargo_build.py"))
-        .args([
-            "--cargo",
-            "cargo",
-            "--src-root",
-            root.to_str().unwrap(),
-            "--target-dir",
-            work.join("cargo-target").to_str().unwrap(),
-            "--profile",
-            "release",
-            "--separate-crate-types",
-            "--cdylib-features",
-            "capi,mimalloc-allocator",
-            "--staticlib-features",
-            "capi,static_system_alloc",
-            "--staticlib-no-lto",
-            "--cxx-link-features",
-            "zstd,chemfiles",
-            "--meson-cc-file-env",
-            "READCON_MESON_CC_FILE",
-            "--meson-link-args-file-env",
-            "READCON_MESON_LINK_ARGS_FILE",
-            "--shared-name",
-            "libreadcon_core.so",
-            "--static-name",
-            "libreadcon_core.a",
-            "--out-shared",
-            work.join("libreadcon_core.so").to_str().unwrap(),
-            "--out-static",
-            work.join("libreadcon_core.a").to_str().unwrap(),
-        ])
-        .status()
-        .expect("meson cargo build");
-    assert!(status.success(), "staticlib build failed");
+    let name = "staticlib-system-alloc";
+    let work = work::build_or_verify(name, alloc_work(name), allocator::meson);
     let archive = work.join("libreadcon_core.a");
     let hits = defined_mimalloc(&archive);
     assert!(
@@ -146,33 +116,8 @@ fn static_archive_does_not_install_mimalloc() {
 #[test]
 fn cmake_static_archive_does_not_install_mimalloc() {
     let _build = lock_build();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let work = alloc_work("cmake-static-system-alloc");
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work).expect("workdir");
-    let configure = Command::new("cmake")
-        .args([
-            "-S",
-            root.to_str().unwrap(),
-            "-B",
-            work.to_str().unwrap(),
-            "-DREADCON_CORE_INSTALL_BOTH_STATIC_SHARED=OFF",
-            "-DBUILD_SHARED_LIBS=OFF",
-            "-DCMAKE_BUILD_TYPE=debug",
-        ])
-        .status()
-        .expect("cmake");
-    assert!(configure.success(), "cmake configure failed");
-    let built = Command::new("cmake")
-        .args([
-            "--build",
-            work.to_str().unwrap(),
-            "--target",
-            "cargo-build-readcon-core",
-        ])
-        .status()
-        .expect("cmake build");
-    assert!(built.success(), "cmake static archive build failed");
+    let name = "cmake-static-system-alloc";
+    let work = work::build_or_verify(name, alloc_work(name), allocator::cmake_static);
     let archive = work.join("cargo-target/debug/libreadcon_core.a");
     assert!(archive.is_file(), "missing {}", archive.display());
     let hits = defined_mimalloc(&archive);
@@ -186,32 +131,8 @@ fn cmake_static_archive_does_not_install_mimalloc() {
 #[test]
 fn cmake_both_libraries_archive_does_not_install_mimalloc() {
     let _build = lock_build();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let work = alloc_work("cmake-both-system-alloc");
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work).expect("workdir");
-    // The default installs both libraries. Do not force the static-only option.
-    let configure = Command::new("cmake")
-        .args([
-            "-S",
-            root.to_str().unwrap(),
-            "-B",
-            work.to_str().unwrap(),
-            "-DCMAKE_BUILD_TYPE=debug",
-        ])
-        .status()
-        .expect("cmake");
-    assert!(configure.success(), "cmake configure failed");
-    let built = Command::new("cmake")
-        .args([
-            "--build",
-            work.to_str().unwrap(),
-            "--target",
-            "cargo-build-readcon-core",
-        ])
-        .status()
-        .expect("cmake build");
-    assert!(built.success(), "cmake both-libraries build failed");
+    let name = "cmake-both-system-alloc";
+    let work = work::build_or_verify(name, alloc_work(name), allocator::cmake_both);
     let archive = work.join("cargo-target/debug/libreadcon_core.a");
     assert!(archive.is_file(), "missing {}", archive.display());
     let hits = defined_mimalloc(&archive);
