@@ -12560,7 +12560,8 @@ fn warn_type_numbers(py: Python<'_>, frames: &[ConFrame]) -> PyResult<()> {
          elements as topology.",
         shown.join(", "),
     );
-    let text = std::ffi::CString::new(text).expect("no NUL in the message");
+    let text = std::ffi::CString::new(text)
+        .map_err(|err| PyValueError::new_err(format!("warning contains NUL byte: {err}")))?;
     let category = py.get_type::<pyo3::exceptions::PyUserWarning>();
     PyErr::warn(py, &category, &text, 1)
 }
