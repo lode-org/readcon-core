@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file. See [conven
 
 <!-- towncrier release notes start -->
 
-## v0.28.0 - 2026-12-26
+## v0.28.0 - 2026-12-29
 
 ### Features
 
@@ -62,6 +62,8 @@ All notable changes to this project will be documented in this file. See [conven
 - `scripts/source-date-epoch.sh` reads the commit date when the global git
   config cannot be written. It marks the checkout as `safe.directory` on
   each git lookup instead of saving that setting in the global config.
+- `meson install --tags runtime` installs `libreadcon_core.dylib` on macOS.
+  Meson leaves `.dylib` untagged, so macOS `--tags=runtime` wheels omitted it.
 
 ### Improved Documentation
 
