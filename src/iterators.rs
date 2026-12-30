@@ -4445,7 +4445,8 @@ type ColumnsWithMetadata = (CoordColumns, Option<Vec<types::FrameMeta>>);
 /// [`read_coord_columns`] and the line-2 metadata of every frame.
 ///
 /// The metadata is `None` for a certified file. The column walker certifies
-/// a frame only when line 2 is no JSON or holds the format's own keys alone.
+/// a frame only when line 2 is no JSON or holds the version alone, or with
+/// the units angstrom and eV.
 pub(crate) fn read_coord_columns_with_metadata(
     path: &Path,
     num_threads: Option<usize>,
@@ -4487,7 +4488,7 @@ pub(crate) fn read_coord_columns_with_metadata(
 ///
 /// The column walk does not apply CON-id.11. Those files use the frame parser,
 /// which does.
-fn persistent_ids_declared(bytes: &[u8]) -> bool {
+pub(crate) fn persistent_ids_declared(bytes: &[u8]) -> bool {
     let key = b"\"ids_persistent\"";
     let mut start = 0;
     while let Some(at) = bytes[start..]
@@ -6967,6 +6968,7 @@ fn piped_stock_frames(
         std::sync::Mutex::new(Vec::new());
     let ready = AtomicBool::new(false);
     let failed = AtomicBool::new(false);
+    let all_plain = AtomicBool::new(true);
     let spec = std::sync::atomic::AtomicU32::new(0);
     let row_origin = std::sync::atomic::AtomicUsize::new(0);
     let mut xyz = Vec::<f64>::with_capacity(n.saturating_mul(3));
@@ -6993,6 +6995,7 @@ fn piped_stock_frames(
                 let error = &error;
                 let ready = &ready;
                 let failed = &failed;
+                let all_plain = &all_plain;
                 let spec = &spec;
                 let row_origin = &row_origin;
                 scope.spawn(move |_| {
@@ -7086,6 +7089,7 @@ fn piped_stock_frames(
                                     ids: ids_ptr,
                                     flags: flags_ptr,
                                     atoms: atoms_ptr,
+                                    all_plain,
                                 },
                             ) {
                                 return Err(err.to_string());
@@ -7125,6 +7129,12 @@ fn piped_stock_frames(
     let positions = crate::storage_dtype::FloatArray2::from_f64_row_major(n, 3, xyz);
     let atoms = owned_initialized_atoms(atoms, n);
     crate::types::mark_uniform_symbol_drop(&atoms);
+    // The frame reads this flag from the calling thread, not from the
+    // workers that parsed the rows.
+    crate::parser::reset_sequential_plain();
+    if !all_plain.load(Ordering::Relaxed) {
+        crate::parser::note_not_sequential_plain();
+    }
     let frame = crate::types::con_frame_coords_only_with_ids(header, atoms, positions, ids);
     Ok(Some((vec![frame], alloc_s, scope_s)))
 }

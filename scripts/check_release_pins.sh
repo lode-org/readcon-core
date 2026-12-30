@@ -67,15 +67,16 @@ if grep -nE 'cargo-dist-installer.sh' "$ROOT/docs/orgmode/contributing.org" \
 else
   ok "docs do not teach cargo-dist-installer.sh"
 fi
-if grep -q -- '--default-toolchain 1.91.1' "$WF"; then
-  ok "rustup-init pins default toolchain 1.91.1"
+toolchains="$(grep -E 'uses:[[:space:]]*dtolnay/rust-toolchain@' "$WF" || true)"
+if [[ -n "$toolchains" ]] && ! grep -qvE '# 1\.91\.1$' <<<"$toolchains"; then
+  ok "release.yml installs Rust 1.91.1"
 else
-  die "rustup-init does not pin --default-toolchain 1.91.1"
+  die "release.yml does not install Rust 1.91.1 everywhere"
 fi
-if grep -q -- 'rustup default 1.91.1' "$WF"; then
-  ok "hosted runners pin default toolchain 1.91.1"
+if grep -qE '^[[:space:]]*container:' "$WF"; then
+  die "release.yml builds in a container, which dist-workspace.toml does not name"
 else
-  die "hosted runners do not pin rustup default 1.91.1"
+  ok "release.yml builds on the runners"
 fi
 
 if [[ "$fail" -ne 0 ]]; then

@@ -146,6 +146,9 @@ Branching and workflow
   and chemfiles features), and benchmark regression (one-runner ASV via
   Snakemake, memray peaks, asv-perch).
 
+- Closing or merging a pull request cancels the workflow runs of that pull request.
+  The run that closing starts does no job.
+
 Testing
 -------
 
@@ -170,6 +173,9 @@ Testing
 
 Test data lives in ``resources/test/``. Use the ``test_case!`` macro in
 integration tests to locate test files.
+
+``scripts/run_coverage_python.sh`` builds the ``zstd`` feature.
+Before ``cargo llvm-cov report``, it drops each raw profile that the llvm-profdata of the active rustc cannot merge.
 
 Profile-guided optimisation (PGO)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -227,7 +233,7 @@ Workflows
     +---------------------------+----------------------------+---------------------------------------+------------------------------------------------------------+
     | Comment benchmark results | ``ci_bench_commenter.yml`` | benchmark complete                    | Post ASV table as PR comment                               |
     +---------------------------+----------------------------+---------------------------------------+------------------------------------------------------------+
-    | Coverage                  | ``coverage.yml``           | push, PR                              | Code coverage via tarpaulin                                |
+    | Coverage                  | ``coverage.yml``           | push, PR                              | Code coverage via llvm-cov, including ``zstd``             |
     +---------------------------+----------------------------+---------------------------------------+------------------------------------------------------------+
     | Policy                    | ``policy.yml``             | push, PR, weekly                      | Commit subjects, large files, workflows, advisories        |
     +---------------------------+----------------------------+---------------------------------------+------------------------------------------------------------+
@@ -255,7 +261,8 @@ Two-workflow pattern for safe PR comments:
    The timing upper bound is the wider of the two. The timing lower bound
    uses the reciprocal when it is smaller. The false-slowdown budget is 0.01,
    split across the timing rows in this comparison. Memory keeps the within-run
-   bound, widened by one allocator granule over the median base peak.
+   bound, widened by one allocator granule over the median base peak. Growth
+   from a peak of 0 is a slowdown when it is more than one granule.
    Base vs head wall time is ``asv continuous --interleave-rounds``
    (no ``--quick``). Memory peaks are ``ray_*`` benchmarks
    (``asv_bench_memray``). Tool versions are pinned in
@@ -384,7 +391,10 @@ tarball twice from a clean target directory and fails when the sha256
 differs. Linux and macOS pack those same libraries a second time and fail
 the same check. ``scripts/reproducible-tar.sh`` dates members with
 ``SOURCE_DATE_EPOCH``, owns them as uid 0, sorts the names, and runs
-``gzip -n``. PDB files are not shipped.
+``gzip -n``. PDB files are not shipped. ``scripts/source-date-epoch.sh``
+marks the checkout as ``safe.directory`` on each git lookup and does not
+write the global git config, so the lookup still works when that config
+is read-only.
 
 cargo-dist release-PR path
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -424,7 +434,8 @@ Maintainers MUST NOT hand-edit ``release.yml`` as the long-term copy:
     bash scripts/install-cargo-dist-ci.sh
     dist generate --mode=ci
     # Re-apply action SHA pins and the checksummed install steps. dist generate
-    # rewrites release.yml to mutable tags and curl|sh.
+    # rewrites release.yml to mutable tags and curl|sh. Take out the container line
+    # and its rustup step again: dist-workspace.toml names no container.
     git add .github/workflows/release.yml dist-workspace.toml scripts/install-cargo-dist-ci.sh
 
 crates.io publish workflow and ``CARGO_REGISTRY_TOKEN``
@@ -481,6 +492,11 @@ PyPI (wheels) on the same tag
 configured (see **Initial PyPI setup** below). Transient crates.io network
 errors are mitigated with ``CARGO_HTTP_MULTIPLEXING=false`` and a one-shot
 maturin retry; tag runs are not cancelled mid-flight by concurrency.
+
+The Linux wheels include free-threaded Python 3.14.
+Free-threaded Python 3.13 gets no wheel, because PyO3 0.29 supports the free-threaded build only from Python 3.14 on.
+A wheel job that fails keeps the wheels it has finished.
+The PyPI upload runs only when the sdist and every wheel job have passed.
 
 Version files
 ~~~~~~~~~~~~~

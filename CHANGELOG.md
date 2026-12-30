@@ -5,7 +5,95 @@ All notable changes to this project will be documented in this file. See [conven
 
 <!-- towncrier release notes start -->
 
+## v0.28.0 - 2026-12-29
+
+### Features
+
+- `read_column_slabs(path, n_threads=1)` reads a CON file whose frames
+  share one atom count into one array per column: positions, masses,
+  fixed flags, cell, ids, atomic numbers, and every section some frame
+  carries. The values match `read_con`, and a frame without a section is
+  zero there, as in `columns()`. A bad file raises the error `read_con`
+  raises, with its line and frame. Unequal atom counts raise the
+  `ValueError` of `columns()`. A file with no frames gives empty arrays.
+  Standard files are streamed, so peak memory stays near `read_con`.
+
+### Bugfixes
+
+- A chemfiles import of a LAMMPS dump with a type and an element column names
+  the atoms by element.
+  It named them by type number. Without an element the number stays the symbol,
+  and Python gives a `UserWarning`.
+- A chemfiles import of a LAMMPS dump with an element column and no mass column
+  gives each atom the standard mass of its element.
+  Every atom had mass 1. A mass in the file still counts, also a mass of 1. A
+  dump with types alone still gives mass 1, because nothing in it tells the
+  element.
+- Python `write_con_string` with `start` or `stop` gives the `spec_version`
+  warning only for the frames that it writes.
+- The Python coverage run builds readcon with the `zstd` feature, so the
+  compressed extended XYZ tests can write `.zst` files.
+  The coverage environment `.venv-coverage-python` is ignored, and the
+  release-rerun test copies an untracked directory instead of failing on it.
+- The `ase-readcon` plugin reads a file without a `pbc` key as periodic on
+  every route, as the format says.
+  A read of the whole file gave no periodic direction, and a read of some
+  frames gave three.
+- The cross-binding rewrite check starts Open MPI when it runs as root.
+- The docs export keeps its private ox-rst directory in the temporary directory
+  Emacs already uses.
+- When `c++` is clang, the chemfiles build from sources finds GCC's C++
+  headers, and the rust-lld link of the static library finds `libstdc++`.
+- `ase convert` through the `ase-readcon` plugin turns a `.con` file into
+  extended XYZ, also when it has an energy.
+  The plugin gives `atom_id` as signed integers, because ASE writes no unsigned
+  ones.
+  It no longer repeats the energy in `atoms.info["energy"]`, which ASE's writer
+  refuses. Use `atoms.get_potential_energy()`. `to_ase()` keeps both.
+- `read_column_slabs` keeps one coordinate frame on one thread at or under the
+  peak memory of `read_con` at 20,000 and 70,000 atoms.
+  The line window stays at 8 KiB and is taken before the columns, and a frame
+  under 700 KiB is read in one pass whatever its atom count.
+  A larger plain file of repeated coordinate frames continues from the first
+  painted frame instead of reading the file again.
+- `read_con` keeps a charge, spin, energy, or magmom section declared
+  before velocities or forces. The values used to be dropped from the
+  atoms without an error.
+- `scripts/source-date-epoch.sh` reads the commit date when the global git
+  config cannot be written. It marks the checkout as `safe.directory` on
+  each git lookup instead of saving that setting in the global config.
+- `meson install --tags runtime` installs `libreadcon_core.dylib` on macOS.
+  Meson leaves `.dylib` untagged, so macOS `--tags=runtime` wheels omitted it.
+
+### Improved Documentation
+
+- The Org export keeps the committed spacing and numbering of the manual pages
+  across Org 9.3 and Org 9.7.
+- The manual pages carry a description and share one structure preview image
+  for link cards.
+
+### Misc
+
+- Closing or merging a pull request cancels its workflow runs.
+  The closed run starts no job.
+- The MPI bindings check uses the compiler wrappers of the chosen launcher.
+- The Python coverage report drops raw profiles that rustc's llvm-profdata
+  cannot merge.
+  A profile from another LLVM version stopped the whole merge.
+- The benchmark noise check accepts a memory peak of 0.
+  No change on a zero peak stays inside the band.
+  The path-read timing writes a valid file before it reads it.
+- The release dist archives are built on the runners without a container.
+
+
 ## v0.27.4 - 2026-12-25
+
+### Deprecations and Removals
+
+- There are no wheels for free-threaded Python 3.13 any more, because PyO3 0.29
+  supports the free-threaded build only from Python 3.14 on. A source build
+  stops there too. The wheels for free-threaded Python 3.14 and for Python 3.13
+  with the global interpreter lock stay.
 
 ### Features
 
@@ -14,6 +102,8 @@ All notable changes to this project will be documented in this file. See [conven
   Without it the file is the same as before.
 
 ### Bugfixes
+
+- The Meson wrap for the C++ sources records the SHA-256 of the published `readcon-core-cxx-0.27.4.tar.gz`.
 
 - The rlib consumer test takes its pyo3 version from Cargo.toml, so
   the offline consumer build uses the pyo3 this crate already fetched.
@@ -41,8 +131,8 @@ All notable changes to this project will be documented in this file. See [conven
   A write lost the energy and the forces of the calculator, and for one element
   also `info`, the periodic flags, the direction of the cell vectors and the
   constraints of every image but the first.
-  A write stores the results the calculator already has and never starts a
-  calculation.
+  A write stores the results the calculator already has and starts no
+  calculation in an ASE `Calculator`.
 - A chemfiles import keeps every mass of a symbol. It used to give all atoms of
   a symbol one mass, so a structure with H and D came out with H alone or D
   alone. An atom without a mass takes the mass of its symbol, as before.
@@ -2484,6 +2574,7 @@ All notable changes to this project will be documented in this file. See [conven
 - (**version**) v0.1.0 - (fd6972a) - *HaoZeke*
 
 <!-- [[[cog exec(open("scripts/cog_inline.py").read()); emit_changelog_links(cog)]]] -->
+[v0.28.0]: https://github.com/lode-org/readcon-core/compare/v0.27.4...v0.28.0
 [v0.27.4]: https://github.com/lode-org/readcon-core/compare/v0.27.3...v0.27.4
 [v0.27.3]: https://github.com/lode-org/readcon-core/compare/v0.27.2...v0.27.3
 [v0.27.2]: https://github.com/lode-org/readcon-core/compare/v0.27.1...v0.27.2

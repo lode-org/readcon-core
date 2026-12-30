@@ -83,7 +83,7 @@ Python
     import readcon
 
     # Library version
-    print(readcon.__version__)       # e.g. "0.27.4"
+    print(readcon.__version__)       # e.g. "0.28.0"
     print(readcon.CON_SPEC_VERSION)  # 4
 
     # Per-frame version (from parsed file)
@@ -551,10 +551,18 @@ mass. Velocities, forces, a per-axis mask, and units other than Angstrom,
 eV and amu use the frame objects.
 
 A write stores the energy and the forces that ``atoms.calc`` already has for
-the current positions. It never starts a calculation, so call
-``atoms.get_forces()`` first when the file should have them. For a file that
+the current positions. It starts no calculation, so call
+``atoms.get_forces()`` first when the file should have them. A calculator
+that lacks ASE's ``calculation_required`` or ``get_property`` cannot say what
+it has, so a write asks it for both values. For a file that
 is only a starting geometry for another program, set ``atoms.calc = None``:
 eOn, for one, uses the energy and the forces of a file that has both.
+
+The energy of a file is a result of ``atoms.calc`` and is not in
+``atoms.info``, so ``ase convert -i readcon-con in.con out.extxyz`` writes it.
+A file without a ``pbc`` key is periodic in all three directions
+(``CON-cell.3``). ASE's own ``eon`` reader gives such a file no periodic
+direction.
 
 Column 5 is the per-atom array ``atom_id``. A read sets
 ``atoms.arrays["atom_id"]``. A write puts that array back into column 5.
@@ -643,6 +651,12 @@ then raises ``OSError``. Call ``columns()`` first.
 
 ``write_columns`` writes that dict. Every atom uses ``symbol``. The arrays
 are borrowed once. There is no per-atom Python loop.
+
+``read_column_slabs(path, n_threads=1)`` reads a file whose frames share one atom count straight into those column arrays, without building the frame list.
+The values match ``read_con``.
+A section that some frame carries is present, and a frame without it is zero there.
+A bad file raises the error ``read_con`` raises, and frames with different atom counts raise the ``ValueError`` of ``columns()``.
+``n_threads`` below 2 keeps the read on the calling thread.
 
 ``read_positions`` is the path form of the same buffer. The returned
 array views it: ``base`` is that buffer and ``OWNDATA`` is false.
@@ -1333,7 +1347,6 @@ Foreign formats are a separate how-to track:
 - Explanation: :doc:`chemfiles-explain`
 
 - Reference: :doc:`chemfiles-reference`
-
 
 Exact numeric CON output from C
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

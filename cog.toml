@@ -46,6 +46,8 @@ fix = { changelog_title = "Bug Fixes" }
 feat = { changelog_title = "Features" }
 # Git default revert subjects are accepted by the shared policy workflow.
 revert = { changelog_title = "Reverts" }
+paper = { changelog_title = "Paper" }
+dist = { changelog_title = "Distribution" }
 
 [changelog]
 path = "CHANGELOG.md"

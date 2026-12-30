@@ -55,6 +55,22 @@ int main(int argc, char **argv) {
         dir
     }
 
+    fn libstdcxx_search() -> Option<String> {
+        let out = Command::new("g++")
+            .arg("-print-file-name=libstdc++.so")
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path.is_empty() || path == "libstdc++.so" {
+            return None;
+        }
+        let dir = Path::new(&path).parent()?;
+        dir.is_dir().then(|| format!("-L{}", dir.display()))
+    }
+
     #[test]
     fn a_c_link_of_the_chemfiles_staticlib_with_rust_lld_needs_no_script_path() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -97,6 +113,8 @@ int main(int argc, char **argv) {
         assert_eq!(scripts, 0, "consumer directory holds a linker script");
         let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
         let lld = format!("-B{}", rust_lld_dir().display());
+        // A clang driver does not always hand rust-lld GCC's libstdc++ directory.
+        let stdcxx = libstdcxx_search();
         for (name, linker) in [
             ("lld", [lld.as_str(), "-fuse-ld=lld"]),
             ("gnu", ["-fuse-ld=bfd", "-fuse-ld=bfd"]),
@@ -110,6 +128,7 @@ int main(int argc, char **argv) {
                     .arg(root.join("include"))
                     .args(["consumer.c", "libreadcon_core.a", "-o"])
                     .arg(&bin)
+                    .args(stdcxx.as_deref())
                     .args([
                         "-lstdc++",
                         "-lm",

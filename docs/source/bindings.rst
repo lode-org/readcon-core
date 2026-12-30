@@ -221,7 +221,7 @@ Version and spec queries
 
     import readcon
 
-    print(readcon.__version__)       # e.g. "0.27.4"
+    print(readcon.__version__)       # e.g. "0.28.0"
     print(readcon.CON_SPEC_VERSION)  # 4
 
 Usage
@@ -235,7 +235,7 @@ Usage
     frames = readcon.read_con("path/to/file.con")
     positions = readcon.read_positions("path/to/file.con")  # (frames, atoms, 3)
     coords = readcon.read_coords("path/to/file.con")        # positions, masses, cell
-    coords["metadata"]              # line-2 dict per frame, or None when there is none
+    coords["metadata"]              # line-2 dict per frame, or None: only version and Å, eV
     first = readcon.read_first_frame("path/to/file.con")
     for frame in readcon.iter_con("path/to/file.con"):
         pass
@@ -878,8 +878,8 @@ CMake FetchContent
     include(FetchContent)
     FetchContent_Declare(
       readcon-core
-      URL https://github.com/lode-org/readcon-core/releases/download/v0.27.4/readcon-core-cxx-0.27.4.tar.gz
-      URL_HASH SHA256=432a434fefc5cbee4a6340bf9534af280f08da9b0f351774e3adcd79588af1ff
+      URL https://github.com/lode-org/readcon-core/releases/download/v0.28.0/readcon-core-cxx-0.28.0.tar.gz
+      URL_HASH SHA256=d16bed06f536715931e341ecfa4bbc398784992aed5e3cb49cc023eca4a87435
     )
     FetchContent_MakeAvailable(readcon-core)
     target_link_libraries(my_app PRIVATE readcon-core::shared)
@@ -1067,7 +1067,6 @@ by another tool.
 The path readers decompress the whole file into memory before they parse it.
 ``compression::open_decoded(path)`` returns the decoded bytes as a stream instead, and ``stream::ConFrameReader`` parses frames from any ``std::io::Read`` with about one frame buffered.
 Python reaches the same reader through ``iter_con(path, stream=True)``.
-
 
 Fortran (fpm ReadCon, ISO\_C\_BINDING)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
