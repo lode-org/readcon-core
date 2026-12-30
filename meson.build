@@ -238,10 +238,360 @@ if get_option('with_tests')
             depends: readcon_cargo,
         )
     endif
+    _test_env_probe = run_command(
+        _py,
+        '-c',
+        '''import os, pathlib, subprocess, sys
+root = pathlib.Path(sys.argv[1])
+td = os.environ.get("CARGO_TARGET_DIR", "").strip()
+td = str(root / td) if td and not pathlib.Path(td).is_absolute() else td
+bd = os.environ.get("CARGO_BUILD_BUILD_DIR", "").strip()
+has_nm = "0"
+if sys.platform.startswith("linux"):
+    sr = subprocess.run([sys.argv[2], "--print", "sysroot"], capture_output=True, text=True)
+    vv = subprocess.run([sys.argv[2], "-vV"], capture_output=True, text=True)
+    if sr.returncode == 0 and vv.returncode == 0:
+        host = next((l[6:].strip() for l in vv.stdout.splitlines() if l.startswith("host: ")), "")
+        if host and (pathlib.Path(sr.stdout.strip()) / "lib/rustlib" / host / "bin/llvm-nm").is_file():
+            has_nm = "1"
+print(td)
+print(bd)
+print(has_nm)
+''',
+        _msproot,
+        rustc_prog.full_path(),
+        check: true,
+    ).stdout().split('\n')
+    _user_cargo_target_dir = _test_env_probe[0].strip()
+    _user_cargo_build_dir = _test_env_probe.length() > 1 ? _test_env_probe[1].strip() : ''
+    _has_llvm_nm = _test_env_probe.length() > 2 and _test_env_probe[2].strip() == '1'
+    _test_target_dir = _user_cargo_target_dir != '' ? _user_cargo_target_dir : (_mbproot / 'cargo-test-target')
+    _test_build_dir = _user_cargo_build_dir != '' ? _user_cargo_build_dir : (_mbproot / 'cargo-workspaces' / '{workspace-path-hash}')
+    _test_cargo_env = {
+        'CARGO_TARGET_DIR': _test_target_dir,
+        'CARGO_BUILD_BUILD_DIR': _test_build_dir,
+    }
+    _test_deps = []
+    if fs.is_file(_msproot / 'tests' / 'meson_test_prebuild.py')
+        _prebuild_script = files('tests/meson_test_prebuild.py')
+        _test_dep_probe = run_command(
+            _py,
+            '-c',
+            '''from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+def emit(paths):
+    print("|".join(p.relative_to(root).as_posix() for p in sorted(paths) if p.is_file()))
+emit(root.joinpath("src").rglob("*"))
+emit(root.joinpath("support").glob("*.rs"))
+emit(list(root.joinpath("include").glob("*.h")) + list(root.joinpath("include").glob("*.hpp")))
+emit(root.joinpath("cmake").rglob("*"))
+emit(root.joinpath("tests").rglob("*.rs"))
+emit(root.joinpath("examples").glob("*.rs"))
+''',
+            _msproot,
+            check: true,
+        ).stdout().split('\n')
+        _test_rust_deps = files('Cargo.toml', 'Cargo.lock', 'VERSION', 'build.rs')
+        if fs.is_file(_msproot / '.cargo' / 'config.toml')
+            _test_rust_deps += files('.cargo/config.toml')
+        endif
+        if fs.is_file(_msproot / 'grammar' / 'readcon.pest')
+            _test_rust_deps += files('grammar/readcon.pest')
+        endif
+        if fs.is_file(_msproot / 'schema' / 'ReadCon.capnp')
+            _test_rust_deps += files('schema/ReadCon.capnp')
+        endif
+        foreach _idx : [0, 1, 2]
+            if _test_dep_probe.length() > _idx and _test_dep_probe[_idx].strip() != ''
+                _test_rust_deps += files(_test_dep_probe[_idx].strip().split('|'))
+            endif
+        endforeach
+
+        _test_binding_deps = _test_rust_deps
+        if fs.is_file(_msproot / 'fortran' / 'ReadCon' / 'src' / 'readcon.f90')
+            _test_binding_deps += files('fortran/ReadCon/src/readcon.f90')
+        endif
+        if fs.is_file(_msproot / 'examples' / 'eon_mpi_band.cpp')
+            _test_binding_deps += files('examples/eon_mpi_band.cpp')
+        endif
+        if fs.is_file(_msproot / 'tests' / 'c' / 'check_readcon_library.c')
+            _test_binding_deps += files('tests/c/check_readcon_library.c')
+        endif
+
+        _test_staticlib_deps = _test_rust_deps + files('CMakeLists.txt', 'scripts/meson_cargo_build.py')
+        if fs.is_file(_msproot / 'scripts' / 'libstdcxx.cmake')
+            _test_staticlib_deps += files('scripts/libstdcxx.cmake')
+        endif
+        if fs.is_file(_msproot / 'tests' / 'staticlib_system_alloc.rs')
+            _test_staticlib_deps += files('tests/staticlib_system_alloc.rs')
+        endif
+        if _test_dep_probe.length() > 3 and _test_dep_probe[3].strip() != ''
+            _test_staticlib_deps += files(_test_dep_probe[3].strip().split('|'))
+        endif
+
+        _test_python_dlopen_deps = _test_rust_deps
+        if fs.is_file(_msproot / 'tests' / 'python_rlib_dlopen.rs')
+            _test_python_dlopen_deps += files('tests/python_rlib_dlopen.rs')
+        endif
+
+        _test_capi_consumer_deps = _test_rust_deps
+        if fs.is_file(_msproot / 'tests' / 'capi_symbol_gate.rs')
+            _test_capi_consumer_deps += files('tests/capi_symbol_gate.rs')
+        endif
+
+        _test_binaries_deps = _test_rust_deps
+        foreach _idx : [4, 5]
+            if _test_dep_probe.length() > _idx and _test_dep_probe[_idx].strip() != ''
+                _test_binaries_deps += files(_test_dep_probe[_idx].strip().split('|'))
+            endif
+        endforeach
+
+        _has_capnp = find_program('capnp', required: false).found()
+        _has_mpicc = find_program('mpicc', required: false).found()
+        _has_cmake = find_program('cmake', required: false).found()
+        _has_cross_binding = (
+            host_machine.system() != 'windows'
+            and find_program('cc', required: false).found()
+            and find_program('gfortran', required: false).found()
+            and find_program('julia', required: false).found()
+            and find_program('nm', required: false).found()
+        )
+        _has_cross_mpi = (
+            _has_cross_binding
+            and _has_mpicc
+            and find_program('mpicxx', required: false).found()
+            and find_program('mpifort', required: false).found()
+            and find_program('mpirun', required: false).found()
+        )
+
+        if _has_cross_binding
+            _test_deps += custom_target(
+                'readcon-test-binding-plain',
+                output: 'readcon-test-binding-plain.stamp',
+                depend_files: _test_binding_deps,
+                depends: [readcon_cargo],
+                command: [
+                    _py,
+                    _prebuild_script,
+                    'cargo-rustc',
+                    '--cargo', cargo_prog.full_path(),
+                    '--src-root', _msproot,
+                    '--target-dir', _test_target_dir / 'binding-plain',
+                    '--crate-type', 'cdylib',
+                    '--profile', 'debug',
+                    '--features', 'capi',
+                    '--touch-artifact', 'debug/' + _cargo_shared,
+                    '--stamp', '@OUTPUT@',
+                ],
+                env: _test_cargo_env,
+                console: true,
+                build_by_default: true,
+            )
+            _test_deps += custom_target(
+                'readcon-test-binding-py',
+                output: 'readcon-test-binding-py.stamp',
+                depend_files: _test_binding_deps,
+                depends: [readcon_cargo],
+                command: [
+                    _py,
+                    _prebuild_script,
+                    'cargo-rustc',
+                    '--cargo', cargo_prog.full_path(),
+                    '--src-root', _msproot,
+                    '--target-dir', _test_target_dir / 'binding-py',
+                    '--crate-type', 'cdylib',
+                    '--profile', 'debug',
+                    '--features', 'python',
+                    '--touch-artifact', 'debug/' + _cargo_shared,
+                    '--stamp', '@OUTPUT@',
+                ],
+                env: _test_cargo_env,
+                console: true,
+                build_by_default: true,
+            )
+        endif
+        if _has_cross_mpi
+            _test_deps += custom_target(
+                'readcon-test-binding-mpi',
+                output: 'readcon-test-binding-mpi.stamp',
+                depend_files: _test_binding_deps,
+                depends: [readcon_cargo],
+                command: [
+                    _py,
+                    _prebuild_script,
+                    'cargo-rustc',
+                    '--cargo', cargo_prog.full_path(),
+                    '--src-root', _msproot,
+                    '--target-dir', _test_target_dir / 'binding-mpi',
+                    '--crate-type', 'cdylib',
+                    '--profile', 'debug',
+                    '--features', 'capi,mpi',
+                    '--mpicc', 'mpicc',
+                    '--touch-artifact', 'debug/' + _cargo_shared,
+                    '--stamp', '@OUTPUT@',
+                ],
+                env: _test_cargo_env,
+                console: true,
+                build_by_default: true,
+            )
+        endif
+        if host_machine.system() != 'windows'
+            _capi_gate_cmd = [
+                _py,
+                _prebuild_script,
+                'capi-gate-matrix',
+                '--cargo', cargo_prog.full_path(),
+                '--src-root', _msproot,
+                '--target-dir', _test_target_dir / 'capi-gate-cdylib',
+                '--with-capi',
+                '--with-python',
+                '--stamp', '@OUTPUT@',
+            ]
+            if _has_capnp
+                _capi_gate_cmd += ['--with-rpc']
+            endif
+            if _has_mpicc
+                _capi_gate_cmd += ['--with-mpi']
+            endif
+            _test_deps += custom_target(
+                'readcon-test-capi-gate',
+                output: 'readcon-test-capi-gate.stamp',
+                depend_files: _test_rust_deps,
+                depends: [readcon_cargo],
+                command: _capi_gate_cmd,
+                env: _test_cargo_env,
+                console: true,
+                build_by_default: true,
+            )
+            _test_deps += custom_target(
+                'readcon-test-capi-consumers',
+                output: 'readcon-test-capi-consumers.stamp',
+                depend_files: _test_capi_consumer_deps,
+                depends: [readcon_cargo],
+                command: [
+                    _py,
+                    _prebuild_script,
+                    'capi-consumers',
+                    '--cargo', cargo_prog.full_path(),
+                    '--src-root', _msproot,
+                    '--target-dir', _test_target_dir,
+                    '--stamp', '@OUTPUT@',
+                ],
+                env: _test_cargo_env,
+                console: true,
+                build_by_default: true,
+            )
+        endif
+        if host_machine.system() == 'linux'
+            _test_deps += custom_target(
+                'readcon-test-tls-cdylib',
+                output: 'readcon-test-tls-cdylib.stamp',
+                depend_files: _test_rust_deps,
+                depends: [readcon_cargo],
+                command: [
+                    _py,
+                    _prebuild_script,
+                    'cargo-rustc',
+                    '--cargo', cargo_prog.full_path(),
+                    '--src-root', _msproot,
+                    '--target-dir', _test_target_dir / 'tls-cdylib',
+                    '--crate-type', 'cdylib',
+                    '--profile', 'release',
+                    '--features', 'capi,mimalloc-allocator',
+                    '--stamp', '@OUTPUT@',
+                ],
+                env: _test_cargo_env,
+                console: true,
+                build_by_default: true,
+            )
+            if _has_llvm_nm
+                _test_deps += custom_target(
+                    'readcon-test-rlib-alloc',
+                    output: 'readcon-test-rlib-alloc.stamp',
+                    depend_files: _test_rust_deps,
+                    depends: [readcon_cargo],
+                    command: [
+                        _py,
+                        _prebuild_script,
+                        'cargo-rustc',
+                        '--cargo', cargo_prog.full_path(),
+                        '--src-root', _msproot,
+                        '--target-dir', _test_target_dir / 'rlib-system-alloc',
+                        '--crate-type', 'rlib',
+                        '--profile', 'release',
+                        '--stamp', '@OUTPUT@',
+                    ],
+                    env: _test_cargo_env,
+                    console: true,
+                    build_by_default: true,
+                )
+            endif
+            _staticlib_cmd = [
+                _py,
+                _prebuild_script,
+                'staticlib-alloc',
+                '--cargo', cargo_prog.full_path(),
+                '--src-root', _msproot,
+                '--target-dir', _test_target_dir,
+                '--stamp', '@OUTPUT@',
+            ]
+            if _has_cmake
+                _staticlib_cmd += ['--with-cmake']
+            endif
+            _test_deps += custom_target(
+                'readcon-test-staticlib-alloc',
+                output: 'readcon-test-staticlib-alloc.stamp',
+                depend_files: _test_staticlib_deps,
+                depends: [readcon_cargo],
+                command: _staticlib_cmd,
+                env: _test_cargo_env,
+                console: true,
+                build_by_default: true,
+            )
+            _test_deps += custom_target(
+                'readcon-test-python-dlopen',
+                output: 'readcon-test-python-dlopen.stamp',
+                depend_files: _test_python_dlopen_deps,
+                depends: [readcon_cargo],
+                command: [
+                    _py,
+                    _prebuild_script,
+                    'python-dlopen',
+                    '--cargo', cargo_prog.full_path(),
+                    '--src-root', _msproot,
+                    '--target-dir', _test_target_dir,
+                    '--stamp', '@OUTPUT@',
+                ],
+                env: _test_cargo_env,
+                console: true,
+                build_by_default: true,
+            )
+        endif
+        _test_deps += custom_target(
+            'readcon-test-binaries',
+            output: 'readcon-test-binaries.stamp',
+            depend_files: _test_binaries_deps,
+            depends: [readcon_cargo],
+            command: [
+                _py,
+                _prebuild_script,
+                'cargo-test-no-run',
+                '--cargo', cargo_prog.full_path(),
+                '--src-root', _msproot,
+                '--stamp', '@OUTPUT@',
+            ],
+            env: _test_cargo_env,
+            console: true,
+            build_by_default: true,
+        )
+    endif
     test(
         'cargo-tests',
         cargo_prog,
         args: ['test', '--manifest-path', _msproot / 'Cargo.toml', '--locked'],
+        depends: _test_deps,
+        env: _test_cargo_env,
         timeout: 300,
     )
     c_golden = executable(

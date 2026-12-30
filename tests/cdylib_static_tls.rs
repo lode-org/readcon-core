@@ -7,9 +7,24 @@ use std::path::PathBuf;
 use std::process::Command;
 
 #[cfg(target_os = "linux")]
+fn target_base() -> PathBuf {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .map(|path| {
+            if path.is_absolute() {
+                path
+            } else {
+                manifest.join(path)
+            }
+        })
+        .unwrap_or_else(|| manifest.join("target"))
+}
+
+#[cfg(target_os = "linux")]
 fn cdylib() -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let target = manifest.join("target").join("tls-cdylib");
+    let target = target_base().join("tls-cdylib");
     let status = Command::new("cargo")
         .args([
             "rustc",

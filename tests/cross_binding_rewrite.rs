@@ -283,25 +283,53 @@ fn is_fresh(path: &Path) -> bool {
     true
 }
 
+fn target_base() -> PathBuf {
+    let root = repo_root();
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .map(|path| {
+            if path.is_absolute() {
+                path
+            } else {
+                root.join(path)
+            }
+        })
+        .unwrap_or_else(|| root.join("target"))
+}
+
 fn usable(path: &Path, python_extension: bool) -> bool {
     path.is_file()
         && is_fresh(path)
+        && !exports_symbol(path, "rkr_mpi_write_block_f")
         && exports_symbol(path, "PyInit_readcon") == python_extension
         && (python_extension || exports_symbol(path, "rkr_library_version"))
 }
 
-fn cargo_lib(target_dir: &Path, features: &[&str]) -> PathBuf {
+fn cargo_lib(target_dir: &Path, features: &[&str], mpicc: Option<&str>) -> PathBuf {
+    let root = repo_root();
     let mut cmd = Command::new("cargo");
-    cmd.current_dir(repo_root())
-        .args(["build", "--lib", "--target-dir"])
-        .arg(target_dir);
+    cmd.current_dir(&root)
+        .args([
+            "rustc",
+            "--locked",
+            "--lib",
+            "--crate-type",
+            "cdylib",
+            "--target-dir",
+        ])
+        .arg(target_dir)
+        .arg("--manifest-path")
+        .arg(root.join("Cargo.toml"));
     if !features.is_empty() {
         cmd.arg("--features").arg(features.join(","));
     }
+    if let Some(compiler) = mpicc {
+        cmd.env("MPICC", compiler);
+    }
     let status = cmd
         .status()
-        .unwrap_or_else(|err| panic!("cargo build --lib failed to start: {err}"));
-    assert!(status.success(), "cargo build --lib failed");
+        .unwrap_or_else(|err| panic!("cargo rustc cdylib failed to start: {err}"));
+    assert!(status.success(), "cargo rustc cdylib failed");
     let lib = target_dir.join("debug/libreadcon_core.so");
     assert!(lib.is_file(), "missing {}", lib.display());
     lib
@@ -313,10 +341,10 @@ fn cargo_lib(target_dir: &Path, features: &[&str]) -> PathBuf {
 /// libpython unresolved, and Julia refuses to load that file. Side target
 /// directories keep these builds off the lock `cargo test` already holds.
 fn binding_libraries() -> (PathBuf, PathBuf) {
-    let root = repo_root();
-    let debug = root.join("target/debug/libreadcon_core.so");
-    let plain_dir = root.join("target/binding-plain");
-    let py_dir = root.join("target/binding-py");
+    let base = target_base();
+    let debug = base.join("debug/libreadcon_core.so");
+    let plain_dir = base.join("binding-plain");
+    let py_dir = base.join("binding-py");
     let plain_side = plain_dir.join("debug/libreadcon_core.so");
     let py_side = py_dir.join("debug/libreadcon_core.so");
     let plain = if usable(&debug, false) {
@@ -324,14 +352,14 @@ fn binding_libraries() -> (PathBuf, PathBuf) {
     } else if usable(&plain_side, false) {
         plain_side
     } else {
-        cargo_lib(&plain_dir, &["capi"])
+        cargo_lib(&plain_dir, &["capi"], None)
     };
     let python = if usable(&debug, true) {
         debug
     } else if usable(&py_side, true) {
         py_side
     } else {
-        cargo_lib(&py_dir, &["python"])
+        cargo_lib(&py_dir, &["python"], None)
     };
     (plain, python)
 }
@@ -343,10 +371,10 @@ fn mpi_library() -> Option<PathBuf> {
             return None;
         }
     }
-    let root = repo_root();
+    let base = target_base();
     let candidates = [
-        root.join("target/binding-mpi/debug/libreadcon_core.so"),
-        root.join("target/debug/libreadcon_core.so"),
+        base.join("binding-mpi/debug/libreadcon_core.so"),
+        base.join("debug/libreadcon_core.so"),
     ];
     for candidate in &candidates {
         if candidate.is_file()
@@ -356,17 +384,8 @@ fn mpi_library() -> Option<PathBuf> {
             return Some(candidate.clone());
         }
     }
-    let dir = root.join("target/binding-mpi");
-    let mut cmd = Command::new("cargo");
-    cmd.current_dir(&root)
-        .args(["build", "--lib", "--features", "capi,mpi", "--target-dir"])
-        .arg(&dir)
-        .env("MPICC", "mpicc");
-    let status = cmd
-        .status()
-        .unwrap_or_else(|err| panic!("cargo build --features capi,mpi failed to start: {err}"));
-    assert!(status.success(), "cargo build --features capi,mpi failed");
-    let lib = dir.join("debug/libreadcon_core.so");
+    let dir = base.join("binding-mpi");
+    let lib = cargo_lib(&dir, &["capi", "mpi"], Some("mpicc"));
     assert!(
         lib.is_file() && exports_symbol(&lib, "rkr_mpi_write_block_f"),
         "mpi build did not export rkr_mpi_write_block_f"
@@ -382,27 +401,15 @@ fn accepted_corpus_rewrites_are_byte_identical() {
         }
     }
     let (plain, python) = binding_libraries();
-    let mut lib_path = plain.parent().unwrap_or(Path::new(".")).to_path_buf();
-    if let Some(py_parent) = python.parent()
-        && py_parent != lib_path.as_path()
-    {
-        lib_path = PathBuf::from(format!("{}:{}", lib_path.display(), py_parent.display()));
-    }
+    // Keep the launcher's search path for dependencies such as libmpi.
+    // The driver selects a different ReadCon directory for each binding.
     let script = repo_root().join("tests/cross_binding_rewrite.py");
     let mut cmd = Command::new("python3");
     cmd.arg(&script)
         .env("READCON_CORE_LIB", &plain)
-        .env("READCON_PYTHON_LIB", &python)
-        .env("LD_LIBRARY_PATH", &lib_path);
+        .env("READCON_PYTHON_LIB", &python);
     if let Some(mpi_lib) = mpi_library() {
-        let mut path = lib_path.clone();
-        if let Some(parent) = mpi_lib.parent()
-            && parent != path.as_path()
-        {
-            path = PathBuf::from(format!("{}:{}", parent.display(), path.display()));
-        }
-        cmd.env("READCON_MPI_LIB", &mpi_lib)
-            .env("LD_LIBRARY_PATH", &path);
+        cmd.env("READCON_MPI_LIB", &mpi_lib);
     }
     let status = cmd
         .status()

@@ -29,6 +29,26 @@ fn work_dir(name: &str) -> PathBuf {
     base.join(name)
 }
 
+struct CleanDir(PathBuf);
+
+impl CleanDir {
+    fn new(path: PathBuf) -> Self {
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("mkdir manifest");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for CleanDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[cfg(unix)]
 fn tool_available(tool: &str) -> bool {
     Command::new(tool)
@@ -564,7 +584,7 @@ fn capi_mpi_cdylib_exports_exact_symbol_set() {
 fn a_dependent_shared_library_exports_the_c_names_of_its_crates() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let manifest_path = root.to_str().expect("utf8 manifest path");
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = CleanDir::new(work_dir("capi-gate-dependent-src"));
     let write = |name: &str, text: &str| {
         let path = dir.path().join(name);
         std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
@@ -648,7 +668,7 @@ readcon-core = {{ path = {manifest_path:?}, features = ["capi"] }}
 #[test]
 fn consumer_crate_defining_rkr_symbol_links_against_default_features() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = CleanDir::new(work_dir("capi-gate-consumer-src"));
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).expect("mkdir src");
     let manifest_path = root.to_str().expect("utf8 manifest path");

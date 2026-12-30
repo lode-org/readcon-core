@@ -3586,8 +3586,18 @@ mod tests {
     /// drop tmpfs pages, so a tmpfs directory cannot host that test.
     #[cfg(target_os = "linux")]
     fn disk_dir() -> Option<tempfile::TempDir> {
-        for rel in ["target", "build"] {
-            let base = Path::new(rel);
+        let mut bases: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR") {
+            let path = std::path::PathBuf::from(target_dir);
+            if path.is_absolute() {
+                bases.push(path);
+            } else {
+                bases.push(Path::new(env!("CARGO_MANIFEST_DIR")).join(path));
+            }
+        }
+        bases.push(std::path::PathBuf::from("target"));
+        bases.push(std::path::PathBuf::from("build"));
+        for base in &bases {
             if std::fs::create_dir_all(base).is_err() || dir_is_tmpfs(base) {
                 continue;
             }
