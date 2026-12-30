@@ -1417,54 +1417,7 @@ unsafe fn mpi_write_block(
 
 #[cfg(test)]
 mod ranked_store_tests {
-    use crate::writer::{RankedStore, ranked_store_for_magic, ranked_store_override};
-
-    #[test]
-    fn filesystem_choice_does_not_read_the_environment() {
-        // Sequential is the ordered gather. Reaching it here does not set
-        // READCON_RANKED_WRITE; the magic table is the fallback, and a
-        // local block filesystem no longer selects that gather.
-        assert_eq!(ranked_store_for_magic(0xEF53), RankedStore::Parallel);
-        assert_eq!(ranked_store_for_magic(0x5846_5342), RankedStore::Parallel);
-        assert_eq!(ranked_store_for_magic(0x9123_683E), RankedStore::Parallel);
-        assert_ne!(ranked_store_for_magic(0xEF53), RankedStore::Sequential);
-    }
-
-    #[test]
-    fn local_block_magics_pwrite_each_rank() {
-        for magic in [0xEF53_i64, 0x5846_5342, 0x9123_683E, 0x0102_1994, 0x6969] {
-            assert_eq!(
-                ranked_store_for_magic(magic),
-                RankedStore::Parallel,
-                "magic {magic:#x}"
-            );
-        }
-        // A 32-bit statfs word sign-extends btrfs. The low 32 bits still match.
-        let sign_extended = 0x9123_683E_u32 as i32 as i64;
-        assert_eq!(ranked_store_for_magic(sign_extended), RankedStore::Parallel);
-    }
-
-    #[test]
-    fn parallel_filesystems_use_mpi_io() {
-        for magic in [0x0BD0_0BD0_i64, 0x4750_4653, 0x1983_0326, 0xAAD7_AAEA] {
-            assert_eq!(
-                ranked_store_for_magic(magic),
-                RankedStore::MpiIo,
-                "magic {magic:#x}"
-            );
-        }
-    }
-
-    #[test]
-    fn other_magics_keep_a_write_per_rank() {
-        for magic in [0_i64, -1, 0xFF53_4642] {
-            assert_eq!(
-                ranked_store_for_magic(magic),
-                RankedStore::Parallel,
-                "magic {magic:#x}"
-            );
-        }
-    }
+    use crate::writer::{RankedStore, ranked_store_override};
 
     #[test]
     fn the_env_override_names_the_store() {

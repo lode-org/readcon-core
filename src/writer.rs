@@ -9,6 +9,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+use crate::fsclass::FsClass;
+
 /// Failure from [`ConFrameWriter`]. I/O stays distinct from format errors
 /// so `InvalidUnits` and `InvalidCount` remain distinguishable (CON-error.1).
 #[derive(Debug)]
@@ -592,7 +594,8 @@ impl<W: Write> ConFrameWriter<W> {
     ///
     /// The wide path does this on its own when a spare physical core is
     /// free. Tests turn it on for short frames so an odd atom count still
-    /// takes the mapping, including on a runner with no spare core.
+    /// takes the mapping, including on a runner with no spare core. A file
+    /// on a network filesystem is never mapped.
     pub fn map_rows(mut self, on: bool) -> Self {
         self.force_map = on;
         self
@@ -1363,7 +1366,8 @@ impl<W: Write> ConFrameWriter<W> {
                 out.file.write_all(&self.scratch)?;
                 self.scratch.clear();
             }
-            out.file.flush()?;
+            // Closing a duplicate can take the only report of a late error.
+            crate::fsclass::settle(&out.file)?;
             out.armed = false;
         } else if self.scratch.len() >= 64 * 1024 {
             // BufWriter would copy this frame through an 8 KiB buffer.
@@ -2744,20 +2748,7 @@ fn mount_requests_huge(file: &File) -> bool {
 }
 
 pub(crate) fn file_is_tmpfs(file: &File) -> bool {
-    // tmpfs is a Linux filesystem. Miri has no `fstatfs`. Treating the
-    // file as a normal one only changes how many ranges the pipeline formats.
-    #[cfg(all(not(miri), target_os = "linux"))]
-    {
-        use std::os::fd::AsRawFd;
-        let mut stat = unsafe { std::mem::zeroed::<libc::statfs>() };
-        let rc = unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) };
-        rc == 0 && stat.f_type == 0x01021994
-    }
-    #[cfg(any(miri, not(target_os = "linux")))]
-    {
-        let _ = file;
-        false
-    }
+    FsClass::of_file(file) == FsClass::Tmpfs
 }
 
 /// One ordered `pwrite` overlapping the format.
@@ -2775,7 +2766,8 @@ fn stream_coord_pipeline(
     spec_version: u32,
     want_vel: bool,
 ) -> Result<Vec<u8>, WriteError> {
-    let workers = workers.max(2).min(atoms.len().max(1));
+    // One thread writes, so a component of one atom still needs a second.
+    let workers = workers.max(2);
     let formatters = workers - 1;
     // Smaller ranges on tmpfs: the first range is one core's worth of
     // work, and the single writer starts while the rest are formatted.
@@ -2790,7 +2782,7 @@ fn stream_coord_pipeline(
     let chunk = atoms.len().div_ceil(groups).max(1);
     let nparts = atoms.len().div_ceil(chunk);
     let base = file.stream_position().map_err(WriteError::Io)?;
-    let out = file.try_clone().map_err(WriteError::Io)?;
+    let out = &*file;
     let next = std::sync::atomic::AtomicUsize::new(0);
     let bad_ids = std::sync::atomic::AtomicBool::new(false);
     let slots: Vec<MotionSlot> = (0..nparts).map(|_| std::sync::Mutex::new(None)).collect();
@@ -2862,7 +2854,7 @@ fn stream_coord_pipeline(
                     }
                     std::hint::spin_loop();
                 };
-                pwrite_full(&out, &coord, offset).map_err(WriteError::Io)?;
+                pwrite_full(out, &coord, offset).map_err(WriteError::Io)?;
                 offset = offset.checked_add(coord.len() as u64).ok_or_else(|| {
                     WriteError::Io(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -2931,10 +2923,11 @@ fn stream_coord_rows(
 ) -> Result<Vec<u8>, WriteError> {
     // Spare cores copy into a shared mapping while later ranges format.
     // With no spare core, one thread `pwrite`s finished ranges in order
-    // and the others keep formatting. `map_rows` still forces the mapping.
+    // and the others keep formatting. `map_rows` still forces the mapping,
+    // except on a filesystem that must not be mapped.
     let workers = workers.max(1).min(atoms.len().max(1));
     let side_copies = side_copy_workers(workers);
-    if !side_copies && !force_map {
+    if !((side_copies || force_map) && FsClass::of_file(file).maps()) {
         return stream_coord_pipeline(file, atoms, coords, workers, prec, spec_version, want_vel);
     }
     let groups = if side_copies {
@@ -3669,6 +3662,7 @@ impl Unpublished {
 
     /// Replace `dest` with this file. A failure removes the scratch name.
     fn commit(mut self, dest: &Path) -> io::Result<()> {
+        crate::fsclass::settle(&self.file)?;
         if let Some(scratch) = &self.scratch {
             std::fs::rename(scratch, dest)?;
         } else {
@@ -3871,29 +3865,6 @@ pub(crate) enum RankedStore {
     MpiIo,
 }
 
-#[cfg(feature = "mpi")]
-const LUSTRE_SUPER_MAGIC: u32 = 0x0BD0_0BD0;
-#[cfg(feature = "mpi")]
-const GPFS_SUPER_MAGIC: u32 = 0x4750_4653;
-#[cfg(feature = "mpi")]
-const BEEGFS_SUPER_MAGIC: u32 = 0x1983_0326;
-#[cfg(feature = "mpi")]
-const PANFS_SUPER_MAGIC: u32 = 0xAAD7_AAEA;
-
-/// Per-rank `pwrite` on a local filesystem. Lustre, GPFS, BeeGFS, and
-/// PanFS use collective MPI-IO into the same preallocated scratch.
-/// A sign-extended 32-bit `statfs` word still matches on the low 32 bits.
-/// `READCON_RANKED_WRITE=sequential` is the rank-0 gather.
-#[cfg(feature = "mpi")]
-pub(crate) fn ranked_store_for_magic(magic: i64) -> RankedStore {
-    match magic as u32 {
-        LUSTRE_SUPER_MAGIC | GPFS_SUPER_MAGIC | BEEGFS_SUPER_MAGIC | PANFS_SUPER_MAGIC => {
-            RankedStore::MpiIo
-        }
-        _ => RankedStore::Parallel,
-    }
-}
-
 /// `READCON_RANKED_WRITE=parallel`, `sequential`, or `mpiio`.
 /// Anything else is an error.
 pub(crate) fn ranked_store_override(value: &str) -> Result<RankedStore, String> {
@@ -3907,39 +3878,13 @@ pub(crate) fn ranked_store_override(value: &str) -> Result<RankedStore, String> 
     }
 }
 
-#[cfg(feature = "mpi")]
-fn filesystem_magic(file: &File) -> Option<i64> {
-    #[cfg(all(target_os = "linux", not(miri)))]
-    {
-        use std::os::fd::AsRawFd;
-        let mut stat = unsafe { std::mem::zeroed::<libc::statfs>() };
-        let rc = unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) };
-        if rc == 0 {
-            // `__fsword_t` is `long`: already `i64` on LP64, `i32` on 32-bit.
-            #[cfg(target_pointer_width = "64")]
-            {
-                return Some(stat.f_type);
-            }
-            #[cfg(target_pointer_width = "32")]
-            {
-                return Some(stat.f_type as i64);
-            }
-        }
-        None
-    }
-    #[cfg(any(not(target_os = "linux"), miri))]
-    {
-        let _ = file;
-        None
-    }
-}
-
+/// The store `READCON_RANKED_WRITE` names, or the one for the filesystem.
 #[cfg(feature = "mpi")]
 pub(crate) fn choose_ranked_store(file: &File) -> Result<RankedStore, String> {
     if let Ok(value) = std::env::var("READCON_RANKED_WRITE") {
         return ranked_store_override(&value);
     }
-    Ok(ranked_store_for_magic(filesystem_magic(file).unwrap_or(0)))
+    Ok(FsClass::of_file(file).ranked_store())
 }
 
 /// In-process form of a ranked write.
@@ -3964,6 +3909,7 @@ pub fn publish_ranked_slices(
             file.set_len(total)?;
         }
         write_slices_at(&file, slices)?;
+        crate::fsclass::settle(&file)?;
         drop(file);
         return publish_rewrite(&spare, path, keep_spare);
     }
@@ -4689,7 +4635,7 @@ pub(crate) fn publish_rewrite(spare: &Path, path: &Path, keep_spare: bool) -> io
 }
 
 fn finish_open_length(file: &File) -> io::Result<()> {
-    let mut file = file.try_clone()?;
+    let mut file = file;
     let end = file.stream_position()?;
     file.set_len(end)
 }
@@ -4706,15 +4652,12 @@ fn store_frames_in(
     canonical: bool,
     bind: bool,
 ) -> Result<(), WriteError> {
-    file.try_clone()
-        .and_then(|mut file| file.seek(SeekFrom::Start(0)).map(|_| ()))
-        .map_err(WriteError::Io)?;
+    let mut out = file;
+    out.seek(SeekFrom::Start(0)).map_err(WriteError::Io)?;
     if workers < 2 {
         let mut writer = match precision {
-            Some(precision) => {
-                ConFrameWriter::with_precision(file.try_clone().map_err(WriteError::Io)?, precision)
-            }
-            None => ConFrameWriter::new(file.try_clone().map_err(WriteError::Io)?),
+            Some(precision) => ConFrameWriter::with_precision(file, precision),
+            None => ConFrameWriter::new(file),
         }
         .canonical(canonical);
         write_group(&mut writer, frames, bind)
@@ -4825,7 +4768,7 @@ fn store_pipeline_in(
             });
         }
         drop(tx);
-        let mut out = file.try_clone().map_err(WriteError::Io)?;
+        let mut out = file;
         out.seek(SeekFrom::Start(0)).map_err(WriteError::Io)?;
         let mut next = 0usize;
         let mut pending = BTreeMap::<usize, Vec<u8>>::new();
@@ -4868,6 +4811,7 @@ pub fn rewrite_frame_refs_to_path(
     check_frames_cell_finite(frames)?;
     let (spare, file) = open_rewrite_spare(path).map_err(WriteError::Io)?;
     store_frames_in(&file, frames, workers, precision, canonical, bind)?;
+    crate::fsclass::settle(&file).map_err(WriteError::Io)?;
     drop(file);
     publish_rewrite(&spare, path, keep_spare).map_err(WriteError::Io)
 }
@@ -5615,6 +5559,37 @@ pub(crate) fn format_group_into(
     Ok(())
 }
 
+/// Text one worker holds before it writes it to a file it may not map.
+const PWRITE_PACKED_BYTES: usize = if cfg!(test) { 16 << 10 } else { 4 << 20 };
+
+/// Write `group` at `offset`, a few mebibytes of whole frames at a time.
+fn pwrite_packed(
+    file: &File,
+    group: &[&ConFrame],
+    lengths: &[usize],
+    mut offset: u64,
+    precision: Option<usize>,
+    canonical: bool,
+    bind: bool,
+) -> Result<(), WriteError> {
+    let mut text = Vec::new();
+    let mut start = 0;
+    while start < group.len() {
+        let mut end = start + 1;
+        let mut len = lengths[start];
+        while end < group.len() && len + lengths[end] <= PWRITE_PACKED_BYTES {
+            len += lengths[end];
+            end += 1;
+        }
+        text.resize(len, 0);
+        format_group_into(&group[start..end], &mut text, precision, canonical, bind)?;
+        pwrite_full(file, &text, offset).map_err(WriteError::Io)?;
+        offset += len as u64;
+        start = end;
+    }
+    Ok(())
+}
+
 /// Format each group straight into its slice of `file`.
 fn place_packed(
     file: &File,
@@ -5638,19 +5613,7 @@ fn place_packed(
     for (index, len) in lengths.iter().enumerate() {
         prefix[index + 1] = prefix[index] + len;
     }
-    // Miri writes through `pwrite`. A real file is one mapping, and each
-    // worker fills its own range.
-    if cfg!(miri) {
-        let mut parts = Vec::with_capacity(ranges.len());
-        for &(start, end) in &ranges {
-            let part = format_group_bytes(&frames[start..end], 1, precision, canonical, bind)?;
-            if part.len() != prefix[end] - prefix[start] {
-                return Err(packed_drift());
-            }
-            parts.push(part);
-        }
-        return store_disjoint_parts(file, &parts).map_err(WriteError::Io);
-    }
+    let maps = FsClass::of_file(file).maps();
     // One mapping per worker, dropped on that worker. Tearing down a single
     // 184 MB map was a serial tail after the formatters had finished.
     std::thread::scope(|scope| {
@@ -5659,28 +5622,30 @@ fn place_packed(
             let offset = prefix[start];
             let span = prefix[end] - prefix[start];
             let piece = &frames[start..end];
-            let cloned = file.try_clone().map_err(WriteError::Io)?;
             guards.push(scope.spawn(move || -> Result<(), WriteError> {
                 pin_writer_worker(thread);
                 if span == 0 {
                     return Ok(());
                 }
-                let page = 4096usize;
-                let map_off = offset & !(page - 1);
-                let delta = offset - map_off;
-                let map_len = delta + span;
+                if !maps {
+                    let lengths = &lengths[start..end];
+                    let at = offset as u64;
+                    return pwrite_packed(file, piece, lengths, at, precision, canonical, bind);
+                }
+                // SAFETY: the bytes of this group belong to this worker, and
+                // the file is not shortened while the scope runs. `memmap2`
+                // rounds the offset down to a page of this system.
                 let mut map = unsafe {
                     memmap2::MmapOptions::new()
-                        .offset(map_off as u64)
-                        .len(map_len)
-                        .map_mut(&cloned)
+                        .offset(offset as u64)
+                        .len(span)
+                        .map_mut(file)
                         .map_err(WriteError::Io)?
                 };
-                advise_shared_store(&cloned, map.as_mut_ptr(), map.len());
-                let dest = &mut map[delta..delta + span];
+                advise_shared_store(file, map.as_mut_ptr(), map.len());
                 // A reused L2 buffer plus a plain or non-temporal copy was
                 // slower here than spelling straight into the fresh pages.
-                format_group_into(piece, dest, precision, canonical, bind)?;
+                format_group_into(piece, &mut map, precision, canonical, bind)?;
                 drop(map);
                 Ok(())
             }));
@@ -6151,8 +6116,7 @@ fn store_disjoint_parts(file: &File, parts: &[Vec<u8>]) -> io::Result<()> {
         std::thread::scope(|scope| {
             let mut guards = Vec::new();
             for (part, at) in parts.iter().zip(offsets) {
-                let cloned = file.try_clone()?;
-                guards.push(scope.spawn(move || pwrite_full(&cloned, part, at)));
+                guards.push(scope.spawn(move || pwrite_full(file, part, at)));
             }
             for guard in guards {
                 guard
@@ -6298,8 +6262,7 @@ fn pwrite_borrowed(file: &File, parts: &[&[u8]]) -> io::Result<()> {
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for (part, at) in parts.iter().zip(offsets) {
-            let file = file.try_clone()?;
-            handles.push(scope.spawn(move || pwrite_full(&file, part, at)));
+            handles.push(scope.spawn(move || pwrite_full(file, part, at)));
         }
         for handle in handles {
             handle
@@ -7014,6 +6977,173 @@ mod publish_tests {
         publish_bytes(&path, b"new").unwrap();
         let meta = std::fs::metadata(&path).unwrap();
         assert_eq!((meta.gid(), meta.mode() & 0o777), (other, 0o640));
+    }
+}
+
+/// Every write path with a filesystem that must not be mapped.
+#[cfg(test)]
+mod network_files {
+    #[cfg(unix)]
+    use super::publish_tests::scratches;
+    use super::*;
+    use crate::fsclass::forced;
+
+    fn frame(n: usize) -> ConFrame {
+        let mut builder = ConFrameBuilder::new([10.0; 3], [90.0; 3]);
+        for i in 0..n {
+            let x = i as f64 / 97.0;
+            builder.add_atom("Cu", x, x + 0.1, -x, [false; 3], i as u64, 63.546);
+        }
+        builder.build().unwrap()
+    }
+
+    /// `pwrite` works on a handle without read access and a shared map
+    /// fails with `EACCES`.
+    fn write_only(path: &Path) -> File {
+        File::create(path).unwrap()
+    }
+
+    #[test]
+    fn packed_frames_are_written_without_a_map() {
+        let dir = tempfile::tempdir().unwrap();
+        // The first three frames share one buffer. The last is longer than
+        // that buffer.
+        let frames = [150, 1, 7, 600].map(frame);
+        let refs: Vec<&ConFrame> = frames.iter().collect();
+        let texts: Vec<Vec<u8>> = refs
+            .iter()
+            .map(|frame| format_group_bytes(&[frame], 1, None, false, false).unwrap())
+            .collect();
+        let lengths: Vec<usize> = texts.iter().map(Vec::len).collect();
+        assert!(lengths[..3].iter().sum::<usize>() < PWRITE_PACKED_BYTES);
+        assert!(lengths[3] > PWRITE_PACKED_BYTES);
+        for workers in [1, 3] {
+            let path = dir.path().join("packed.con");
+            let file = write_only(&path);
+            forced(FsClass::Network, None, || {
+                place_packed(&file, &refs, &lengths, workers, None, false, false).unwrap();
+            });
+            assert!(std::fs::read(&path).unwrap() == texts.concat(), "{workers}");
+        }
+        // A stale price is still reported as drift.
+        let mut stale = lengths.clone();
+        stale[1] += 1;
+        let file = write_only(&dir.path().join("stale.con"));
+        let err = forced(FsClass::Network, None, || {
+            place_packed(&file, &refs, &stale, 1, None, false, false).unwrap_err()
+        });
+        assert!(is_packed_drift(&err), "{err}");
+    }
+
+    /// One atom leaves one worker, and the pipeline needs a thread to
+    /// format beside the one that writes.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn coordinate_rows_are_written_without_a_map() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in [1, 2, 3, 4097] {
+            let frame = frame(n);
+            let serial = write_frames_to_vec(std::slice::from_ref(&frame)).unwrap();
+            for workers in [1, 2, 8] {
+                let path = dir.path().join("rows.con");
+                let mut writer = ConFrameWriter::new(Vec::<u8>::new())
+                    .parallel_atoms(workers)
+                    .map_rows(true)
+                    .mapped_file(write_only(&path));
+                forced(FsClass::Network, None, || {
+                    writer.write_frame(&frame).unwrap();
+                });
+                drop(writer);
+                let got = std::fs::read(&path).unwrap();
+                assert!(got == serial, "n={n} workers={workers}");
+            }
+        }
+    }
+
+    /// A quota error that arrives when the data is stored keeps the
+    /// previous file.
+    #[cfg(unix)]
+    #[test]
+    fn a_late_write_error_is_returned_before_the_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.con");
+        std::fs::write(&path, b"keep").unwrap();
+        let frame = frame(3);
+        let check = |label: &str, write: &dyn Fn() -> io::Result<()>| {
+            let err = forced(FsClass::Network, Some(libc::EDQUOT), write).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::EDQUOT), "{label}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"keep", "{label}");
+            assert_eq!(
+                scratches(dir.path()),
+                Vec::<std::path::PathBuf>::new(),
+                "{label}"
+            );
+        };
+        let io_error = |err: WriteError| match err {
+            WriteError::Io(err) => err,
+            other => panic!("{other}"),
+        };
+        check("bytes", &|| publish_bytes(&path, b"new"));
+        check("frames", &|| {
+            write_frame_refs_to_path(&path, &[&frame], 1, None, false, false).map_err(io_error)
+        });
+        check("shared store", &|| {
+            publish_ranked_slices(&path, &[b"new"], false, false)
+        });
+        check("slices into the spare", &|| {
+            publish_ranked_slices(&path, &[b"new"], true, false)
+        });
+        check("frames into the spare", &|| {
+            rewrite_frame_refs_to_path(&path, &[&frame], 1, None, false, false, true)
+                .map_err(io_error)
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_late_error_of_a_direct_writer_is_returned() {
+        use crate::extxyz_scan::{extxyz_path_with_threads, tables_from_extxyz_bytes};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let frames = |count: usize, atoms: usize| {
+            let frame = format!(
+                "{atoms}\nLattice=\"9 0 0 0 9 0 0 0 9\" Properties=species:S:1:pos:R:3 pbc=\"T T T\"\n{}",
+                "Cu 0.5 1.5 2.5\n".repeat(atoms)
+            );
+            tables_from_extxyz_bytes(frame.repeat(count).as_bytes()).unwrap()
+        };
+        let extxyz = |count, atoms, workers| {
+            let tables = frames(count, atoms);
+            let pos = tables.columns.iter().find(|c| c.name == "pos").unwrap();
+            let mut pos = pos.clone();
+            pos.real.clone_from(&tables.positions);
+            extxyz_path_with_threads(&path, count, atoms, &tables.cell, &[&pos], workers).is_ok()
+        };
+        let writers: [(&str, &dyn Fn() -> bool); _] = [
+            ("gzip", &|| {
+                crate::compression::write_gzip_members_n(&path, b"text", 1).is_ok()
+            }),
+            #[cfg(feature = "zstd")]
+            ("zstd", &|| {
+                crate::compression::write_zstd_members_n(&path, b"text", 1).is_ok()
+            }),
+            ("frame rows", &|| {
+                ConFrameWriter::new(Vec::<u8>::new())
+                    .mapped_file(File::create(&path).unwrap())
+                    .write_frame(&frame(2))
+                    .is_ok()
+            }),
+            ("extxyz tables", &|| {
+                crate::extxyz_scan::write_extxyz_path(&path, &frames(1, 2)).is_ok()
+            }),
+            ("extxyz serial", &|| extxyz(1, 2, 1)),
+            ("extxyz frames", &|| extxyz(4, 2, 2)),
+            ("extxyz atoms", &|| extxyz(1, 4096, 2)),
+        ];
+        for (label, write) in writers {
+            assert!(forced(FsClass::Network, None, write), "{label}");
+            assert!(!forced(FsClass::Network, Some(libc::EIO), write), "{label}");
+        }
     }
 }
 

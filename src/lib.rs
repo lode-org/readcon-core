@@ -72,6 +72,7 @@ mod fast_dec;
 #[cfg(feature = "capi")]
 pub mod ffi;
 pub mod frame_index;
+mod fsclass;
 #[cfg(feature = "grammar")]
 pub mod grammar;
 pub mod helpers;

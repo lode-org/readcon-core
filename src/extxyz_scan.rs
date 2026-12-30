@@ -399,50 +399,19 @@ pub fn scan_extxyz_bytes(bytes: &[u8], workers: usize) -> Result<XyzTables, Conv
 /// This is the body of the Python `read_extxyz` reader. Gzip and zstd input
 /// is decoded first, and a regular file of nonzero length is mapped.
 ///
-/// A regular file is probed with one `read`, and gzip or zstd input is
-/// opened again for the decoder. Anything else, such as a named pipe, is
-/// opened once. The second open of a pipe waits for a new writer, and the
-/// bytes already queued are lost. A pipe is not probed: it is read to the
-/// end and the magic bytes are checked on that buffer, since one `read`
-/// can return a single magic byte.
+/// The path is opened once, so a named pipe is read like a file.
 pub fn scan_extxyz_path(path: &Path, workers: usize) -> Result<XyzTables, ConvertError> {
-    use std::io::Read;
-    let read_failed = |_: std::io::Error| ConvertError::from("read");
-    let mut file = std::fs::File::open(path).map_err(read_failed)?;
-    let meta = file.metadata().map_err(read_failed)?;
-    if !meta.is_file() {
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(read_failed)?;
-        let bytes = crate::compression::inflate_owned(bytes)
-            .map_err(|err| ConvertError::from(err.to_string()))?;
-        return scan_extxyz_bytes(&bytes, workers);
-    }
-    let probe = crate::compression::probe_magic(&mut file, Some(true)).map_err(read_failed)?;
-    let magic = probe.bytes();
-    if !matches!(
-        crate::compression::detect_compression(magic),
-        crate::compression::Compression::None
-    ) {
-        drop(file);
-        let bytes = crate::compression::read_file_bytes(path)
-            .map_err(|err| ConvertError::from(err.to_string()))?;
-        return scan_extxyz_bytes(&bytes, workers);
-    }
-    // A proc file can report size 0 and still return bytes from read;
-    // mapping it fails or yields an empty slice. A regular file with a
-    // size is mapped. Truncating that file while the map is alive is
-    // still a SIGBUS.
-    if meta.len() > 0 {
-        // SAFETY: `file` is a regular file of nonzero length. The
-        // slice is the parse input and is dropped before return.
-        if let Ok(bytes) = unsafe { memmap2::Mmap::map(&file) } {
-            return scan_extxyz_bytes(&bytes, workers);
+    use crate::compression::ByteSource;
+    let (source, _) =
+        crate::compression::read_raw(path, true).map_err(|_| ConvertError::from("read"))?;
+    match source {
+        ByteSource::Map(map) => scan_extxyz_bytes(&map, workers),
+        ByteSource::Buf(bytes) => {
+            let bytes = crate::compression::inflate_owned(bytes)
+                .map_err(|err| ConvertError::from(err.to_string()))?;
+            scan_extxyz_bytes(&bytes, workers)
         }
     }
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(magic);
-    file.read_to_end(&mut bytes).map_err(read_failed)?;
-    scan_extxyz_bytes(&bytes, workers)
 }
 
 /// [`scan_extxyz_bytes`] with the error as its text.
@@ -2795,7 +2764,7 @@ pub fn extxyz_path_with_threads(
     }
     if !(workers >= 2 && n_frames == 1 && n_atoms >= 4096) {
         let bytes = extxyz_bytes_with_threads(n_frames, n_atoms, cell, columns, workers)?;
-        return std::fs::write(path, bytes).map_err(|err| err.to_string().into());
+        return store(path, &bytes).map_err(|err| err.to_string().into());
     }
     if cell.len() < 6 {
         return Err("cell".into());
@@ -2873,7 +2842,7 @@ pub fn extxyz_path_with_threads(
                 next += 1;
             }
         }
-        Ok(())
+        Ok(crate::fsclass::settle(&file).map_err(|err| err.to_string())?)
     })
 }
 
@@ -2983,7 +2952,7 @@ fn write_frame_batches(
                 next += 1;
             }
         }
-        Ok(())
+        Ok(crate::fsclass::settle(&file).map_err(|err| err.to_string())?)
     })
 }
 
@@ -3054,12 +3023,19 @@ pub fn tables_to_extxyz_bytes(tables: &XyzTables) -> Result<Vec<u8>, ConvertErro
     extxyz_bytes(tables.n_frames, tables.n_atoms, &tables.cell, &columns)
 }
 
+fn store(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = fs::File::create(path)?;
+    file.write_all(bytes)?;
+    crate::fsclass::settle(&file)
+}
+
 pub fn write_extxyz_path(path: &Path, tables: &XyzTables) -> Result<(), ConvertError> {
     let bytes = tables_to_extxyz_bytes(tables)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|_| "write".to_string())?;
     }
-    fs::write(path, bytes).map_err(|_| "write".into())
+    store(path, &bytes).map_err(|_| "write".into())
 }
 
 #[cfg(test)]

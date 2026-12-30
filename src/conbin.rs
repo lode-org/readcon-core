@@ -682,9 +682,7 @@ pub fn sum_mapped(path: &Path, threads: usize) -> Result<f64, ParseError> {
 
 #[cfg(not(target_os = "linux"))]
 fn plain_sum(path: &Path) -> Result<f64, ParseError> {
-    let file = File::open(path).map_err(|err| ParseError::ValidationError(err.to_string()))?;
-    let map = unsafe { memmap2::Mmap::map(&file) }
-        .map_err(|err| ParseError::ValidationError(err.to_string()))?;
+    let map = open_map(path)?;
     if map.len() < FIELD_BYTES {
         return Err(ParseError::ValidationError(
             "CON-bin header is not CONBIN01".into(),
@@ -713,16 +711,14 @@ fn sequential_resident_sum(
     threads: usize,
     limits: &QueueLimits,
 ) -> Result<f64, ParseError> {
-    let owned = open_map(path)?;
+    let map = open_map(path)?;
     let page = limits.page;
-    let len = owned.len;
-    let base = owned.ptr as usize;
-    let header =
-        unsafe { std::slice::from_raw_parts(owned.ptr.cast::<u8>(), FIELD_BYTES.min(len)) };
-    let payload = f64_payload(header, len)?;
+    let len = map.len();
+    let base = map.as_ptr() as usize;
+    let payload = f64_payload(&map[..FIELD_BYTES.min(len)], len)?;
     let request = (limits.max_request & !(page - 1)).max(page);
     let pieces = piece_list(0, len, request);
-    if pages_all_resident(owned.ptr, len, page)? {
+    if pages_all_resident(base as *mut libc::c_void, len, page)? {
         return Ok(sum_pieces_in_order(
             base,
             payload.offset,
@@ -736,7 +732,6 @@ fn sequential_resident_sum(
     let (tx, rx) = std::sync::mpsc::sync_channel::<usize>(depth);
     let (err_tx, err_rx) = std::sync::mpsc::channel::<String>();
     let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
-    let addr = owned.ptr as usize;
     let found = std::thread::scope(|scope| {
         let queued = pieces.clone();
         scope.spawn(move || {
@@ -760,7 +755,7 @@ fn sequential_resident_sum(
             }
             for i in 0..queued.len() {
                 let (off, n) = queued[i];
-                if let Err(err) = wait_resident(addr, off, n, page) {
+                if let Err(err) = wait_resident(base, off, n, page) {
                     let _ = err_tx.send(err);
                     return;
                 }
@@ -835,16 +830,14 @@ pub fn sum_split_streams(path: &Path, threads: usize) -> Result<f64, ParseError>
 
 #[cfg(target_os = "linux")]
 fn split_stream_sum(path: &Path, threads: usize, limits: &QueueLimits) -> Result<f64, ParseError> {
-    let owned = open_map(path)?;
+    let map = open_map(path)?;
     let page = limits.page;
-    let len = owned.len;
-    let base = owned.ptr as usize;
-    let header =
-        unsafe { std::slice::from_raw_parts(owned.ptr.cast::<u8>(), FIELD_BYTES.min(len)) };
-    let payload = f64_payload(header, len)?;
+    let len = map.len();
+    let base = map.as_ptr() as usize;
+    let payload = f64_payload(&map[..FIELD_BYTES.min(len)], len)?;
     let request = (limits.max_request & !(page - 1)).max(page);
     let ranges = worker_ranges(len, threads, page);
-    if pages_all_resident(owned.ptr, len, page)? {
+    if pages_all_resident(base as *mut libc::c_void, len, page)? {
         let pieces = piece_list(0, len, request);
         return Ok(sum_pieces_in_order(
             base,
@@ -1078,46 +1071,23 @@ fn advise_readahead(file: &File, off: usize, len: usize) -> Result<(), String> {
     }
 }
 
-#[cfg(target_os = "linux")]
-struct OwnedMap {
-    ptr: *mut libc::c_void,
-    len: usize,
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for OwnedMap {
-    fn drop(&mut self) {
-        unsafe { libc::munmap(self.ptr, self.len) };
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn open_map(path: &Path) -> Result<OwnedMap, ParseError> {
-    let file = File::open(path).map_err(|err| ParseError::ValidationError(err.to_string()))?;
-    let len = file
-        .metadata()
-        .map_err(|err| ParseError::ValidationError(err.to_string()))?
-        .len() as usize;
-    let ptr = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            len,
-            libc::PROT_READ,
-            libc::MAP_PRIVATE,
-            file.as_raw_fd(),
-            0,
-        )
-    };
-    if ptr == libc::MAP_FAILED {
-        return Err(ParseError::ValidationError(
-            std::io::Error::last_os_error().to_string(),
-        ));
-    }
-    unsafe {
-        libc::madvise(ptr, len, libc::MADV_SEQUENTIAL);
-        libc::madvise(ptr, len, libc::MADV_HUGEPAGE);
-    }
-    Ok(OwnedMap { ptr, len })
+/// The file at `path` for one forward pass, mapped or read into memory.
+fn open_map(path: &Path) -> Result<memmap2::Mmap, ParseError> {
+    crate::fsclass::retry_stale(crate::fsclass::is_stale, || {
+        let file = File::open(path)?;
+        if !may_map(&file) {
+            return private_copy(&file)?.make_read_only();
+        }
+        // A read-only map takes no commit charge, so the file may be larger
+        // than memory.
+        let map = unsafe { memmap2::MmapOptions::new().map_copy_read_only(&file) }?;
+        #[cfg(unix)]
+        let _ = map.advise(memmap2::Advice::Sequential);
+        #[cfg(target_os = "linux")]
+        let _ = map.advise(memmap2::Advice::HugePage);
+        Ok(map)
+    })
+    .map_err(|err| ParseError::ValidationError(err.to_string()))
 }
 
 #[cfg(target_os = "linux")]
@@ -1206,15 +1176,15 @@ fn map_current(
     threads: usize,
     prefetch: Prefetch,
 ) -> Result<((u64, u64), ConBinMap), ParseError> {
-    let file = File::open(path).map_err(|err| ParseError::ValidationError(err.to_string()))?;
+    // MAP_PRIVATE, PROT_READ|PROT_WRITE. Writes copy the page.
+    let (file, map) = open_private(path)?;
     #[cfg(unix)]
     let identity = file_identity(&file)?;
     #[cfg(not(unix))]
-    let identity = (0, 0);
-    // MAP_PRIVATE, PROT_READ|PROT_WRITE. Writes copy the page.
-    // When `mmap` itself fails, the file is read into a private mapping
-    // that holds the same bytes, so the accessors return the same values.
-    let map = map_copy_or_read(&file)?;
+    let identity = {
+        drop(file);
+        (0, 0)
+    };
     if map.len() < FIELD_BYTES {
         return Err(ParseError::ValidationError(
             "CON-bin header is not CONBIN01".into(),
@@ -1240,41 +1210,35 @@ thread_local! {
     static MAP_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// File-backed private map, or an anonymous map filled by `read` when `mmap` fails.
-fn map_copy_or_read(file: &File) -> Result<memmap2::MmapMut, ParseError> {
-    #[cfg(test)]
-    if MAP_FAILS.with(|flag| flag.get()) {
-        return private_copy(file);
-    }
-    match unsafe { memmap2::MmapOptions::new().map_copy(file) } {
-        Ok(map) => Ok(map),
-        Err(_) => private_copy(file),
-    }
+/// Open `path` as a private writable map. Where the file cannot be mapped,
+/// the map is anonymous and holds the bytes read from it.
+fn open_private(path: &Path) -> Result<(File, memmap2::MmapMut), ParseError> {
+    crate::fsclass::retry_stale(crate::fsclass::is_stale, || {
+        let file = File::open(path)?;
+        let map = if may_map(&file) {
+            unsafe { memmap2::MmapOptions::new().map_copy(&file) }.ok()
+        } else {
+            None
+        };
+        let map = map.map_or_else(|| private_copy(&file), Ok)?;
+        Ok((file, map))
+    })
+    .map_err(|err| ParseError::ValidationError(err.to_string()))
 }
 
-fn private_copy(file: &File) -> Result<memmap2::MmapMut, ParseError> {
-    let len = usize::try_from(
-        file.metadata()
-            .map_err(|err| ParseError::ValidationError(err.to_string()))?
-            .len(),
-    )
-    .map_err(|_| ParseError::InvalidCount("CON-bin file length overflows".into()))?;
-    if len < FIELD_BYTES {
-        return Err(ParseError::ValidationError(
-            "CON-bin header is not CONBIN01".into(),
-        ));
+fn may_map(file: &File) -> bool {
+    #[cfg(test)]
+    if MAP_FAILS.with(|flag| flag.get()) {
+        return false;
     }
-    let mut anon = memmap2::MmapOptions::new()
-        .len(len)
-        .map_anon()
-        .map_err(|err| ParseError::ValidationError(err.to_string()))?;
-    let mut reader = file
-        .try_clone()
-        .map_err(|err| ParseError::ValidationError(err.to_string()))?;
-    reader
-        .read_exact(&mut anon[..])
-        .map_err(|err| ParseError::ValidationError(err.to_string()))?;
-    Ok(anon)
+    crate::fsclass::FsClass::of_file(file).maps()
+}
+
+fn private_copy(mut file: &File) -> std::io::Result<memmap2::MmapMut> {
+    let len = usize::try_from(file.metadata()?.len()).map_err(std::io::Error::other)?;
+    let mut copy = memmap2::MmapMut::map_anon(len)?;
+    file.read_exact(&mut copy)?;
+    Ok(copy)
 }
 
 #[cfg(target_os = "linux")]
@@ -3455,6 +3419,28 @@ mod tests {
         assert_eq!(mapped.positions_f64().unwrap(), expect_pos.as_slice());
         assert_eq!(mapped.velocities_f64().unwrap(), expect_vel.as_slice());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_network_file_is_read_and_has_the_same_values() {
+        use crate::fsclass::{FsClass, forced};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known.conbin");
+        write_known(&path, 4, 3);
+        let read = |class| {
+            forced(class, None, || {
+                let mapped = map_file(&path, 1).unwrap();
+                let positions = mapped.positions_f64().unwrap().to_vec();
+                let sums = (sum_mapped(&path, 2), sum_split_streams(&path, 2));
+                (positions, sums.0.unwrap(), sums.1.unwrap())
+            })
+        };
+        assert_eq!(read(FsClass::Network), read(FsClass::Local));
+        // Truncating a mapped file takes its pages away.
+        let kept = forced(FsClass::Network, None, || map_file(&path, 1).unwrap());
+        let expect = kept.positions_f64().unwrap().to_vec();
+        File::create(&path).unwrap();
+        assert_eq!(kept.positions_f64().unwrap(), expect);
     }
 
     #[test]

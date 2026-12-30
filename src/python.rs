@@ -5511,16 +5511,9 @@ fn load_small_source(path: &Path) -> Option<(SmallSource, bool)> {
     if !meta.is_file() || len == 0 || len > SMALL_PLAIN_LIMIT {
         return None;
     }
-    let mut magic = [0u8; 4];
-    let mut n = 0usize;
-    while n < magic.len() {
-        let got = std::io::Read::read(&mut file, &mut magic[n..]).ok()?;
-        if got == 0 {
-            break;
-        }
-        n += got;
-    }
-    if n >= 2 && magic[..2] == [0x1f, 0x8b] {
+    let probe = crate::compression::probe_magic(&mut file).ok()?;
+    let magic = probe.bytes();
+    if magic.starts_with(&[0x1f, 0x8b]) {
         if !(8..=SMALL_COORD_LIMIT).contains(&len) {
             return None;
         }
@@ -5532,6 +5525,12 @@ fn load_small_source(path: &Path) -> Option<(SmallSource, bool)> {
         // not. Decoding that body here would keep it on the high-water
         // mark after the scanner reads it again.
         if hint == 0 || (hint as u64) > SMALL_COORD_LIMIT {
+            return None;
+        }
+        // Both branches that map the input leave a file that must not be
+        // mapped to the scanner.
+        if (hint > 16 * 1024 || len > 16 * 1024) && !crate::fsclass::FsClass::of_file(&file).maps()
+        {
             return None;
         }
         if hint > 16 * 1024 {
@@ -5561,7 +5560,7 @@ fn load_small_source(path: &Path) -> Option<(SmallSource, bool)> {
             true,
         ));
     }
-    if n == 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
+    if magic == [0x28, 0xb5, 0x2f, 0xfd] {
         if len > SMALL_COORD_LIMIT {
             return None;
         }
@@ -5571,22 +5570,8 @@ fn load_small_source(path: &Path) -> Option<(SmallSource, bool)> {
                 .ok()?;
         return Some((SmallSource::Owned(source), true));
     }
-    if len >= crate::compression::MMAP_THRESHOLD {
-        // SAFETY: `file` is an open regular file at least `MMAP_THRESHOLD`
-        // bytes long, matching `compression::read_bytes_owned`.
-        let map = unsafe { memmap2::Mmap::map(&file).ok()? };
-        return Some((
-            SmallSource::Owned(crate::compression::ByteSource::Map(map)),
-            false,
-        ));
-    }
-    let mut buf = Vec::with_capacity(len as usize);
-    buf.extend_from_slice(&magic[..n]);
-    std::io::Read::read_to_end(&mut file, &mut buf).ok()?;
-    Some((
-        SmallSource::Owned(crate::compression::ByteSource::Buf(buf)),
-        false,
-    ))
+    let source = crate::compression::rest_of_file(file, magic, &meta).ok()?;
+    Some((SmallSource::Owned(source), false))
 }
 
 /// One stock v2 coordinate frame, parsed with the frame reader's row parser.
@@ -6067,14 +6052,7 @@ fn column_slabs_from_path(path: &Path, threads: usize) -> Result<ColumnSlabPack,
 }
 
 fn path_is_compressed(path: &Path) -> Result<bool, SlabFail> {
-    let mut file = std::fs::File::open(path).map_err(|err| boxed_reader_fail(Box::new(err)))?;
-    let mut magic = [0u8; 4];
-    let n = std::io::Read::read(&mut file, &mut magic)
-        .map_err(|err| boxed_reader_fail(Box::new(err)))?;
-    Ok(!matches!(
-        crate::compression::detect_compression(&magic[..n]),
-        crate::compression::Compression::None
-    ))
+    crate::compression::path_is_compressed(path).map_err(|err| boxed_reader_fail(Box::new(err)))
 }
 
 fn open_slab_reader(path: &Path) -> Result<Box<dyn std::io::Read>, SlabFail> {
@@ -12935,6 +12913,32 @@ fn atomic_numbers_from_runs(runs: &[SymbolRun<'_>]) -> Vec<u64> {
         data.extend(std::iter::repeat_n(atomic, run.count));
     }
     data
+}
+
+#[cfg(test)]
+mod small_source_tests {
+    use super::{SmallSource, load_small_source};
+    use crate::compression::ByteSource;
+    use crate::fsclass::{FsClass, forced};
+
+    #[test]
+    fn a_small_source_of_a_network_file_is_not_mapped() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain.con");
+        let gzip = dir.path().join("body.con.gz");
+        let text = b"0.5 1.5 2.5 0 1\n".repeat(8192);
+        std::fs::write(&plain, &text).unwrap();
+        crate::compression::write_gzip_members_n(&gzip, &text, 1).unwrap();
+        for class in [FsClass::Local, FsClass::Network] {
+            forced(class, None, || {
+                let (source, compressed) = load_small_source(&plain).unwrap();
+                assert!(!compressed && source.as_slice() == text);
+                let mapped = matches!(source, SmallSource::Owned(ByteSource::Map(_)));
+                assert_eq!(mapped, class.maps());
+                assert_eq!(load_small_source(&gzip).is_some(), class.maps());
+            });
+        }
+    }
 }
 
 #[cfg(test)]

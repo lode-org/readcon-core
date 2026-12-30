@@ -549,14 +549,7 @@ impl Fingerprint {
 
 /// Call `f` on the bytes now at `path`.
 fn with_mapped<T>(path: &Path, f: impl FnOnce(&[u8]) -> T) -> io::Result<T> {
-    let file = std::fs::File::open(path)?;
-    if file.metadata()?.len() == 0 {
-        return Ok(f(&[]));
-    }
-    // SAFETY: as for every mapped reader in this crate, the file must not
-    // be truncated or rewritten while the map is alive.
-    let map = unsafe { memmap2::Mmap::map(&file)? };
-    Ok(f(&map))
+    Ok(f(crate::compression::read_raw(path, true)?.0.as_slice()))
 }
 
 fn fingerprint(path: &Path) -> io::Result<Fingerprint> {
@@ -629,7 +622,7 @@ fn decode(bytes: &[u8], text: &str) -> Option<FrameIndex> {
 
 /// Read the sidecar for `path` if it exists and matches the data file.
 pub fn read_sidecar(path: &Path) -> io::Result<Option<FrameIndex>> {
-    let bytes = match std::fs::read(sidecar_path(path)) {
+    let bytes = match crate::fsclass::read_file(&sidecar_path(path)) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -682,7 +675,7 @@ pub(crate) fn write_sidecar_known(path: &Path, idx: &FrameIndex, content: u64) -
 /// not read again, and the hash for a write is taken from `text`.
 /// Write errors are ignored, so read-only directories still work.
 pub fn load_or_build(path: &Path, text: &str, write_back: bool) -> Result<FrameIndex, ParseError> {
-    match std::fs::read(sidecar_path(path)) {
+    match crate::fsclass::read_file(&sidecar_path(path)) {
         Ok(bytes) => {
             if let Some(idx) = decode(&bytes, text) {
                 return Ok(idx);

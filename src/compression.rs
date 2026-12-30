@@ -134,8 +134,6 @@ pub(crate) struct MagicProbe {
     n: usize,
     /// A `read` returned 0, so fewer than four bytes is the whole input.
     pub(crate) saw_eof: bool,
-    /// Set when a short read had to be told apart from a pipe.
-    pub(crate) seekable: Option<bool>,
 }
 
 impl MagicProbe {
@@ -146,52 +144,30 @@ impl MagicProbe {
 
 /// Up to four magic bytes from `file`: the one probe of an opened path.
 ///
-/// `regular` is what the caller already knows. `Some(true)` is a regular
-/// file, where one `read` is enough and a short count is the end.
-/// `Some(false)` is a pipe or other non-file, where a `read` returns only
-/// the bytes queued, so the probe is filled until four bytes or end of
-/// input. `None` is unknown: one `read` settles a full probe, and a short
-/// one is told apart by seeking, which a file of four bytes or more never
-/// needs. The bytes stay in front of the rest of the handle.
-pub(crate) fn probe_magic(
-    file: &mut std::fs::File,
-    regular: Option<bool>,
-) -> io::Result<MagicProbe> {
+/// A `read` of a pipe returns only the bytes queued, and a remote client
+/// may return fewer than were asked for, so only four bytes or a `read` of
+/// 0 end the probe. The bytes stay in front of the rest of the handle.
+pub(crate) fn probe_magic(file: &mut std::fs::File) -> io::Result<MagicProbe> {
     let mut probe = MagicProbe {
         buf: [0; 4],
         n: 0,
         saw_eof: false,
-        seekable: None,
     };
-    probe.n = read_retrying(file, &mut probe.buf)?;
-    if probe.n == 0 {
-        probe.saw_eof = true;
-        return Ok(probe);
-    }
-    if probe.n == 4 || regular == Some(true) {
-        return Ok(probe);
-    }
-    if regular.is_none() && handle_is_seekable(file) {
-        probe.seekable = Some(true);
-        return Ok(probe);
-    }
-    probe.seekable = Some(false);
-    while probe.n < 4 {
-        let mut more = [0u8; 4];
-        let got = read_retrying(file, &mut more[..4 - probe.n])?;
-        if got == 0 {
-            probe.saw_eof = true;
-            break;
-        }
-        probe.buf[probe.n..probe.n + got].copy_from_slice(&more[..got]);
+    while probe.n < 4 && !probe.saw_eof {
+        let got = read_retrying(file, &mut probe.buf[probe.n..])?;
         probe.n += got;
+        probe.saw_eof = got == 0;
     }
     Ok(probe)
 }
 
-fn read_retrying(file: &mut std::fs::File, buf: &mut [u8]) -> io::Result<usize> {
+/// One `read`, again when a signal interrupts it.
+pub(crate) fn read_retrying(
+    reader: &mut (impl io::Read + ?Sized),
+    buf: &mut [u8],
+) -> io::Result<usize> {
     loop {
-        match file.read(buf) {
+        match reader.read(buf) {
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             other => return other,
         }
@@ -203,42 +179,119 @@ pub(crate) fn handle_is_seekable(file: &mut std::fs::File) -> bool {
     file.stream_position().is_ok()
 }
 
+/// Whether the file at `path` starts with a gzip or zstd magic.
+pub(crate) fn path_is_compressed(path: &Path) -> io::Result<bool> {
+    let probe = probe_magic(&mut std::fs::File::open(path)?)?;
+    Ok(detect_compression(probe.bytes()) != Compression::None)
+}
+
 /// Load `path` for a parse. See [`ByteSource`].
-///
-/// A regular file is probed with one `read`, and gzip or zstd input is
-/// opened again for the decoder. Anything else, such as a named pipe, is
-/// opened once. The probe reads until four bytes or end of input, and
-/// those bytes stay in front of the rest of that handle. A second open of
-/// a pipe would lose the probed bytes, and once the writer has closed it
-/// waits for a new writer.
 pub fn read_bytes_owned(path: &Path) -> Result<ByteSource, Box<dyn std::error::Error>> {
-    let mut file = std::fs::File::open(path)?;
-    let metadata = file.metadata()?;
-    let is_file = metadata.is_file();
-    let probe = probe_magic(&mut file, Some(is_file))?;
-    let magic = probe.bytes();
-    match detect_compression(magic) {
-        Compression::None if is_file && metadata.len() >= MMAP_THRESHOLD => {
-            let map = unsafe { memmap2::Mmap::map(&file)? };
-            Ok(ByteSource::Map(map))
-        }
-        Compression::None => {
-            let mut bytes = Vec::with_capacity(metadata.len().saturating_add(4) as usize);
-            bytes.extend_from_slice(magic);
-            file.read_to_end(&mut bytes)?;
-            Ok(ByteSource::Buf(bytes))
-        }
-        Compression::Gzip | Compression::Zstd if !is_file => {
-            let mut compressed = Vec::with_capacity(4);
-            compressed.extend_from_slice(magic);
-            file.read_to_end(&mut compressed)?;
-            Ok(ByteSource::Buf(inflate_owned(compressed)?))
-        }
-        Compression::Gzip | Compression::Zstd => {
-            drop(file);
-            Ok(ByteSource::Buf(read_file_bytes(path)?))
-        }
+    match read_raw(path, true)?.0 {
+        ByteSource::Buf(bytes) => Ok(ByteSource::Buf(inflate_owned(bytes)?)),
+        mapped => Ok(mapped),
     }
+}
+
+/// First read of [`read_head`]. Each further one doubles the prefix.
+const HEAD_BYTES: u64 = if cfg!(test) { 16 } else { 1 << 20 };
+
+/// What `take` finds in the lines at the start of `path`, or the whole file.
+///
+/// `take` sees growing prefixes of a plain file that is not mapped, each of
+/// complete lines. A file it finds nothing in, and any other file, is returned
+/// as by [`read_bytes_owned`].
+pub(crate) fn read_head<T>(
+    path: &Path,
+    take: impl Fn(&[u8]) -> Option<T>,
+) -> Result<Result<T, ByteSource>, Box<dyn std::error::Error>> {
+    let read = crate::fsclass::retry_stale(crate::fsclass::is_stale, || {
+        let mut file = std::fs::File::open(path)?;
+        let metadata = file.metadata()?;
+        if let Some(map) = map_file(&file, &metadata)
+            && detect_compression(&map) == Compression::None
+        {
+            return Ok(Err(ByteSource::Map(map)));
+        }
+        let mut bytes = Vec::new();
+        let mut want = HEAD_BYTES;
+        while metadata.len() > want {
+            let more = want - bytes.len() as u64;
+            (&mut file).take(more).read_to_end(&mut bytes)?;
+            let short = (bytes.len() as u64) < want;
+            if short || detect_compression(&bytes) != Compression::None {
+                break;
+            }
+            let lines = memchr::memrchr(b'\n', &bytes).map_or(0, |at| at + 1);
+            if let Some(found) = take(&bytes[..lines]) {
+                return Ok(Ok(found));
+            }
+            want = want.saturating_mul(2);
+        }
+        file.read_to_end(&mut bytes)?;
+        Ok(Err(ByteSource::Buf(bytes)))
+    })?;
+    Ok(match read {
+        Err(ByteSource::Buf(bytes)) => Err(ByteSource::Buf(inflate_owned(bytes)?)),
+        other => other,
+    })
+}
+
+/// The stored bytes of `path`, not decoded, and the metadata of that file.
+///
+/// The path is opened once, since a second open of a pipe loses the bytes
+/// already read. With `map`, plain text is mapped as in [`map_file`].
+pub(crate) fn read_raw(path: &Path, map: bool) -> io::Result<(ByteSource, std::fs::Metadata)> {
+    crate::fsclass::retry_stale(crate::fsclass::is_stale, || {
+        let mut file = std::fs::File::open(path)?;
+        let metadata = file.metadata()?;
+        if map
+            && let Some(map) = map_file(&file, &metadata)
+            && detect_compression(&map) == Compression::None
+        {
+            return Ok((ByteSource::Map(map), metadata));
+        }
+        let mut bytes = Vec::with_capacity(sized(metadata.len()));
+        file.read_to_end(&mut bytes)?;
+        Ok((ByteSource::Buf(bytes), metadata))
+    })
+}
+
+/// A buffer for a whole file of `len` bytes. A length past the address space
+/// is no hint, and the read then fails for lack of memory.
+fn sized(len: u64) -> usize {
+    usize::try_from(len).unwrap_or(0)
+}
+
+/// Map `file`, whose metadata is `meta`, if it is a regular file from
+/// [`MMAP_THRESHOLD`] on a filesystem that allows that.
+pub(crate) fn map_file(file: &std::fs::File, meta: &std::fs::Metadata) -> Option<memmap2::Mmap> {
+    if !meta.is_file()
+        || meta.len() < MMAP_THRESHOLD
+        || !crate::fsclass::FsClass::of_known(file, Some(meta)).maps()
+    {
+        return None;
+    }
+    let len = usize::try_from(meta.len()).ok()?;
+    // SAFETY: only this kernel changes the file. A program that shortens it
+    // during the read breaks the contract of every mapped reader.
+    unsafe { memmap2::MmapOptions::new().len(len).map(file) }.ok()
+}
+
+/// Map a plain `file` as in [`map_file`], or read what follows its first
+/// bytes, `magic`.
+pub(crate) fn rest_of_file(
+    mut file: std::fs::File,
+    magic: &[u8],
+    meta: &std::fs::Metadata,
+) -> io::Result<ByteSource> {
+    if let Some(map) = map_file(&file, meta) {
+        return Ok(ByteSource::Map(map));
+    }
+    let mut bytes = Vec::with_capacity(sized(meta.len()));
+    bytes.extend_from_slice(magic);
+    file.read_to_end(&mut bytes)?;
+    Ok(ByteSource::Buf(bytes))
 }
 
 /// File bytes in one read when the file is not compressed.
@@ -246,8 +299,7 @@ pub fn read_bytes_owned(path: &Path) -> Result<ByteSource, Box<dyn std::error::E
 /// Gzip and zstd still go through the decoder. Plain text skips the
 /// four-byte probe and the UTF-8 `String` allocation.
 pub fn read_file_bytes(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let bytes = std::fs::read(path)?;
-    inflate_owned(bytes)
+    inflate_owned(crate::fsclass::read_file(path)?)
 }
 
 /// Inflate a buffer already in memory.
@@ -335,58 +387,23 @@ fn read_contents(
     path: &Path,
     map_large: bool,
 ) -> Result<(FileContents, Compression), Box<dyn std::error::Error>> {
-    let file = std::fs::File::open(path)?;
-    let metadata = file.metadata()?;
-
-    // gzip needs 2 magic bytes and zstd needs 4. They stay in front of the
-    // rest of the stream, since a pipe cannot seek back.
-    let mut magic = Vec::with_capacity(4);
-    (&file).take(4).read_to_end(&mut magic)?;
-    let compression = detect_compression(&magic);
-    let mut stream = magic.as_slice().chain(&file);
-
+    let (source, metadata) = read_raw(path, map_large)?;
+    let compression = detect_compression(source.as_slice());
+    let bytes = match source {
+        ByteSource::Map(map) => return Ok((FileContents::Mapped(map), compression)),
+        ByteSource::Buf(bytes) => bytes,
+    };
     let contents = match compression {
-        Compression::Gzip => {
-            // Every gzip member, in order (CON-compress.1, D16). A file
-            // this crate wrote stores member starts in the first extra
-            // field and those slices are inflated together. Any other
-            // gzip stream, including one member and a foreign multi-member
-            // file, stays on the serial decoder.
-            let mut bytes = Vec::new();
-            stream.read_to_end(&mut bytes)?;
-            let plain = gunzip_all(&bytes)?;
-            owned_utf8(plain, metadata.is_file(), None)?
+        Compression::Gzip | Compression::Zstd => {
+            owned_utf8(inflate_owned(bytes)?, metadata.is_file(), None)?
         }
-        Compression::Zstd => {
-            #[cfg(feature = "zstd")]
-            {
-                let mut bytes = Vec::new();
-                stream.read_to_end(&mut bytes)?;
-                let plain = zstd_decode_all(&bytes)?;
-                owned_utf8(plain, metadata.is_file(), None)?
-            }
-            #[cfg(not(feature = "zstd"))]
-            {
-                return Err(zstd_unsupported().into());
-            }
-        }
-        Compression::None if metadata.len() < MMAP_THRESHOLD => {
-            let mut bytes = Vec::with_capacity(metadata.len() as usize);
-            stream.read_to_end(&mut bytes)?;
-            owned_utf8(
-                bytes,
-                metadata.is_file(),
-                Some("stream did not contain valid UTF-8"),
-            )?
-        }
-        Compression::None if map_large => {
-            let mmap = unsafe { memmap2::Mmap::map(&file)? };
-            FileContents::Mapped(mmap)
-        }
+        Compression::None if metadata.len() < MMAP_THRESHOLD => owned_utf8(
+            bytes,
+            metadata.is_file(),
+            Some("stream did not contain valid UTF-8"),
+        )?,
+        // The message `as_str` gives for the same bytes when mapped.
         Compression::None => {
-            let mut bytes = Vec::with_capacity(metadata.len() as usize);
-            stream.read_to_end(&mut bytes)?;
-            // The message `as_str` gives for the same bytes when mapped.
             FileContents::Owned(String::from_utf8(bytes).map_err(|e| e.utf8_error())?)
         }
     };
@@ -932,7 +949,7 @@ fn write_fused_frame(
             for part in &encoded {
                 file.write_all(part)?;
             }
-            file.flush()?;
+            crate::fsclass::settle(&file)?;
         }
     }
     Ok(encoded.len())
@@ -1491,7 +1508,7 @@ fn write_members(path: &Path, members: &[Vec<u8>]) -> io::Result<()> {
     for member in members {
         file.write_all(member)?;
     }
-    file.flush()
+    crate::fsclass::settle(&file)
 }
 
 /// Creates a zstd-compressed writer wrapping a file at the given path.
@@ -1560,7 +1577,7 @@ pub fn write_zstd_members_limited(
     for frame in &encoded {
         file.write_all(frame)?;
     }
-    file.flush()?;
+    crate::fsclass::settle(&file)?;
     if trace {
         eprintln!(
             "zstd-write split={t_split:.4} encode={t_encode:.4} index={t_index:.4} io={:.4} members={count} threads={threads}",
@@ -1918,7 +1935,81 @@ pub(crate) fn with_inflated_plain<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsclass::{FsClass, forced};
     use std::io::Write;
+
+    /// A pipe that delivers one byte per `read` still gives four.
+    #[test]
+    fn a_short_read_does_not_end_the_probe() {
+        let probe = |bytes: &'static [u8]| {
+            let (reader, mut writer) = io::pipe().unwrap();
+            #[cfg(unix)]
+            let mut file = std::fs::File::from(std::os::fd::OwnedFd::from(reader));
+            #[cfg(windows)]
+            let mut file = std::fs::File::from(std::os::windows::io::OwnedHandle::from(reader));
+            let feed = std::thread::spawn(move || {
+                for byte in bytes {
+                    writer.write_all(&[*byte]).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            });
+            let probe = probe_magic(&mut file).unwrap();
+            feed.join().unwrap();
+            (probe.bytes().to_vec(), probe.saw_eof)
+        };
+        assert_eq!(
+            probe(b"\x1f\x8b\x08\x00"),
+            (b"\x1f\x8b\x08\x00".to_vec(), false)
+        );
+        assert_eq!(probe(b"\x1f\x8b"), (b"\x1f\x8b".to_vec(), true));
+    }
+
+    #[cfg(all(unix, not(miri)))]
+    #[test]
+    fn a_magic_that_arrives_in_two_reads_is_compressed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fifo");
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut writer = std::fs::File::create(&path).unwrap();
+                writer.write_all(b"\x1f").unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                writer.write_all(b"\x8b\x08\x00").unwrap();
+            });
+            assert!(path_is_compressed(&path).unwrap());
+        });
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn only_a_local_file_is_mapped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plain.con");
+        let text = include_bytes!("../resources/test/tiny_cuh2.con")
+            .repeat(1 + MMAP_THRESHOLD as usize / 256);
+        assert!(text.len() as u64 >= MMAP_THRESHOLD);
+        std::fs::write(&path, &text).unwrap();
+        for class in [
+            FsClass::Local,
+            FsClass::Tmpfs,
+            FsClass::Parallel,
+            FsClass::Network,
+        ] {
+            let (source, (contents, _)) = forced(class, None, || {
+                (
+                    read_bytes_owned(&path).unwrap(),
+                    read_contents(&path, true).unwrap(),
+                )
+            });
+            assert!(source.as_slice() == text, "{class:?}");
+            assert!(contents.as_str().unwrap().as_bytes() == text, "{class:?}");
+            let mapped = class.maps();
+            assert_eq!(matches!(source, ByteSource::Map(_)), mapped, "{class:?}");
+            assert_eq!(matches!(contents, FileContents::Mapped(_)), mapped);
+        }
+    }
 
     fn text_of_at_least(len: usize) -> Vec<u8> {
         let frame = include_bytes!("../resources/test/tiny_cuh2.con");
@@ -2127,10 +2218,8 @@ mod tests {
         std::fs::write(&small, include_bytes!("../resources/test/tiny_cuh2.con")).unwrap();
         let large = dir.path().join("large.con");
         std::fs::write(&large, large_text()).unwrap();
-        assert!(matches!(
-            read_file_contents(&large).unwrap(),
-            FileContents::Mapped(_)
-        ));
+        let contents = forced(FsClass::Local, None, || read_file_contents(&large));
+        assert!(matches!(contents.unwrap(), FileContents::Mapped(_)));
         let gz = dir.path().join("large.con.gz");
         let mut enc = gzip_writer(&gz).unwrap();
         enc.write_all(&large_text()).unwrap();
@@ -2160,7 +2249,7 @@ mod tests {
         let bytes = text_of_at_least(RELEASE_STEP + (200 << 10));
         let path = dir.path().join("two-steps.con");
         std::fs::write(&path, &bytes).unwrap();
-        let mut mapped = ForwardText::open(&path, true).unwrap();
+        let mut mapped = forced(FsClass::Local, None, || ForwardText::open(&path, true)).unwrap();
         assert!(matches!(mapped.source, ByteSource::Map(_)));
         assert_eq!(mapped.as_bytes(), bytes.as_slice());
         for pos in (0..=bytes.len()).step_by(1 << 20) {
@@ -2238,7 +2327,7 @@ mod tests {
             fillers.push(filler);
         }
         unsafe { libc::munmap(region, map_len) };
-        let mut text = ForwardText::open(&path, true).unwrap();
+        let mut text = forced(FsClass::Local, None, || ForwardText::open(&path, true)).unwrap();
         assert!(
             std::ptr::eq(text.as_bytes().as_ptr(), region.cast::<u8>()),
             "the file map does not end at the guard"

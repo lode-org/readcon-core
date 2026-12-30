@@ -1814,20 +1814,27 @@ fn public_load_error(err: LoadError) -> Box<dyn std::error::Error> {
 /// window. The window is a few mebibytes, so the file is not resident with
 /// the finished frames. Gzip and zstd are inflated into one buffer.
 ///
-/// A regular file is opened again for that inflate, and for a plain file
-/// up to 128 MiB, as before. A pipe is not: the magic bytes stay on the
-/// handle that read them.
+/// A regular file is opened again for that inflate. A plain file and a pipe
+/// are not: the magic bytes stay on the handle that read them.
 fn stream_frames(path: &Path) -> Result<Vec<types::ConFrame>, LoadError> {
+    crate::fsclass::retry_stale(
+        |err| matches!(err, LoadError::Io(err) if crate::fsclass::is_stale(err)),
+        || stream_frames_once(path),
+    )
+}
+
+fn stream_frames_once(path: &Path) -> Result<Vec<types::ConFrame>, LoadError> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).map_err(LoadError::Io)?;
-    let sniff = crate::compression::probe_magic(&mut file, None).map_err(LoadError::Io)?;
+    let sniff = crate::compression::probe_magic(&mut file).map_err(LoadError::Io)?;
     let compression = crate::compression::detect_compression(sniff.bytes());
     if matches!(compression, crate::compression::Compression::None) {
         // A length of 0 is not a pipe. `/proc/self/auxv` is a regular
         // file, reports that length, and still holds bytes. Pipe-ness
         // is the file type. A missing type stays a pipe, matching the
         // old length-0 fallback.
-        let (file_len, pipe) = match path.metadata() {
+        let meta = file.metadata();
+        let (file_len, pipe) = match &meta {
             Ok(meta) => (meta.len(), !meta.file_type().is_file()),
             Err(_) => (0, true),
         };
@@ -1839,13 +1846,11 @@ fn stream_frames(path: &Path) -> Result<Vec<types::ConFrame>, LoadError> {
         // The 100k-frame, 32-atom trajectory is larger and stays on the window.
         // macOS reports the bytes queued in a pipe reached through
         // `/dev/fd` as its length, so a pipe never takes this reopen.
-        if reopen_plain_file(file_len, pipe) {
-            if file_len >= crate::compression::MMAP_THRESHOLD {
-                let map = unsafe { memmap2::Mmap::map(&file).map_err(LoadError::Io)? };
-                return frames_from_bytes_located(&map, Some(1)).map_err(LoadError::Parse);
-            }
-            drop(file);
-            let source = crate::compression::read_bytes_owned(path).map_err(load_error_from_box)?;
+        if reopen_plain_file(file_len, pipe)
+            && let Ok(meta) = &meta
+        {
+            let source = crate::compression::rest_of_file(file, sniff.bytes(), meta)
+                .map_err(LoadError::Io)?;
             return frames_from_bytes_located(source.as_slice(), Some(1)).map_err(LoadError::Parse);
         }
         // The sniff hit end of file before four bytes. That is the whole
@@ -1857,11 +1862,7 @@ fn stream_frames(path: &Path) -> Result<Vec<types::ConFrame>, LoadError> {
         }
         return stream_reader(&mut file, sniff.bytes(), file_len, 8 << 20, pipe);
     }
-    let seekable = match sniff.seekable {
-        Some(value) => value,
-        None => crate::compression::handle_is_seekable(&mut file),
-    };
-    if seekable {
+    if crate::compression::handle_is_seekable(&mut file) {
         drop(file);
         // Indexed members inflate straight into one buffer. The plain bytes
         // are parsed in place, so a gzip file is not copied into a `String`.
@@ -2354,6 +2355,7 @@ fn stream_reader(
     window: usize,
     pipe: bool,
 ) -> Result<Vec<types::ConFrame>, LoadError> {
+    use crate::compression::read_retrying;
     let mut buf = Vec::with_capacity(window);
     buf.extend_from_slice(prefix);
     let mut frames = Vec::new();
@@ -2375,7 +2377,7 @@ fn stream_reader(
         let at_end =
             window > 0 && (short_read.get() || (file_len > 0 && buf.len() as u64 >= file_len));
         if at_end {
-            let n = reader.read(&mut prime).map_err(LoadError::Io)?;
+            let n = read_retrying(reader, &mut prime).map_err(LoadError::Io)?;
             if n == 0 {
                 *eof = true;
                 return Ok(());
@@ -2389,7 +2391,7 @@ fn stream_reader(
         }
         let dest = start + primed;
         let more = if dest < start + window {
-            reader.read(&mut buf[dest..]).map_err(LoadError::Io)?
+            read_retrying(reader, &mut buf[dest..]).map_err(LoadError::Io)?
         } else {
             0
         };
@@ -6186,6 +6188,33 @@ pub fn count_frames(path: &Path) -> Result<usize, LoadError> {
     Ok(n)
 }
 
+/// The frame `parse` finds in the lines at the start of a file, unless the
+/// lines after them could change it.
+fn frame_of_head<E>(
+    head: &[u8],
+    parse: impl Fn(&mut ConFrameIterator<'_>) -> Result<types::ConFrame, E>,
+) -> Option<types::ConFrame> {
+    let mut iter = ConFrameIterator::from_bytes(head);
+    iter.mark_prefix();
+    parse(&mut iter).ok().filter(|_| !iter.needs_more())
+}
+
+/// The frame that `parse` finds in the file at `path`.
+///
+/// A file that is not mapped is read only as far as [`frame_of_head`] needs.
+/// An error comes from the whole file.
+fn parse_one<E>(
+    path: &Path,
+    load_error: impl Fn(Box<dyn std::error::Error>) -> E,
+    parse: impl Fn(&mut ConFrameIterator<'_>) -> Result<types::ConFrame, E>,
+) -> Result<types::ConFrame, E> {
+    let head = crate::compression::read_head(path, |head| frame_of_head(head, &parse));
+    match head.map_err(load_error)? {
+        Ok(frame) => Ok(frame),
+        Err(source) => parse(&mut ConFrameIterator::from_bytes(source.as_slice())),
+    }
+}
+
 /// Reads only the first frame from a file.
 ///
 /// More efficient than `read_all_frames` for single-frame access because it
@@ -6201,16 +6230,18 @@ pub fn count_frames(path: &Path) -> Result<usize, LoadError> {
 /// # }
 /// ```
 pub fn read_first_frame(path: &Path) -> Result<types::ConFrame, Box<dyn std::error::Error>> {
-    let source = crate::compression::read_bytes_owned(path)?;
-    let mut iter = ConFrameIterator::from_bytes(source.as_slice());
-    match iter.next() {
-        Some(Ok(frame)) => Ok(frame),
-        Some(Err(e)) => {
-            let line = iter.error_line(&e);
-            Err(Box::new(error::LocatedParseError::new(e, line, 0)))
-        }
-        None => Err("No frames found in file".into()),
-    }
+    parse_one(
+        path,
+        |err| err,
+        |iter| match iter.next() {
+            Some(Ok(frame)) => Ok(frame),
+            Some(Err(e)) => {
+                let line = iter.error_line(&e);
+                Err(error::LocatedParseError::new(e, line, 0).into())
+            }
+            None => Err("No frames found in file".into()),
+        },
+    )
 }
 
 /// Skip `index` frames (no atom parse), then parse the next one.
@@ -6220,24 +6251,21 @@ pub fn read_nth_frame(
     path: &Path,
     index: usize,
 ) -> Result<types::ConFrame, Box<dyn std::error::Error>> {
-    let source = crate::compression::read_bytes_owned(path)?;
-    let mut iter = ConFrameIterator::from_bytes(source.as_slice());
-    let skipped = iter.skip_frames(index)?;
-    if skipped < index {
-        return Err(format!("frame {index} out of range (only {skipped} frames)").into());
-    }
-    match iter.next() {
-        Some(Ok(frame)) => Ok(frame),
-        Some(Err(e)) => {
-            let line = iter.error_line(&e);
-            Err(Box::new(error::LocatedParseError::new(
-                e,
-                line,
-                index as u64,
-            )))
+    let parse = |iter: &mut ConFrameIterator<'_>| {
+        let skipped = iter.skip_frames(index)?;
+        if skipped < index {
+            return Err(format!("frame {index} out of range (only {skipped} frames)").into());
         }
-        None => Err(format!("frame {index} out of range").into()),
-    }
+        match iter.next() {
+            Some(Ok(frame)) => Ok(frame),
+            Some(Err(e)) => {
+                let line = iter.error_line(&e);
+                Err(error::LocatedParseError::new(e, line, index as u64).into())
+            }
+            None => Err(format!("frame {index} out of range").into()),
+        }
+    };
+    parse_one(path, |err| err, parse)
 }
 
 /// Same as [`read_nth_frame`] on an already-loaded buffer.
@@ -6584,22 +6612,25 @@ pub fn read_all_frames_located(
 
 /// Read the first frame from `path`, with a line number on failure.
 pub fn read_first_frame_located(path: &Path) -> Result<types::ConFrame, LoadError> {
-    let source = crate::compression::read_bytes_owned(path).map_err(load_error_from_box)?;
-    let mut iter = ConFrameIterator::from_bytes(source.as_slice());
-    match iter.next() {
+    parse_one(path, load_error_from_box, |iter| match iter.next() {
         Some(Ok(frame)) => Ok(frame),
         Some(Err(e)) => {
             let line = iter.error_line(&e);
             Err(LoadError::Parse(error::LocatedParseError::new(e, line, 0)))
         }
         None => Err(LoadError::Empty),
-    }
+    })
 }
 
 /// Skip `index` frames, then parse one, with a line number on failure.
 pub fn read_nth_frame_located(path: &Path, index: usize) -> Result<types::ConFrame, LoadError> {
-    let source = crate::compression::read_bytes_owned(path).map_err(load_error_from_box)?;
-    let mut iter = ConFrameIterator::from_bytes(source.as_slice());
+    parse_one(path, load_error_from_box, |iter| nth_located(iter, index))
+}
+
+fn nth_located(
+    iter: &mut ConFrameIterator<'_>,
+    index: usize,
+) -> Result<types::ConFrame, LoadError> {
     match iter.skip_frames_counted(index) {
         Ok(skipped) if skipped == index => {}
         Ok(skipped) => {
@@ -7333,19 +7364,6 @@ fn compressed_bytes_phased(
     })
 }
 
-fn path_is_compressed(path: &Path) -> bool {
-    let mut file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(_) => return false,
-    };
-    let mut magic = [0u8; 4];
-    let n = std::io::Read::read(&mut file, &mut magic).unwrap_or(0);
-    !matches!(
-        crate::compression::detect_compression(&magic[..n]),
-        crate::compression::Compression::None
-    )
-}
-
 /// Phased read of a pipe or other non-file.
 ///
 /// The path is opened once. The probe is filled until four bytes or end
@@ -7362,7 +7380,7 @@ fn read_phased_nonfile(
     let mut file = std::fs::File::open(path)?;
     // gzip needs 2 magic bytes and zstd needs 4. A pipe read returns only
     // what is queued, so fill the probe until four bytes or end of file.
-    let probe = crate::compression::probe_magic(&mut file, Some(false))?;
+    let probe = crate::compression::probe_magic(&mut file)?;
     let magic = probe.bytes();
     let compression = crate::compression::detect_compression(magic);
     if !matches!(compression, crate::compression::Compression::None) {
@@ -7457,7 +7475,7 @@ pub fn read_all_frames_phased(
     {
         return read_phased_nonfile(path, num_threads);
     }
-    if path_is_compressed(path) {
+    if crate::compression::path_is_compressed(path).unwrap_or(false) {
         return read_compressed_phased(path, num_threads);
     }
     if !matches!(num_threads, Some(n) if n >= 2) {
@@ -10973,5 +10991,129 @@ mod plain_file_reopen {
         assert!(!reopen_plain_file(1, true));
         assert!(!reopen_plain_file(PLAIN_FILE_REOPEN_MAX, true));
         assert!(!reopen_plain_file(0, true));
+    }
+}
+
+/// One frame of a file that is not mapped, read from its start.
+#[cfg(all(test, not(miri)))]
+mod one_frame_of_a_long_file {
+    use super::*;
+
+    /// Texts of several frames, with and without blank lines between them.
+    fn texts() -> impl Iterator<Item = Vec<u8>> {
+        [
+            &include_bytes!("../resources/test/tiny_cuh2.con")[..],
+            include_bytes!("../resources/test/tiny_cuh2.convel"),
+            include_bytes!("../resources/test/tiny_cuh2_vel_forces.con"),
+            b"u\n{\"con_spec_version\":2,\"sections\":[\"velocities\"]}\n9 9 9\n90 90 90\n\n\n1\n1\n1.0\n\
+              H\nC\n0 0 0 0 0\n\nH\nV\n1 2 3 0 0\n",
+            b"u\n{\"con_spec_version\":2}\n9 9 9\n90 90 90\n\n\n0\n\n\n",
+        ]
+        .into_iter()
+        .flat_map(|text| [text.repeat(4), [text, text, b"\n", text, text].concat()])
+    }
+
+    /// Wherever the head ends, its frame is the one of the whole text.
+    #[test]
+    fn no_line_after_the_head_changes_its_frame() {
+        let mut found = 0;
+        for text in texts() {
+            for at in (0..=text.len()).step_by(text.len() / 41 + 1) {
+                let mut text = text.clone();
+                if let Some(byte) = text.get_mut(at) {
+                    *byte = b'\n';
+                }
+                for index in 0..3 {
+                    let parse = |iter: &mut ConFrameIterator<'_>| nth_located(iter, index);
+                    let whole = parse(&mut ConFrameIterator::from_bytes(&text)).ok();
+                    for end in memchr::memchr_iter(b'\n', &text) {
+                        if let Some(frame) = frame_of_head(&text[..=end], parse) {
+                            assert!(whole.as_ref() == Some(&frame), "{index} {at} {end}");
+                            found += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found > 1000, "{found}");
+    }
+
+    /// The error of every cut, and of a bad byte anywhere, is the one of the
+    /// whole file. The first read is shorter than a header.
+    #[test]
+    fn a_frame_read_from_the_head_is_the_one_of_the_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frames.con");
+        let check = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            for index in [0, 1, 2, 5, usize::MAX] {
+                let whole = nth_located(&mut ConFrameIterator::from_bytes(bytes), index);
+                let head = read_nth_frame_located(&path, index);
+                let same = match (&head, &whole) {
+                    (Ok(head), Ok(whole)) => head == whole,
+                    (Err(head), Err(whole)) => format!("{head:?}") == format!("{whole:?}"),
+                    _ => false,
+                };
+                assert!(same, "{index} {}", bytes.escape_ascii());
+            }
+        };
+        for text in texts() {
+            for at in (0..text.len()).step_by(text.len() / 41 + 1) {
+                check(&text[..at]);
+                for byte in [b'x', b'\n', b' ', 0xff] {
+                    let mut bad = text.clone();
+                    bad[at] = byte;
+                    check(&bad);
+                }
+            }
+            check(&text);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_rest_of_the_file_is_not_read() {
+        use crate::fsclass::{FsClass, forced};
+        /// Bytes this thread has read.
+        fn read_so_far() -> u64 {
+            let io = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+            let count = io.lines().find_map(|line| line.strip_prefix("rchar: "));
+            count.unwrap().parse().unwrap()
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.con");
+        let frame = include_bytes!("../resources/test/tiny_cuh2.con");
+        std::fs::write(&path, frame.repeat((1 << 20) / frame.len())).unwrap();
+        let reads: [(&str, &dyn Fn() -> bool); _] = [
+            ("first", &|| read_first_frame(&path).is_ok()),
+            ("nth", &|| read_nth_frame(&path, 3).is_ok()),
+            ("first, located", &|| {
+                read_first_frame_located(&path).is_ok()
+            }),
+            ("nth, located", &|| read_nth_frame_located(&path, 3).is_ok()),
+        ];
+        for (label, read) in reads {
+            let before = read_so_far();
+            assert!(forced(FsClass::Network, None, read), "{label}");
+            assert!(read_so_far() - before < 1 << 16, "{label}");
+        }
+    }
+
+    #[test]
+    fn a_read_that_a_signal_interrupts_goes_on() {
+        struct Interrupted<'a>(&'a [u8], bool);
+        impl std::io::Read for Interrupted<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.1 = !self.1;
+                if self.1 {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                self.0.read(buf)
+            }
+        }
+        let text = include_bytes!("../resources/test/tiny_cuh2.con").repeat(3);
+        let mut reader = Interrupted(&text, false);
+        let frames = stream_reader(&mut reader, &[], text.len() as u64, 100, false).unwrap();
+        assert_eq!(frames.len(), 3);
     }
 }
