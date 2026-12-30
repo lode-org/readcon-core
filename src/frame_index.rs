@@ -22,7 +22,7 @@
 //! | 8 n   | frame start offsets                    |
 //! | 8     | FNV-1a 64 of every preceding byte      |
 
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::error::ParseError;
@@ -640,16 +640,7 @@ pub fn read_sidecar(path: &Path) -> io::Result<Option<FrameIndex>> {
 }
 
 fn write_encoded(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let dst = sidecar_path(path);
-    let mut tmp = dst.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, &dst)
+    crate::writer::publish_bytes(&sidecar_path(path), bytes)
 }
 
 /// Write the sidecar for `path` atomically (temp file plus rename).
@@ -1302,6 +1293,21 @@ mod tests {
             checked += 1;
         }
         assert!(checked >= 10, "{checked} fixtures");
+    }
+
+    #[test]
+    fn a_failed_sidecar_write_leaves_no_scratch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("two.con");
+        let text = fixture(2);
+        std::fs::write(&path, &text).unwrap();
+        let idx = FrameIndex::scan(&text).unwrap();
+        std::fs::create_dir(sidecar_path(&path)).unwrap();
+        write_sidecar(&path, &idx).unwrap_err();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        std::fs::remove_dir(sidecar_path(&path)).unwrap();
+        write_sidecar(&path, &idx).unwrap();
+        assert_eq!(read_sidecar(&path).unwrap(), Some(idx));
     }
 
     #[test]
