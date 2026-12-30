@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -12,6 +13,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
+import version_sot
 from version_sot import (
     ROOT,
     VERSION_PATTERN,
@@ -20,10 +22,14 @@ from version_sot import (
     generated_targets,
     heading_re,
     marker_files,
+    named_release_dates,
     read_version,
+    release_date,
+    release_date_errors,
     render_wrap,
     version_pin_report,
     version_tokens,
+    write_release_dates,
 )
 
 
@@ -95,6 +101,13 @@ def test_release_prep_stages_the_whole_bump(tmp_path: Path, changelog_d: str):
         check=False,
     )
     assert bump.returncode == 0, bump.stderr + bump.stdout
+    heading = re.search(
+        rf"(?m)^## v{re.escape(new)} - (\S+)$",
+        (repo / "CHANGELOG.md").read_text(encoding="utf-8"),
+    )
+    assert heading is not None
+    for rel in named_release_dates():
+        assert f'"{heading.group(1)}"' in (repo / rel).read_text(encoding="utf-8"), rel
     expected = ["changelog.d/.gitkeep"] if changelog_d == "tracked" else []
     assert _git_out(repo, "ls-files", "changelog.d").split() == expected
 
@@ -112,6 +125,59 @@ def test_release_prep_stages_the_whole_bump(tmp_path: Path, changelog_d: str):
     for rel in ("VERSION", "README.md", "CHANGELOG.md", "changelog.d/+staging.misc.md"):
         assert rel in staged
     assert _git_out(repo, "ls-files", "changelog.d").split() == expected
+
+
+@pytest.fixture
+def dated_copy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    for rel in ("VERSION", "CHANGELOG.md", *named_release_dates()):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / rel, tmp_path / rel)
+    monkeypatch.setattr(version_sot, "ROOT", tmp_path)
+    monkeypatch.setattr(version_sot, "VERSION_PATH", tmp_path / "VERSION")
+    return tmp_path
+
+
+def _date_the_heading(copy: Path, date: str) -> None:
+    changelog = copy / "CHANGELOG.md"
+    text = changelog.read_text(encoding="utf-8")
+    heading = f"## v{read_version()} - "
+    assert text.count(heading) == 1
+    changelog.write_text(
+        re.sub(rf"(?m)^{re.escape(heading)}.*$", heading + date, text),
+        encoding="utf-8",
+    )
+
+
+def test_release_dates_follow_the_changelog_heading(dated_copy: Path):
+    before = {rel: (dated_copy / rel).read_bytes() for rel in named_release_dates()}
+    assert len(before) == 5
+    assert release_date_errors() == []
+    write_release_dates()
+    assert {rel: (dated_copy / rel).read_bytes() for rel in before} == before
+
+    _date_the_heading(dated_copy, "2031-02-03")
+    assert len(release_date_errors()) == 5
+    write_release_dates()
+    assert release_date() == "2031-02-03"
+    assert set(named_release_dates().values()) == {"2031-02-03"}
+    assert release_date_errors() == []
+
+
+@pytest.mark.parametrize("rel", sorted(named_release_dates()))
+def test_one_differing_release_date_is_an_error(dated_copy: Path, rel: str):
+    path = dated_copy / rel
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text.replace(release_date(), "2031-02-03"), encoding="utf-8")
+    errors = release_date_errors()
+    assert len(errors) == 1
+    assert errors[0].startswith(f"{rel} has the release date 2031-02-03")
+
+
+@pytest.mark.parametrize("date", ["2031-02-30", "2031-2-3", "unreleased"])
+def test_a_heading_without_a_date_is_refused(dated_copy: Path, date: str):
+    _date_the_heading(dated_copy, date)
+    with pytest.raises(SystemExit, match="expected YYYY-MM-DD"):
+        write_release_dates()
 
 
 def test_accept_version_rejects_an_archive_suffix():

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Restamp generated package-version copies from VERSION.
+# Restamp generated package-version copies from VERSION, and the release
+# date in the citation files from the CHANGELOG.md heading of that version.
 # cogapp: https://cog.readthedocs.io/en/latest/
 # Run from anywhere; the script cds to the repository root.
 set -euo pipefail
@@ -7,6 +8,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 python3 -c 'import sys; sys.path.insert(0, "scripts"); from version_sot import read_version; read_version()'
+# The templates below get their date before cogapp renders them.
+python3 -c 'import sys; sys.path.insert(0, "scripts"); from version_sot import write_release_dates; write_release_dates()'
 
 mapfile -t files < <(python3 -c 'import sys; sys.path.insert(0, "scripts"); from version_sot import marker_files; print("\n".join(marker_files()))')
 if [[ "${#files[@]}" -eq 0 ]]; then

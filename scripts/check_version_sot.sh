@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Fail when a package-version string disagrees with VERSION.
+# Fail when a package-version string disagrees with VERSION, or a release
+# date in the citation files with the CHANGELOG.md heading.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -88,6 +89,7 @@ sys.path.insert(0, "scripts")
 from version_sot import (
     changelog_headings,
     marker_files,
+    release_date_errors,
     render_codemeta,
     render_zenodo,
     version_pin_paths,
@@ -151,6 +153,11 @@ if f"[v{version}]:" not in changelog:
     die("CHANGELOG.md is missing the compare link for the current version")
 else:
     print("OK: CHANGELOG.md compare link")
+date_errors = release_date_errors()
+for line in date_errors:
+    die(line)
+if not date_errors:
+    print("OK: the citation files have the release date of CHANGELOG.md")
 if "<!-- towncrier release notes start -->" not in changelog:
     die("CHANGELOG.md is missing the towncrier start marker")
 else:
