@@ -49,8 +49,8 @@ using readcon::RKRConFrame;
 #define RKR_MPI_ERR_ALLOC (-3)
 #define RKR_MPI_ERR_TOO_BIG (-4)
 
-#define RKR_MPI_READ_AUTO 0    /* scatter for gzip/zstd, shared otherwise */
-#define RKR_MPI_READ_SHARED 1  /* every rank maps the file, uses .rcidx */
+#define RKR_MPI_READ_AUTO 0    /* scatter for gzip/zstd and small shared files */
+#define RKR_MPI_READ_SHARED 1  /* every rank reads its block, uses .rcidx */
 #define RKR_MPI_READ_SCATTER 2 /* rank 0 reads, MPI_Scatterv per block */
 
 #ifdef __cplusplus
@@ -87,8 +87,8 @@ rkr_mpi_read_block(MPI_Comm comm, const char *path, int mode, size_t n_threads,
                               num_frames, first_frame, total_frames);
 }
 
-#define RKR_MPI_WRITE_AUTO 0   /* currently MPI-IO */
-#define RKR_MPI_WRITE_MPIIO 1  /* Exscan offsets + MPI_File_write_at_all */
+#define RKR_MPI_WRITE_AUTO 0   /* the filesystem selects the store */
+#define RKR_MPI_WRITE_MPIIO 1  /* same as RKR_MPI_WRITE_AUTO */
 #define RKR_MPI_WRITE_GATHER 2 /* rank 0 gathers and writes (no MPI-IO) */
 
 /*

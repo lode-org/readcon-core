@@ -56,18 +56,22 @@ Reading
 
 .. table::
 
-    +-------------+-----------------------------------------+----------------------------------------------------------------------------------------------+
-    | Mode        | When                                    | Data movement                                                                                |
-    +=============+=========================================+==============================================================================================+
-    | ``shared``  | file visible on every rank              | none: rank 0 broadcasts the ``.rcidx`` offsets, each rank maps the file and parses its block |
-    +-------------+-----------------------------------------+----------------------------------------------------------------------------------------------+
-    | ``scatter`` | gzip/zstd input, or file only on rank 0 | rank 0 reads and sends each block with ``MPI_Scatterv``                                      |
-    +-------------+-----------------------------------------+----------------------------------------------------------------------------------------------+
-    | ``auto``    | default                                 | ``scatter`` for compressed input, ``shared`` otherwise                                       |
-    +-------------+-----------------------------------------+----------------------------------------------------------------------------------------------+
+    +-------------+-----------------------------------------+----------------------------------------------------------------------------------------------------+
+    | Mode        | When                                    | Data movement                                                                                      |
+    +=============+=========================================+====================================================================================================+
+    | ``shared``  | file visible on every rank              | none: rank 0 broadcasts the ``.rcidx`` offsets, each rank opens the file and parses its block      |
+    +-------------+-----------------------------------------+----------------------------------------------------------------------------------------------------+
+    | ``scatter`` | gzip/zstd input, or file only on rank 0 | rank 0 reads and sends each block with ``MPI_Scatterv``                                            |
+    +-------------+-----------------------------------------+----------------------------------------------------------------------------------------------------+
+    | ``auto``    | default                                 | ``scatter`` for compressed input and for a small file on a shared filesystem, ``shared`` otherwise |
+    +-------------+-----------------------------------------+----------------------------------------------------------------------------------------------------+
 
 Within a rank the parse runs on rayon (``n_threads``, 0 for the global pool).
 Equal frames still tile when the file ends in whitespace.
+A ``shared`` read maps a file on a local filesystem and uses ``pread`` on any
+other.
+On a filesystem that other nodes share, ``auto`` is ``scatter`` for a file with
+less than 1 MiB per rank and less than 64 MiB in all, so only rank 0 opens it.
 One frame is split by atom lines, so a million-atom frame uses every rank.
 
 Writing
@@ -75,15 +79,13 @@ Writing
 
 .. table::
 
-    +------------+------------------------------+-----------------------------------------------------------------------------------------------------------+
-    | Mode       | When                         | Path                                                                                                      |
-    +============+==============================+===========================================================================================================+
-    | ``mpiio``  | the default collective write | one ``MPI_Allgather`` of each rank's byte length and frame count, then each rank stores into a fresh file |
-    +------------+------------------------------+-----------------------------------------------------------------------------------------------------------+
-    | ``gather`` | no MPI-IO                    | rank 0 collects the blocks (``MPI_Gatherv``, point-to-point above 2 GiB) and writes                       |
-    +------------+------------------------------+-----------------------------------------------------------------------------------------------------------+
-    | ``auto``   | default                      | ``mpiio``                                                                                                 |
-    +------------+------------------------------+-----------------------------------------------------------------------------------------------------------+
+    +-----------------------+-----------+------------------------------------------------------------------------------------------------------------------------------+
+    | Mode                  | When      | Path                                                                                                                         |
+    +=======================+===========+==============================================================================================================================+
+    | ``auto`` or ``mpiio`` | default   | one ``MPI_Allgather`` of each rank's byte length and frame count, then the store that fits the filesystem fills a fresh file |
+    +-----------------------+-----------+------------------------------------------------------------------------------------------------------------------------------+
+    | ``gather``            | no MPI-IO | rank 0 receives the blocks in rank order and writes                                                                          |
+    +-----------------------+-----------+------------------------------------------------------------------------------------------------------------------------------+
 
 Every rank formats its frames with the same writer as a serial file.
 A one-frame file formats that rank's atom range.
@@ -91,14 +93,24 @@ The default store is a fresh file, not a spare reused in place.
 Rank 0 renames it onto the path only after every byte is stored, so the
 published path is the previous complete file or the finished new one.
 Until that rename the new bytes are a second copy.
-The default store is Parallel: one pwrite per rank at the offsets from
-the layout pass. ext2, ext3, ext4, XFS, and btrfs use that store, as
-does every other filesystem except Lustre, GPFS, BeeGFS, and PanFS,
-which use collective MPI-IO into the same scratch.
+On a local filesystem the store is Parallel: one pwrite per rank at the
+offsets from the layout pass.
+ext2, ext3, ext4, XFS, btrfs, ZFS, tmpfs, and overlay use that store, as
+does any other filesystem on a block device.
+Lustre, GPFS, BeeGFS, PanFS, OrangeFS, CephFS, WekaFS, GFS2, and OCFS2 use
+collective MPI-IO into the same scratch.
+NFS, SMB, FUSE, and every other filesystem without a block device gather
+onto rank 0, because independent writes on those clients are not coherent.
+So does a disk that is local to rank 0 and a network mount on another rank.
+On a parallel or network filesystem each rank syncs what it wrote before the
+rename, so a quota or writeback error on any node fails the write on all ranks.
+A file with less than 1 MiB per rank and less than 64 MiB in all also goes
+through rank 0 there.
 ``READCON_RANKED_WRITE`` selects ``sequential``, ``parallel``, or ``mpiio``.
 Rank 0 reads the variable and broadcasts the choice. Leave it unset.
-``READCON_MPI_TEST_CHUNK=<bytes>`` lowers the gather chunk and the Gatherv
-limit so a test can take the multi-round path. Leave it unset.
+``READCON_MPI_TEST_CHUNK=<bytes>`` lowers the size of one MPI transfer so a
+test can take the multi-round path. Rank 0 reads it and broadcasts the
+size of a write. Leave it unset.
 One gather of the offsets and block hashes then writes the ``.rcidx``
 sidecar, so the next read skips the scan.
 Output is uncompressed.
