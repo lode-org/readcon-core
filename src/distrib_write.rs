@@ -15,25 +15,32 @@
 //!   [`crate::writer::publish_ranked_slices`]. The layout pass is the
 //!   exclusive scan of each rank's formatted length, plus that rank's
 //!   frame starts. Rank 0 allocates a fresh file with
-//!   [`crate::writer::begin_shared_store`]. Each rank then pwrites its
-//!   own frames into that scratch at those offsets. A multi-frame group
-//!   that can be priced is spelled into the same mapping instead, which
-//!   removes the second copy. [`crate::writer::commit_shared_store`]
-//!   publishes the file with one rename. No spare is left behind.
-//!   Lustre, GPFS, BeeGFS, and PanFS use `MPI_File_write_at_all` into
-//!   that scratch, where collective MPI-IO is the per-rank store.
-//!   `READCON_RANKED_WRITE=sequential`, read on rank 0, is the ordered
-//!   gather. `parallel` forces the pwrite. `mpiio` forces
-//!   `MPI_File_write_at_all`. `rewrite` fills `path` + `.rewrite`.
-//! - [`WriteMode::Gather`]: for file systems without MPI-IO. Rank 0
-//!   collects every block (`MPI_Gatherv` up to 2 GiB in total,
-//!   point-to-point chunks above that) and writes the file itself.
+//!   [`crate::writer::begin_shared_store`]. On a local filesystem each
+//!   rank then pwrites its own frames into that scratch at those offsets.
+//!   A multi-frame group that can be priced is spelled into a mapping of
+//!   the scratch instead, which removes the second copy.
+//!   [`crate::writer::commit_shared_store`] publishes the file with one
+//!   rename. No spare is left behind.
+//!   Lustre, GPFS, BeeGFS, PanFS, OrangeFS, CephFS, WekaFS, GFS2, and
+//!   OCFS2 use `MPI_File_write_at_all` into that scratch. NFS, SMB, 9p,
+//!   DAOS, and a generic FUSE mount gather onto rank 0, and so does a
+//!   small file on any filesystem that other nodes share. On those
+//!   filesystems every rank syncs what it wrote before the rename.
+//!   `READCON_RANKED_WRITE`, read on rank 0, names the store:
+//!   `sequential` is the ordered gather, `parallel` the pwrite, and
+//!   `mpiio` `MPI_File_write_at_all`.
+//!   `rewrite` fills `path` + `.rewrite` instead of a fresh file.
+//! - [`WriteMode::Gather`]: only rank 0 touches the file system. It is the
+//!   ordered gather above.
 //!
 //! After the data is written rank 0 writes the checked `.rcidx` sidecar
 //! from the known frame offsets (best effort). Every failure is
 //! collective: all ranks return an error.
 
-use std::path::Path;
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
 
 use ::mpi::datatype::PartitionMut;
 use ::mpi::ffi;
@@ -41,38 +48,35 @@ use ::mpi::point_to_point::send_receive_into;
 use ::mpi::traits::*;
 
 use crate::distrib::Comm;
-use crate::distrib_read::agree;
+use crate::distrib_read::{agree, bcast_result, collective, one_rank_moves};
 use crate::frame_index::{self, FrameIndex};
+use crate::fsclass::FsClass;
 use crate::types::ConFrame;
-use crate::writer::ConFrameWriter;
+use crate::writer::{ConFrameWriter, RankedStore, SharedStore};
 
 type BoxErr = Box<dyn std::error::Error>;
 
-/// Largest byte count passed to one MPI call (1 GiB).
+/// Largest byte count passed to one MPI call (1 GiB), as an MPI count holds it.
 ///
-/// `READCON_MPI_TEST_CHUNK=<bytes>` lowers this and the Gatherv limit so
-/// tests exercise the multi-round and point-to-point paths on small
-/// files. Every rank must see the same value.
-fn chunk() -> usize {
+/// `READCON_MPI_TEST_CHUNK=<bytes>`, read on rank 0, changes this so tests
+/// exercise the multi-round paths on small files.
+fn chunk() -> i32 {
     std::env::var("READCON_MPI_TEST_CHUNK")
         .ok()
         .and_then(|v| v.parse().ok())
-        .filter(|&c: &usize| c > 0)
+        .filter(|&c| c > 0)
         .unwrap_or(1 << 30)
-}
-
-/// Totals above this skip `MPI_Gatherv` (C int counts and displacements).
-fn gatherv_max() -> u64 {
-    (i32::MAX as u64).min(chunk() as u64)
 }
 
 /// How bytes reach the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum WriteMode {
-    /// Same as `MpiIo` (kept separate so a later heuristic can choose).
+    /// The filesystem of the destination selects the store.
     Auto = 0,
+    /// Same as `Auto`.
     MpiIo = 1,
+    /// Rank 0 receives every block and writes the file.
     Gather = 2,
 }
 
@@ -83,6 +87,86 @@ impl WriteMode {
             1 => Some(Self::MpiIo),
             2 => Some(Self::Gather),
             _ => None,
+        }
+    }
+}
+
+/// How one file is stored. Rank 0 decides and broadcasts it once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RankedPlan {
+    store: RankedStore,
+    /// The caller or `READCON_RANKED_WRITE` named the store.
+    forced: bool,
+    /// Other nodes can mount the filesystem.
+    shared: bool,
+    /// A mapped copy replaces the `pwrite`.
+    tmpfs: bool,
+    /// Bytes in one MPI call, from [`chunk`].
+    piece: i32,
+}
+
+impl RankedPlan {
+    fn decide(path: &Path, mode: WriteMode) -> Result<Self, String> {
+        let forced = match std::env::var("READCON_RANKED_WRITE") {
+            _ if mode == WriteMode::Gather => Some(RankedStore::Sequential),
+            Ok(value) => Some(crate::writer::ranked_store_override(&value)?),
+            Err(_) => None,
+        };
+        let class = FsClass::of_destination(path);
+        Ok(Self {
+            store: forced.unwrap_or(class.ranked_store()),
+            forced: forced.is_some(),
+            shared: !class.maps(),
+            tmpfs: class == FsClass::Tmpfs,
+            piece: chunk(),
+        })
+    }
+
+    /// The decision of rank 0, on every rank.
+    fn agreed(comm: &Comm, path: &Path, mode: WriteMode) -> Result<Self, BoxErr> {
+        let decided = if comm.rank() == 0 {
+            Self::decide(path, mode).map(|plan| {
+                let flags = [plan.forced, plan.shared, plan.tmpfs].map(u8::from);
+                [&[plan.store as u8][..], &flags, &plan.piece.to_le_bytes()].concat()
+            })
+        } else {
+            Ok(Vec::new())
+        };
+        let code = bcast_result(comm, decided)?;
+        let store = [
+            RankedStore::Parallel,
+            RankedStore::Sequential,
+            RankedStore::MpiIo,
+        ]
+        .into_iter()
+        .find(|&store| store as u8 == code[0])
+        .ok_or("rank 0 sent no ranked store")?;
+        let piece = i32::from_le_bytes(code[4..].try_into()?);
+        let mut plan = Self {
+            store,
+            forced: code[1] != 0,
+            shared: code[2] != 0,
+            tmpfs: code[3] != 0,
+            piece,
+        };
+        // The disk of the node that exports it is a mount on the others.
+        if !plan.shared && !agree(comm, FsClass::of_destination(path).maps()) {
+            plan.shared = true;
+            plan.tmpfs = false;
+            if !plan.forced {
+                plan.store = RankedStore::Sequential;
+            }
+        }
+        Ok(plan)
+    }
+
+    /// The store for `total` bytes. One open on the metadata server is
+    /// cheaper than one per rank when each rank holds only a little.
+    fn store_for(self, total: u64, ranks: usize) -> RankedStore {
+        if self.shared && !self.forced && one_rank_moves(total, ranks) {
+            RankedStore::Sequential
+        } else {
+            self.store
         }
     }
 }
@@ -112,15 +196,6 @@ pub fn format_frames(
         out.extend_from_slice(&one);
     }
     Ok((out, starts))
-}
-
-fn collective<T>(comm: &Comm, r: Result<T, BoxErr>, what: &str) -> Result<T, BoxErr> {
-    let ok = agree(comm, r.is_ok());
-    match (r, ok) {
-        (Ok(v), true) => Ok(v),
-        (Err(e), _) => Err(format!("rank {}: {what}: {e}", comm.rank()).into()),
-        (Ok(_), false) => Err(format!("{what} failed on another rank").into()),
-    }
 }
 
 fn mpi_rc(rc: i32, call: &str) -> Result<(), BoxErr> {
@@ -172,114 +247,103 @@ pub fn write_ranked_bytes(
     }
     let mut total = 0u64;
     world.all_reduce_into(&len, &mut total, ::mpi::collective::SystemOperation::sum());
-    write_pwrite(comm, path, bytes, offset, total, &[], rewrite, keep_spare)?;
+    let plan = RankedPlan::agreed(comm, path, WriteMode::Auto)?;
+    write_store(comm, path, bytes, offset, total, plan, rewrite, keep_spare)?;
     world.barrier();
     Ok(total)
 }
 
+/// Fill an unpublished file from every rank, then rename it onto `path`.
 #[allow(clippy::too_many_arguments)]
-fn write_pwrite(
+fn write_store(
     comm: &Comm,
     path: &Path,
     bytes: &[u8],
     offset: u64,
     total: u64,
-    frame_starts: &[u64],
+    plan: RankedPlan,
     rewrite: bool,
     keep_spare: bool,
 ) -> Result<(), BoxErr> {
-    if rewrite {
-        return write_pwrite_spare(comm, path, bytes, offset, total, frame_starts, keep_spare);
-    }
-    // Rank 0's file is the same unpublished inode `commit_shared_store`
-    // renames onto `path`. fallocate of the whole length happens once,
-    // inside `begin_shared_store`, before any rank writes.
-    let (held, tmp) = stage_store(comm, path, total)?;
-    // 0 = each rank pwrites its frames, 1 = rank 0 writes them in order,
-    // 2 = rank 0 rejected READCON_RANKED_WRITE, 3 = collective MPI-IO.
-    let mut kind = [0u8];
-    let mut choice_err = None;
-    if comm.rank() == 0 {
-        match std::fs::File::open(&tmp) {
-            Ok(file) => match crate::writer::choose_ranked_store(&file) {
-                Ok(crate::writer::RankedStore::Parallel) => kind[0] = 0,
-                Ok(crate::writer::RankedStore::Sequential) => kind[0] = 1,
-                Ok(crate::writer::RankedStore::MpiIo) => kind[0] = 3,
-                Err(err) => {
-                    kind[0] = 2;
-                    choice_err = Some(err);
-                }
-            },
-            Err(err) => {
-                kind[0] = 2;
-                choice_err = Some(err.to_string());
-            }
-        }
-    }
-    comm.raw().process_at_rank(0).broadcast_into(&mut kind);
-    let wrote = match kind[0] {
-        0 => (|| -> std::io::Result<()> {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&tmp)?;
-            pwrite_frames(&file, bytes, offset, frame_starts)
-        })()
-        .map_err(BoxErr::from),
-        1 => write_ranked_sequential(comm, &tmp, bytes, total),
-        3 => write_mpiio(comm, &tmp, bytes, offset, total),
-        _ => Err(choice_err
-            .unwrap_or_else(|| "ranked store failed on rank 0".to_string())
-            .into()),
+    let (held, tmp) = stage_store(comm, path, total, rewrite)?;
+    let wrote = match plan.store_for(total, comm.size()) {
+        RankedStore::Parallel => store_slice(&tmp, bytes, offset, plan).map_err(BoxErr::from),
+        RankedStore::Sequential => write_ranked_sequential(comm, &tmp, bytes, plan),
+        RankedStore::MpiIo => write_mpiio(comm, &tmp, bytes, offset, total, plan.piece),
     };
-    if let Err(err) = collective(comm, wrote, "pwrite") {
-        drop(held);
-        return Err(err);
-    }
-    let published = if let Some(store) = held {
-        crate::writer::commit_shared_store(store, path).map_err(BoxErr::from)
-    } else {
-        Ok(())
+    collective(comm, wrote, "write")?;
+    let published = match held {
+        Some(store) => crate::writer::commit_shared_store(store, path),
+        None if comm.rank() == 0 => crate::writer::publish_rewrite(&tmp, path, keep_spare),
+        None => Ok(()),
     };
-    collective(comm, published, "publish")?;
+    collective(comm, published, "publish")
+}
+
+/// This rank's bytes at `offset`. `fsync` on another node does not cover
+/// this node's dirty pages, so a shared filesystem is synced here.
+fn store_slice(tmp: &Path, bytes: &[u8], offset: u64, plan: RankedPlan) -> std::io::Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let file = open_store(tmp)?;
+    if plan.tmpfs {
+        return copy_mapped(&file, bytes, offset);
+    }
+    file.write_all_at(bytes, offset)?;
+    if plan.shared {
+        file.sync_data()?;
+    }
     Ok(())
 }
 
-/// One sequential pwrite of the whole file. Slices arrive in rank order,
-/// so the write starts at offset 0. Selected by `READCON_RANKED_WRITE=sequential`.
+fn open_store(tmp: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().read(true).write(true).open(tmp)
+}
+
+/// Rank 0 writes every slice, in rank order.
+///
+/// A slice travels in pieces of `plan.piece` bytes, and a shorter piece ends
+/// it. The other ranks block until rank 0 has received their pieces, so
+/// rank 0 receives all of them even after a write has failed.
 fn write_ranked_sequential(
     comm: &Comm,
     tmp: &Path,
     bytes: &[u8],
-    total: u64,
+    plan: RankedPlan,
 ) -> Result<(), BoxErr> {
     let world = comm.raw();
-    if comm.rank() == 0 {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(tmp)
-            .map_err(|err| err.to_string())?;
-        let mut at = 0u64;
-        if !bytes.is_empty() {
-            pwrite_all(&file, bytes, at).map_err(|err| err.to_string())?;
+    let piece = plan.piece as usize;
+    if comm.rank() != 0 {
+        for at in (0..=bytes.len()).step_by(piece) {
+            let end = bytes.len().min(at + piece);
+            world.process_at_rank(0).send(&bytes[at..end]);
         }
-        at += bytes.len() as u64;
-        for src in 1..comm.size() {
-            let (chunk, _) = world.process_at_rank(src as i32).receive_vec::<u8>();
-            if !chunk.is_empty() {
-                pwrite_all(&file, &chunk, at).map_err(|err| err.to_string())?;
-            }
-            at += chunk.len() as u64;
-        }
-        if at != total {
-            return Err(format!("ranked store wrote {at} bytes of {total}").into());
-        }
-        Ok(())
-    } else {
-        world.process_at_rank(0).send(bytes);
-        Ok(())
+        return Ok(());
     }
+    let mut at = bytes.len() as u64;
+    let mut stored = open_store(tmp).and_then(|file| {
+        file.write_all_at(bytes, 0)?;
+        Ok(file)
+    });
+    for src in 1..comm.size() {
+        loop {
+            let (part, _) = world.process_at_rank(src as i32).receive_vec::<u8>();
+            stored = stored.and_then(|file| {
+                file.write_all_at(&part, at)?;
+                Ok(file)
+            });
+            at += part.len() as u64;
+            if part.len() < piece {
+                break;
+            }
+        }
+    }
+    let file = stored?;
+    if plan.shared {
+        file.sync_data()?;
+    }
+    Ok(())
 }
 
 fn write_spelled(
@@ -306,11 +370,8 @@ fn write_spelled(
         at += *len as u64;
     }
     let staging = std::time::Instant::now();
-    let (mut held, tmp) = stage_store(comm, path, total)?;
+    let (mut held, tmp) = stage_store(comm, path, total, false)?;
     trace(comm, "stage", staging);
-    let page = 4096u64;
-    let aligned = offset & !(page - 1);
-    let delta = (offset - aligned) as usize;
     let formatting = std::time::Instant::now();
     let mapped = (|| -> Result<Option<memmap2::MmapMut>, BoxErr> {
         if local == 0 {
@@ -321,17 +382,16 @@ fn write_spelled(
             .write(true)
             .open(&tmp)
             .map_err(|err| err.to_string())?;
-        // SAFETY: `aligned` is a multiple of the page, and the span stays
-        // inside the file rank 0 allocated.
+        // SAFETY: the span stays inside the file rank 0 allocated.
         let mut map = unsafe {
             memmap2::MmapOptions::new()
-                .offset(aligned)
-                .len(delta + local)
+                .offset(offset)
+                .len(local)
                 .map_mut(&file)
                 .map_err(|err| err.to_string())?
         };
-        crate::writer::advise_shared_store(&file, map.as_mut_ptr(), map.len());
-        crate::writer::format_group_into(frames, &mut map[delta..delta + local], None, false, true)
+        crate::writer::advise_shared_store(&file, &map);
+        crate::writer::format_group_into(frames, &mut map, None, false, true)
             .map_err(|err| err.to_string())?;
         Ok(Some(map))
     })();
@@ -343,10 +403,7 @@ fn write_spelled(
             return Err(err);
         }
     };
-    let bytes: &[u8] = map
-        .as_ref()
-        .map(|mapped| &mapped[delta..delta + local])
-        .unwrap_or(&[]);
+    let bytes: &[u8] = map.as_deref().unwrap_or(&[]);
     let indexing = std::time::Instant::now();
     let ready = local_ready(offset, bytes, total);
     trace(comm, "hash", indexing);
@@ -372,63 +429,26 @@ fn write_spelled(
     Ok(total)
 }
 
-/// Rank 0 fallocates one fresh file of `total` bytes and every rank
-/// receives the path of that inode.
+/// Rank 0 makes the unpublished file of `total` bytes, either a fresh one
+/// or the `.rewrite` spare. Every rank receives its path.
 fn stage_store(
     comm: &Comm,
     path: &Path,
     total: u64,
-) -> Result<(Option<crate::writer::SharedStore>, std::path::PathBuf), BoxErr> {
+    rewrite: bool,
+) -> Result<(Option<SharedStore>, PathBuf), BoxErr> {
     let mut held = None;
-    let mut create_err = None;
-    let encoded = if comm.rank() == 0 {
-        match crate::writer::begin_shared_store(path, total) {
-            Ok(store) => {
-                let encoded = store.path().as_os_str().as_encoded_bytes().to_vec();
-                held = Some(store);
-                encoded
-            }
-            Err(err) => {
-                create_err = Some(err.to_string());
-                Vec::new()
-            }
-        }
-    } else {
-        Vec::new()
+    let staged = match comm.rank() {
+        0 if rewrite => open_ranked_spare(path, total),
+        0 => crate::writer::begin_shared_store(path, total)
+            .map(|store| held.insert(store).path().to_path_buf()),
+        _ => Ok(PathBuf::new()),
     };
-    let raw = bcast_short(comm, &encoded);
-    if raw.is_empty() {
-        return Err(create_err
-            .unwrap_or_else(|| "create failed on rank 0".to_string())
-            .into());
-    }
-    // SAFETY: `raw` is the path rank 0 just exposed for this inode.
-    let tmp =
-        std::path::PathBuf::from(unsafe { std::ffi::OsString::from_encoded_bytes_unchecked(raw) });
-    Ok((held, tmp))
-}
-
-/// `READCON_RANKED_WRITE`, as seen by rank 0.
-///
-/// A later rank does not consult its own environment. An empty value
-/// means rank 0 did not set the variable.
-fn ranked_write_override(comm: &Comm) -> Option<String> {
-    let mut buf = [0u8; 32];
-    if comm.rank() == 0 {
-        if let Ok(value) = std::env::var("READCON_RANKED_WRITE") {
-            let raw = value.as_bytes();
-            let n = raw.len().min(buf.len() - 1);
-            buf[0] = u8::try_from(n).unwrap_or(0);
-            buf[1..1 + n].copy_from_slice(&raw[..n]);
-        }
-    }
-    comm.raw().process_at_rank(0).broadcast_into(&mut buf);
-    let n = buf[0] as usize;
-    if n == 0 {
-        None
-    } else {
-        Some(String::from_utf8_lossy(&buf[1..1 + n]).into_owned())
-    }
+    let staged = staged
+        .map(|tmp| tmp.into_os_string().into_vec())
+        .map_err(|err| format!("rank 0: create: {err}"));
+    let tmp = OsString::from_vec(bcast_result(comm, staged)?);
+    Ok((held, tmp.into()))
 }
 
 fn trace(comm: &Comm, phase: &str, started: std::time::Instant) {
@@ -440,108 +460,15 @@ fn trace(comm: &Comm, phase: &str, started: std::time::Instant) {
     }
 }
 
-fn pwrite_frames(
-    file: &std::fs::File,
-    bytes: &[u8],
-    offset: u64,
-    frame_starts: &[u64],
-) -> std::io::Result<()> {
-    if bytes.is_empty() {
-        return Ok(());
-    }
-    // The layout pass packs this rank's frames with no gaps, so one
-    // pwrite holds the inode lock once. A pwrite per frame re-takes it.
-    let mut cursor = 0u64;
-    for &start in frame_starts {
-        if start < cursor {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "frame offsets are not in order",
-            ));
-        }
-        cursor = start;
-    }
-    store_ranked_slice(file, bytes, offset)
-}
-
-fn write_pwrite_spare(
-    comm: &Comm,
-    path: &Path,
-    bytes: &[u8],
-    offset: u64,
-    total: u64,
-    frame_starts: &[u64],
-    keep_spare: bool,
-) -> Result<(), BoxErr> {
-    let spare = crate::writer::rewrite_names(path)
-        .map(|(spare, _hold)| spare)
-        .map_err(BoxErr::from);
-    let spare = collective(comm, spare, "spare")?;
-    let prepared = if comm.rank() == 0 {
-        if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        open_ranked_spare(path, total).map(|_| ())
-    } else {
-        Ok(())
-    };
-    collective(comm, prepared.map_err(BoxErr::from), "create")?;
-    let wrote = (|| -> std::io::Result<()> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&spare)?;
-        pwrite_frames(&file, bytes, offset, frame_starts)
-    })();
-    collective(comm, wrote.map_err(BoxErr::from), "pwrite")?;
-    let published = if comm.rank() == 0 {
-        crate::writer::publish_rewrite(&spare, path, keep_spare).map_err(BoxErr::from)
-    } else {
-        Ok(())
-    };
-    collective(comm, published, "publish")?;
-    Ok(())
-}
-
-fn store_ranked_slice(file: &std::fs::File, bytes: &[u8], offset: u64) -> std::io::Result<()> {
-    if bytes.is_empty() {
-        return Ok(());
-    }
-    if crate::writer::file_is_tmpfs(file) {
-        copy_mapped(file, bytes, offset)
-    } else {
-        pwrite_all(file, bytes, offset)
-    }
-}
-
 fn open_ranked_spare(path: &Path, total: u64) -> std::io::Result<std::path::PathBuf> {
+    if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let (spare, file) = crate::writer::open_rewrite_spare(path)?;
     if file.metadata()?.len() != total {
         file.set_len(total)?;
     }
     Ok(spare)
-}
-
-/// One broadcast of a short blob. `0xffff` in the length slot means the
-/// blob did not fit and the two-step broadcast follows.
-fn bcast_short(comm: &Comm, data: &[u8]) -> Vec<u8> {
-    let mut buf = [0u8; 1024];
-    if comm.rank() == 0 {
-        if data.len() + 2 > buf.len() {
-            buf[0] = 0xff;
-            buf[1] = 0xff;
-        } else {
-            let n = data.len() as u16;
-            buf[..2].copy_from_slice(&n.to_le_bytes());
-            buf[2..2 + data.len()].copy_from_slice(data);
-        }
-    }
-    comm.raw().process_at_rank(0).broadcast_into(&mut buf[..]);
-    let n = u16::from_le_bytes([buf[0], buf[1]]) as usize;
-    if n == 0xffff {
-        return comm.bcast_bytes(0, if comm.rank() == 0 { data } else { &[] });
-    }
-    buf[2..2 + n].to_vec()
 }
 
 /// Create `path` at `total` bytes, or leave it when it is already that long.
@@ -567,75 +494,15 @@ fn prepare_ranked_file(path: &Path, total: u64) -> std::io::Result<()> {
 
 /// Copy `body` into the file at `offset` through a shared mapping.
 fn copy_mapped(file: &std::fs::File, body: &[u8], offset: u64) -> std::io::Result<()> {
-    let page = 4096u64;
-    let aligned = offset & !(page - 1);
-    let delta = (offset - aligned) as usize;
     let mut map = unsafe {
         memmap2::MmapOptions::new()
-            .offset(aligned)
-            .len(delta + body.len())
+            .offset(offset)
+            .len(body.len())
             .map_mut(file)?
     };
-    crate::writer::advise_shared_store(file, map.as_mut_ptr(), map.len());
-    map[delta..delta + body.len()].copy_from_slice(body);
+    crate::writer::advise_shared_store(file, &map);
+    map.copy_from_slice(body);
     Ok(())
-}
-
-fn pwrite_all(file: &std::fs::File, buf: &[u8], mut offset: u64) -> std::io::Result<()> {
-    if buf.is_empty() {
-        return Ok(());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let fd = file.as_raw_fd();
-        let mut written = 0usize;
-        while written < buf.len() {
-            let n = unsafe {
-                libc::pwrite(
-                    fd,
-                    buf[written..].as_ptr() as *const libc::c_void,
-                    buf.len() - written,
-                    offset as libc::off_t,
-                )
-            };
-            if n < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err);
-            }
-            if n == 0 {
-                return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "pwrite"));
-            }
-            written += n as usize;
-            offset += n as u64;
-        }
-        Ok(())
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileExt;
-        let mut written = 0usize;
-        while written < buf.len() {
-            let n = file.seek_write(&buf[written..], offset)?;
-            if n == 0 {
-                return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "pwrite"));
-            }
-            written += n;
-            offset += n as u64;
-        }
-        Ok(())
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (file, buf, offset);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "ranked pwrite",
-        ))
-    }
 }
 
 pub fn write_block_refs(
@@ -648,25 +515,21 @@ pub fn write_block_refs(
     keep_spare: bool,
 ) -> Result<u64, BoxErr> {
     let marked = std::time::Instant::now();
-    // Every rank takes the same branch. An empty rank can join a priced
-    // group; a rank whose frames do not price falls the whole group back
-    // to format-then-store.
+    let plan = RankedPlan::agreed(comm, path, mode)?;
+    // Two nodes that map one page each write back the whole page, so only
+    // a filesystem of this node is spelled through a mapping.
     let can_spell =
-        !rewrite && precision.is_none() && matches!(mode, WriteMode::Auto | WriteMode::MpiIo);
+        !rewrite && precision.is_none() && !plan.shared && plan.store == RankedStore::Parallel;
     let priced = if can_spell && frames.len() >= 2 {
         crate::writer::cached_packed_lengths(frames, 1, None, false, true)
     } else {
         None
     };
     trace(comm, "layout", marked);
-    // `sequential` and `mpiio` must not take the mapped spell: that path
-    // ignores the override and always writes each rank's range itself.
-    // The variable is read on rank 0 and broadcast. Other ranks may not
-    // have it in their environment.
-    let forced = ranked_write_override(comm);
-    let spell = can_spell
-        && agree(comm, priced.is_some() || frames.is_empty())
-        && !matches!(forced.as_deref(), Some("sequential") | Some("mpiio"));
+    // Every rank takes the same branch. An empty rank can join a priced
+    // group; a rank whose frames do not price falls the whole group back
+    // to format-then-store.
+    let spell = can_spell && agree(comm, priced.is_some() || frames.is_empty());
     if spell {
         let spelled = std::time::Instant::now();
         let wrote = write_spelled(comm, path, frames, &priced.unwrap_or_default());
@@ -700,53 +563,31 @@ pub fn write_block_refs(
     let lengths: Vec<u64> = gathered.iter().step_by(2).copied().collect();
     let frame_counts: Vec<u64> = gathered.iter().skip(1).step_by(2).copied().collect();
 
-    match mode {
-        WriteMode::Auto | WriteMode::MpiIo => {
-            // The block hash reads the formatted bytes and does not call
-            // MPI, so it runs beside the store. Page faults leave the
-            // core idle; the hash uses that time instead of adding a
-            // pass after the file is published.
-            let storing = std::time::Instant::now();
-            let ready = std::thread::scope(|scope| {
-                let job = scope.spawn(|| local_ready(offset, &bytes, total));
-                let stored = write_pwrite(
-                    comm, path, &bytes, offset, total, &starts, rewrite, keep_spare,
-                );
-                trace(comm, "store", storing);
-                let ready = job.join().unwrap_or_else(|_| LocalReady {
-                    hashes: Vec::new(),
-                    tail: None,
-                });
-                stored.map(|()| ready)
-            })?;
-            publish_index(
-                comm,
-                path,
-                &lengths,
-                &frame_counts,
-                offset,
-                &starts,
-                &bytes,
-                total,
-                ready,
-            )?;
-        }
-        WriteMode::Gather => {
-            write_gather(comm, path, &bytes, total)?;
-            let ready = local_ready(offset, &bytes, total);
-            publish_index(
-                comm,
-                path,
-                &lengths,
-                &frame_counts,
-                offset,
-                &starts,
-                &bytes,
-                total,
-                ready,
-            )?;
-        }
-    }
+    // The block hash reads the formatted bytes and does not call MPI, so it
+    // runs beside the store. Page faults leave the core idle; the hash uses
+    // that time instead of adding a pass after the file is published.
+    let storing = std::time::Instant::now();
+    let ready = std::thread::scope(|scope| {
+        let job = scope.spawn(|| local_ready(offset, &bytes, total));
+        let stored = write_store(comm, path, &bytes, offset, total, plan, rewrite, keep_spare);
+        trace(comm, "store", storing);
+        let ready = job.join().unwrap_or_else(|_| LocalReady {
+            hashes: Vec::new(),
+            tail: None,
+        });
+        stored.map(|()| ready)
+    })?;
+    publish_index(
+        comm,
+        path,
+        &lengths,
+        &frame_counts,
+        offset,
+        &starts,
+        &bytes,
+        total,
+        ready,
+    )?;
     Ok(total)
 }
 
@@ -815,7 +656,7 @@ fn finish_lead(start: u64, bytes: &[u8], total: u64, cursor_bytes: [u8; 129]) ->
 fn planned_hashes(start: u64, end: u64, total: u64) -> usize {
     let block = frame_index::HASH_BLOCK as u64;
     let mut count = 0usize;
-    let mut pos = if start % block == 0 {
+    let mut pos = if start.is_multiple_of(block) {
         start
     } else {
         (start / block + 1) * block
@@ -833,7 +674,7 @@ fn planned_hashes(start: u64, end: u64, total: u64) -> usize {
         count += 1;
         pos = take_end;
     }
-    let has_lead = start % block != 0 && start < end;
+    let has_lead = !start.is_multiple_of(block) && start < end;
     let finishes_lead = has_lead && {
         let block_end = (start / block + 1) * block;
         end >= block_end || end == total
@@ -843,12 +684,12 @@ fn planned_hashes(start: u64, end: u64, total: u64) -> usize {
 
 fn rank_has_lead(start: u64, end: u64) -> bool {
     let block = frame_index::HASH_BLOCK as u64;
-    start % block != 0 && start < end
+    !start.is_multiple_of(block) && start < end
 }
 
 fn rank_has_tail(start: u64, end: u64, total: u64) -> bool {
     let block = frame_index::HASH_BLOCK as u64;
-    let mut pos = if start % block == 0 {
+    let mut pos = if start.is_multiple_of(block) {
         start
     } else {
         (start / block + 1) * block
@@ -1010,16 +851,18 @@ fn share_len(n_offsets: u64, n_hashes: usize) -> usize {
     8 + n_offsets as usize * 8 + n_hashes * 16
 }
 
-fn share_counts(lengths: &[u64], frame_counts: &[u64], total: u64) -> Vec<i32> {
+/// The gather counts of all ranks, or `None` when MPI cannot count their sum.
+fn share_counts(lengths: &[u64], frame_counts: &[u64], total: u64) -> Option<Vec<i32>> {
+    let mut sum = 0i32;
     lengths
         .iter()
         .enumerate()
         .map(|(rank, &len)| {
             let start = rank_offset(lengths, rank);
-            share_len(
-                frame_counts[rank],
-                planned_hashes(start, start + len, total),
-            ) as i32
+            let hashes = planned_hashes(start, start + len, total);
+            let count = i32::try_from(share_len(frame_counts[rank], hashes)).ok()?;
+            sum = sum.checked_add(count)?;
+            Some(count)
         })
         .collect()
 }
@@ -1067,7 +910,8 @@ fn unpack_index_shares(buf: &[u8], counts: &[i32]) -> (Vec<u64>, Vec<(u64, u64)>
 
 /// One gather of the frame offsets each rank already has and the block
 /// hashes of its bytes. Rank 0 writes the sidecar. Those bytes match a
-/// fresh fingerprint of the file.
+/// fresh fingerprint of the file. A reader builds a sidecar that is too long
+/// for one gather itself.
 #[allow(clippy::too_many_arguments)]
 fn publish_index(
     comm: &Comm,
@@ -1080,6 +924,12 @@ fn publish_index(
     total: u64,
     ready: LocalReady,
 ) -> Result<(), BoxErr> {
+    let Some(counts) = share_counts(lengths, frame_counts, total) else {
+        if comm.rank() == 0 {
+            let _ = std::fs::remove_file(frame_index::sidecar_path(path));
+        }
+        return Ok(());
+    };
     let mut hashes = ready.hashes;
     hashes.extend(exchange_cursors(
         comm, lengths, offset, bytes, total, ready.tail,
@@ -1095,7 +945,6 @@ fn publish_index(
     }
     let global: Vec<u64> = starts.iter().map(|start| start + offset).collect();
     let payload = pack_index_share(&global, &hashes);
-    let counts = share_counts(lengths, frame_counts, total);
     let world = comm.raw();
     let root = world.process_at_rank(0);
     if comm.rank() == 0 {
@@ -1136,16 +985,24 @@ fn publish_index(
     Ok(())
 }
 
+/// `MPI_File_write_at_all` from every rank.
+///
+/// `MPI_File_sync` succeeds without an `fsync` in the Lustre, XFS and PanFS
+/// drivers of MPICH, and OMPIO ignores the result of `close`. Each rank
+/// therefore syncs a descriptor of its own, opened first because it
+/// reports only the errors that follow its `open`.
 fn write_mpiio(
     comm: &Comm,
     path: &Path,
     bytes: &[u8],
     offset: u64,
     total: u64,
+    piece: i32,
 ) -> Result<(), BoxErr> {
     let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|e| BoxErr::from(e.to_string()));
-    let cpath = collective(comm, cpath, "path")?;
+    let own = cpath.and_then(|cpath| Ok((cpath, open_store(path)?)));
+    let (cpath, own) = collective(comm, own, "open")?;
     let mut fh: ffi::MPI_File = unsafe { ffi::RSMPI_FILE_NULL };
     // MPI_MODE_CREATE | MPI_MODE_WRONLY (1 | 4 in MPICH and Open MPI).
     let amode = (ffi::MPI_MODE_CREATE | ffi::MPI_MODE_WRONLY) as i32;
@@ -1164,7 +1021,7 @@ fn write_mpiio(
         let rc = unsafe { ffi::MPI_File_set_size(fh, total as ffi::MPI_Offset) };
         collective(comm, mpi_rc(rc, "MPI_File_set_size"), "set_size")?;
         // write_at_all is collective, so every rank joins every round.
-        let ch = chunk();
+        let ch = piece as usize;
         let mine = bytes.len().div_ceil(ch) as u64;
         let mut rounds = 0u64;
         comm.raw().all_reduce_into(
@@ -1197,103 +1054,20 @@ fn write_mpiio(
                 res = mpi_rc(rc, "MPI_File_write_at_all");
             }
         }
-        collective(comm, res, "write_at_all")
+        // OMPIO loses an error that Lustre reports at `close`.
+        let rc = unsafe { ffi::MPI_File_sync(fh) };
+        collective(comm, res.and(mpi_rc(rc, "MPI_File_sync")), "write_at_all")
     })();
     let rc = unsafe { ffi::MPI_File_close(&mut fh) };
     result?;
     collective(comm, mpi_rc(rc, "MPI_File_close"), "close")?;
-    Ok(())
-}
-
-fn write_gather(comm: &Comm, path: &Path, bytes: &[u8], total: u64) -> Result<(), BoxErr> {
-    use std::io::Write;
-    let world = comm.raw();
-    let root = world.process_at_rank(0);
-    let len = bytes.len() as u64;
-    let status: Result<(), BoxErr> = if comm.rank() == 0 {
-        let mut lens = vec![0u64; comm.size()];
-        root.gather_into_root(&len, &mut lens[..]);
-        let mut file_err: Option<String> = None;
-        let mut file = match std::fs::File::create(path) {
-            Ok(f) => Some(f),
-            Err(e) => {
-                file_err = Some(e.to_string());
-                None
-            }
-        };
-        let mut sink = |chunk: &[u8], file: &mut Option<std::fs::File>| {
-            if let Some(f) = file.as_mut()
-                && let Err(e) = f.write_all(chunk)
-            {
-                file_err.get_or_insert(e.to_string());
-            }
-        };
-        // Ranks always send so nobody blocks, even if the file failed.
-        if total <= gatherv_max() {
-            let counts: Vec<i32> = lens.iter().map(|&l| l as i32).collect();
-            let displs: Vec<i32> = counts
-                .iter()
-                .scan(0i32, |a, &c| {
-                    let d = *a;
-                    *a += c;
-                    Some(d)
-                })
-                .collect();
-            let mut store = vec![0u8; (total as usize).max(1)];
-            {
-                let mut part =
-                    PartitionMut::new(&mut store[..total as usize], &counts[..], &displs[..]);
-                root.gather_varcount_into_root(bytes, &mut part);
-            }
-            sink(&store[..total as usize], &mut file);
-        } else {
-            sink(bytes, &mut file);
-            for (k, &l) in lens.iter().enumerate().skip(1) {
-                let mut left = l as usize;
-                while left > 0 {
-                    let (chunk, _) = world.process_at_rank(k as i32).receive_vec::<u8>();
-                    left -= chunk.len();
-                    sink(&chunk, &mut file);
-                }
-            }
-        }
-        if let Some(f) = file.as_mut()
-            && let Err(e) = f.sync_all()
-        {
-            file_err.get_or_insert(e.to_string());
-        }
-        match file_err {
-            Some(e) => Err(e.into()),
-            None => Ok(()),
-        }
-    } else {
-        root.gather_into(&len);
-        if total <= gatherv_max() {
-            let keep = [0u8; 1];
-            root.gather_varcount_into(if bytes.is_empty() { &keep[..0] } else { bytes });
-        } else {
-            for c in bytes.chunks(chunk()) {
-                root.send(c);
-            }
-        }
-        Ok(())
-    };
-    // Rank 0 alone knows whether the file write worked.
-    let msg = match &status {
-        Ok(()) => vec![1u8],
-        Err(e) => [&[0u8][..], e.to_string().as_bytes()].concat(),
-    };
-    let got = comm.bcast_bytes(0, if comm.rank() == 0 { &msg } else { &[] });
-    match got.split_first() {
-        Some((1, _)) => Ok(()),
-        Some((_, m)) => Err(format!("rank 0 write: {}", String::from_utf8_lossy(m)).into()),
-        None => Err("empty broadcast".into()),
-    }
+    collective(comm, own.sync_data(), "sync")
 }
 
 /// C ABI: write this rank's frames collectively on a Fortran communicator.
 ///
-/// `mode` is 0 (auto), 1 (MPI-IO) or 2 (gather to rank 0).
+/// `mode` is 0 (the filesystem selects the store), 1 (the same) or 2
+/// (gather to rank 0).
 /// `precision < 0` uses the writer default. Writes the total file size
 /// to `*total_bytes`. Returns 0 on every rank, or -1 on every rank if
 /// any rank fails. `frames` may be NULL when `num_frames` is 0.
@@ -1438,6 +1212,7 @@ mod ranked_store_tests {
 #[cfg(test)]
 mod ranked_sink_tests {
     use super::copy_mapped;
+    use std::os::unix::fs::FileExt;
 
     #[test]
     fn a_tmpfs_ranked_slice_lands_at_its_offset() {
@@ -1564,7 +1339,7 @@ mod ranked_sink_tests {
             if !bytes.is_empty() && tmpfs {
                 super::copy_mapped(&file, &bytes, offset).unwrap();
             } else {
-                super::pwrite_all(&file, &bytes, offset).unwrap();
+                file.write_all_at(&bytes, offset).unwrap();
             }
             expect.extend_from_slice(&bytes);
             offset += len as u64;
@@ -1603,7 +1378,7 @@ mod ranked_sink_tests {
                 .write(true)
                 .open(&exposed)
                 .unwrap();
-            super::pwrite_all(&file, &bytes, 0).unwrap();
+            file.write_all_at(&bytes, 0).unwrap();
         }
         crate::writer::commit_shared_store(store, &path).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
@@ -1641,7 +1416,7 @@ mod ranked_sink_tests {
                 .write(true)
                 .open(&spare)
                 .unwrap();
-            super::pwrite_all(&file, bytes, 0).unwrap();
+            file.write_all_at(bytes, 0).unwrap();
             spare
         };
         let first = vec![1u8; 8192];
@@ -1718,7 +1493,7 @@ mod split_hash {
                 parts.push(&data[at..end]);
                 let start = at as u64;
                 let ready = local_ready(start, &data[at..end], data.len() as u64);
-                let lead = if end > at && start % HASH_BLOCK as u64 != 0 {
+                let lead = if end > at && !start.is_multiple_of(HASH_BLOCK as u64) {
                     let block_end = (start / HASH_BLOCK as u64 + 1) * HASH_BLOCK as u64;
                     end as u64 >= block_end || end == data.len()
                 } else {
@@ -1746,18 +1521,21 @@ mod split_hash {
 
 #[cfg(all(test, feature = "mpi"))]
 mod wide_rank_sha {
-    use super::write_block;
+    use super::{
+        RankedPlan, collective, share_counts, write_block, write_ranked_bytes,
+        write_ranked_sequential, write_store,
+    };
     use crate::distrib::{Comm, block_range};
     use crate::distrib_write::WriteMode;
     use crate::types::ConFrameBuilder;
-    use crate::writer::ConFrameWriter;
+    use crate::writer::{ConFrameWriter, RankedStore};
     use mpi::collective::CommunicatorCollectives;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
     use std::time::{Duration, Instant};
 
     /// The `.con`, the `.rcidx` beside it, and a killed writer's
-    /// `.readcon-write-<pid>-0.tmp`. Drop removes them, including when the
+    /// `.readcon-write-*-<pid>-*.tmp`. Drop removes them, including when the
     /// test panics or the child is killed at the timeout.
     struct RankedOut {
         path: PathBuf,
@@ -1798,13 +1576,15 @@ mod wide_rank_sha {
                 return;
             };
             for pid in self.pids.clone() {
-                let prefix = format!(".readcon-write-{pid}-");
-                let _ = std::fs::remove_file(dir.join(format!(".readcon-write-{pid}-0.tmp")));
+                let marker = format!("-{pid}-");
                 if let Ok(entries) = std::fs::read_dir(dir) {
                     for entry in entries.flatten() {
                         let name = entry.file_name();
                         let text = name.to_string_lossy();
-                        if text.starts_with(&prefix) && text.ends_with(".tmp") {
+                        if text.starts_with(".readcon-write-")
+                            && text.contains(&marker)
+                            && text.ends_with(".tmp")
+                        {
                             let _ = std::fs::remove_file(entry.path());
                         }
                     }
@@ -1824,10 +1604,10 @@ mod wide_rank_sha {
                 continue;
             };
             for part in text.split_whitespace() {
-                if let Ok(child) = part.parse() {
-                    if !pids.contains(&child) {
-                        pids.push(child);
-                    }
+                if let Ok(child) = part.parse()
+                    && !pids.contains(&child)
+                {
+                    pids.push(child);
                 }
             }
         }
@@ -1870,6 +1650,237 @@ mod wide_rank_sha {
                 Err(err) => panic!("{label}: {err}"),
             }
         }
+    }
+
+    /// Run `body` on `ranks` ranks: `name` is the calling test, which
+    /// `mpirun` starts again. `body` gets a scratch directory of its own.
+    fn on_ranks(ranks: u32, name: &str, body: impl FnOnce(&Comm, &Path)) {
+        if let Some(dir) = std::env::var_os("READCON_WIDE_CHILD") {
+            let universe = mpi::initialize().expect("mpi");
+            body(&Comm::dup_of(&universe.world()), Path::new(&dir));
+            return;
+        }
+        let scratch = tempfile::tempdir().unwrap();
+        let mut cmd = crate::mpi_launch::mpi_command();
+        cmd.args(["-n", &ranks.to_string()])
+            .arg(std::env::current_exe().expect("test binary"))
+            .arg(name)
+            .env("READCON_WIDE_CHILD", scratch.path());
+        let mut out = RankedOut::new(scratch.path().join("unused"));
+        let output = finish_within(&mut cmd, Duration::from_secs(60), name, &mut out);
+        crate::mpi_launch::assert_success(&output, name);
+    }
+
+    #[test]
+    fn a_failed_gather_is_an_error_on_every_rank() {
+        on_ranks(
+            3,
+            "a_failed_gather_is_an_error_on_every_rank",
+            |comm, dir| {
+                // Larger than an eager message, so a send waits for its receive.
+                let bytes = vec![b'x'; 8 << 20];
+                // `/dev/full` refuses each write, and the other path the open.
+                for tmp in [Path::new("/dev/full"), &dir.join("absent")] {
+                    let plan = plan(RankedStore::Sequential, false);
+                    let wrote = write_ranked_sequential(comm, tmp, &bytes, plan);
+                    let err = collective(comm, wrote, "write").expect_err("a failed store");
+                    assert!(err.to_string().starts_with("rank 0: write: "), "{err}");
+                }
+            },
+        );
+    }
+
+    fn plan(store: RankedStore, shared: bool) -> RankedPlan {
+        RankedPlan {
+            store,
+            forced: false,
+            shared,
+            tmpfs: false,
+            piece: 1 << 30,
+        }
+    }
+
+    /// Ranks that split a slice differently wait for each other forever.
+    #[test]
+    fn the_piece_of_rank_zero_is_used_on_every_rank() {
+        on_ranks(
+            2,
+            "the_piece_of_rank_zero_is_used_on_every_rank",
+            |comm, dir| {
+                let set = |name: &str, value: &str| {
+                    // SAFETY: no other thread of this rank reads the environment.
+                    unsafe { std::env::set_var(name, value) }
+                };
+                set("READCON_MPI_TEST_CHUNK", ["3", "2147483648"][comm.rank()]);
+                for store in ["sequential", "mpiio"] {
+                    set("READCON_RANKED_WRITE", store);
+                    let out = dir.join(store);
+                    let mine = [b'a' + comm.rank() as u8; 7];
+                    write_ranked_bytes(comm, &out, &mine, false, false).expect("write");
+                    assert_eq!(std::fs::read(&out).unwrap(), b"aaaaaaabbbbbbb");
+                }
+            },
+        );
+    }
+
+    /// Offsets take 8 bytes each, and the count of a gather is 32 bits wide.
+    #[test]
+    fn an_index_past_the_count_of_a_gather_is_not_gathered() {
+        let len = u64::from(i32::MAX as u32) / 8;
+        let counts = share_counts(&[0, 0], &[3, 4], 0);
+        assert_eq!(counts, Some(vec![8 + 24, 8 + 32]));
+        assert_eq!(share_counts(&[0], &[len], 0), None);
+        assert_eq!(share_counts(&[0, 0], &[len / 2, len / 2], 0), None);
+    }
+
+    /// The function that fails: 1 is `MPI_File_sync`, 2 is `fdatasync`.
+    static FAIL_SYNC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+    /// This definition replaces the one of the C library.
+    #[unsafe(no_mangle)]
+    extern "C" fn fdatasync(fd: i32) -> i32 {
+        if FAIL_SYNC.load(std::sync::atomic::Ordering::SeqCst) == 2 {
+            unsafe { *libc::__errno_location() = libc::EDQUOT };
+            return -1;
+        }
+        unsafe { libc::syscall(libc::SYS_fdatasync, fd) as i32 }
+    }
+
+    /// The MPI profiling interface: this definition replaces the library's.
+    #[unsafe(no_mangle)]
+    extern "C" fn MPI_File_sync(file: mpi::ffi::MPI_File) -> i32 {
+        unsafe extern "C" {
+            fn PMPI_File_sync(file: mpi::ffi::MPI_File) -> i32;
+        }
+        let rc = unsafe { PMPI_File_sync(file) };
+        if FAIL_SYNC.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+            1
+        } else {
+            rc
+        }
+    }
+
+    #[test]
+    fn a_failed_writeback_keeps_the_destination() {
+        on_ranks(
+            2,
+            "a_failed_writeback_keeps_the_destination",
+            |comm, dir| {
+                let out = dir.join("out.con");
+                let rank = comm.rank();
+                let store = |byte: u8, by, rewrite| {
+                    let plan = RankedPlan {
+                        forced: true,
+                        ..plan(by, true)
+                    };
+                    let offset = rank as u64 * 4;
+                    write_store(comm, &out, &[byte; 4], offset, 8, plan, rewrite, false)
+                };
+                store(b'a', RankedStore::MpiIo, false).expect("write");
+                for (by, fails) in [
+                    (RankedStore::MpiIo, 1),
+                    (RankedStore::MpiIo, 2),
+                    (RankedStore::Parallel, 2),
+                ] {
+                    let fails = if rank == 1 { fails } else { 0 };
+                    FAIL_SYNC.store(fails, std::sync::atomic::Ordering::SeqCst);
+                    for rewrite in [false, true] {
+                        let err = store(b'b', by, rewrite).expect_err("a failed writeback");
+                        assert!(err.to_string().contains("rank 1: "), "{err}");
+                        assert_eq!(std::fs::read(&out).unwrap(), b"aaaaaaaa");
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn a_plan_comes_from_the_nearest_directory_of_rank_zero() {
+        on_ranks(
+            2,
+            "a_plan_comes_from_the_nearest_directory_of_rank_zero",
+            |comm, dir| {
+                use crate::fsclass::{FsClass, forced};
+                let missing = Path::new("/dev/shm/readcon-absent/deeper/out.con");
+                let path = if comm.rank() == 0 { missing } else { dir };
+                let agreed = RankedPlan::agreed(comm, path, WriteMode::Auto).expect("plan");
+                let tmpfs = RankedPlan {
+                    tmpfs: true,
+                    ..plan(RankedStore::Parallel, false)
+                };
+                assert_eq!(agreed, tmpfs);
+                // The disk of rank 0 is a network mount on rank 1.
+                let class = [FsClass::Local, FsClass::Network][comm.rank()];
+                let agreed = forced(class, None, || {
+                    RankedPlan::agreed(comm, dir, WriteMode::Auto).expect("plan")
+                });
+                assert_eq!(agreed, plan(RankedStore::Sequential, true));
+                if comm.rank() == 0 {
+                    // SAFETY: no other thread of this rank reads the environment.
+                    unsafe { std::env::set_var("READCON_RANKED_WRITE", "ext4") }
+                }
+                let err =
+                    RankedPlan::agreed(comm, path, WriteMode::Auto).expect_err("a bad override");
+                assert!(
+                    err.to_string().contains("READCON_RANKED_WRITE=ext4"),
+                    "{err}"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn a_small_write_on_a_shared_filesystem_goes_through_rank_zero() {
+        const MIB: u64 = 1 << 20;
+        let mpiio = plan(RankedStore::MpiIo, true);
+        assert_eq!(mpiio.store_for(8 * MIB - 1, 8), RankedStore::Sequential);
+        assert_eq!(mpiio.store_for(8 * MIB, 8), RankedStore::MpiIo);
+        assert_eq!(mpiio.store_for(64 * MIB, 4096), RankedStore::MpiIo);
+        let forced = RankedPlan {
+            forced: true,
+            ..mpiio
+        };
+        assert_eq!(forced.store_for(1, 8), RankedStore::MpiIo);
+        let local = plan(RankedStore::Parallel, false);
+        assert_eq!(local.store_for(1, 8), RankedStore::Parallel);
+    }
+
+    /// A reader that holds the previous file still sees all of it.
+    #[test]
+    fn a_gather_write_publishes_a_new_file() {
+        on_ranks(3, "a_gather_write_publishes_a_new_file", |comm, dir| {
+            let out = dir.join("out.con");
+            let frames = frames();
+            // The last rank holds no frames.
+            let range = block_range(frames.len(), 2, comm.rank());
+            for rewrite in [false, true] {
+                let mut held = None;
+                if comm.rank() == 0 {
+                    std::fs::write(&out, b"previous").unwrap();
+                    held = Some(std::fs::File::open(&out).unwrap());
+                }
+                let mine = &frames[range.clone()];
+                write_block(comm, &out, mine, WriteMode::Gather, None, rewrite, false)
+                    .expect("write");
+                if let Some(held) = held {
+                    assert_eq!(std::io::read_to_string(held).unwrap(), "previous");
+                    assert_eq!(std::fs::read(&out).unwrap(), bound_bytes(&frames));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_broadcast_blob_keeps_every_byte() {
+        on_ranks(2, "a_broadcast_blob_keeps_every_byte", |comm, _| {
+            for len in [0, 1, 1015, 1016, 1017, 5000] {
+                let blob: Vec<u8> = (0..len).map(|i| i as u8).collect();
+                for root in 0..2 {
+                    let mine = if comm.rank() == root { &blob[..] } else { &[] };
+                    assert_eq!(comm.bcast_bytes(root, mine), blob, "{len} from {root}");
+                }
+            }
+        });
     }
 
     /// Eight frames. Frame `n` is not a copy of frame 0: its coordinates move.
@@ -2026,7 +2037,7 @@ mod wide_rank_sha {
             .join("build")
             .join("test");
         let pid = std::process::id();
-        let scratch = dir.join(format!(".readcon-write-{pid}-0.tmp"));
+        let scratch = crate::writer::scratch_name(&dir);
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut out = RankedOut::new(dir.join(format!("readcon-timeout-scratch-{pid}.con")));
             std::fs::write(&scratch, b"partial").expect("scratch");

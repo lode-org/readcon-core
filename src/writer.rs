@@ -2700,16 +2700,14 @@ fn side_copy_workers(workers: usize) -> bool {
 /// a normal tmpfs and `huge=within_size`, so this does not pre-fault.
 /// `MADV_HUGEPAGE` is a no-op unless the mount (or `shmem_enabled=advise`)
 /// is willing to use huge pages.
-pub(crate) fn advise_shared_store(file: &File, ptr: *mut u8, len: usize) {
+pub(crate) fn advise_shared_store(file: &File, map: &memmap2::MmapMut) {
     #[cfg(all(target_os = "linux", not(miri)))]
-    if len >= 2 * 1024 * 1024 && mount_requests_huge(file) {
-        unsafe {
-            let _ = libc::madvise(ptr.cast::<libc::c_void>(), len, libc::MADV_HUGEPAGE);
-        }
+    if map.len() >= 2 * 1024 * 1024 && mount_requests_huge(file) {
+        let _ = map.advise(memmap2::Advice::HugePage);
     }
     #[cfg(any(not(target_os = "linux"), miri))]
     {
-        let _ = (file, ptr, len);
+        let _ = (file, map);
     }
 }
 
@@ -3876,15 +3874,6 @@ pub(crate) fn ranked_store_override(value: &str) -> Result<RankedStore, String> 
             "READCON_RANKED_WRITE={value} is not parallel, sequential, or mpiio"
         )),
     }
-}
-
-/// The store `READCON_RANKED_WRITE` names, or the one for the filesystem.
-#[cfg(feature = "mpi")]
-pub(crate) fn choose_ranked_store(file: &File) -> Result<RankedStore, String> {
-    if let Ok(value) = std::env::var("READCON_RANKED_WRITE") {
-        return ranked_store_override(&value);
-    }
-    Ok(FsClass::of_file(file).ranked_store())
 }
 
 /// In-process form of a ranked write.
@@ -5642,7 +5631,7 @@ fn place_packed(
                         .map_mut(file)
                         .map_err(WriteError::Io)?
                 };
-                advise_shared_store(file, map.as_mut_ptr(), map.len());
+                advise_shared_store(file, &map);
                 // A reused L2 buffer plus a plain or non-temporal copy was
                 // slower here than spelling straight into the fresh pages.
                 format_group_into(piece, &mut map, precision, canonical, bind)?;

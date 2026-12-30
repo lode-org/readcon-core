@@ -57,6 +57,12 @@ impl FsClass {
         }
         detect(file, meta)
     }
+
+    /// Class of the directory `path` will be created in.
+    #[cfg(feature = "mpi")]
+    pub(crate) fn of_destination(path: &Path) -> Self {
+        nearest_dir(path).map_or(Self::Network, |dir| Self::of_file(&dir))
+    }
 }
 
 /// The nearest ancestor of `path` that exists, since the rest will be made inside it.
@@ -334,6 +340,71 @@ mod tests {
         );
         let (reader, _writer) = std::io::pipe().unwrap();
         assert!(!FsClass::of_file(&File::from(OwnedFd::from(reader))).maps());
+    }
+
+    /// `\\localhost\C$` is a share of this machine.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_of_a_share_is_remote_and_a_local_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(
+            FsClass::of_file(&File::open(&path).unwrap()),
+            FsClass::Local
+        );
+        let share = format!(r"\\localhost\{}", path.display()).replacen(':', "$", 1);
+        // The share needs an administrator.
+        if let Ok(file) = File::open(share) {
+            assert_eq!(FsClass::of_file(&file), FsClass::Network);
+        }
+    }
+
+    #[cfg(feature = "mpi")]
+    #[test]
+    fn a_missing_directory_takes_the_class_of_the_one_above() {
+        let dir = tempfile::tempdir().unwrap();
+        for class in [FsClass::Local, FsClass::Parallel] {
+            forced(class, None, || {
+                let deep = dir.path().join("not/made/yet.con");
+                assert_eq!(FsClass::of_destination(&deep), class);
+                assert_eq!(FsClass::of_destination(Path::new("bare.con")), class);
+            });
+        }
+    }
+
+    /// The directory above may be on another filesystem.
+    #[cfg(feature = "mpi")]
+    #[test]
+    fn a_directory_that_cannot_be_read_does_not_take_the_class_above() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let drop_box = root.path().join("drop");
+        std::fs::create_dir(&drop_box).unwrap();
+        let mode = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&drop_box, mode).unwrap();
+        };
+        mode(0o333);
+        let found = nearest_dir(&drop_box.join("out.con")).and_then(|dir| dir.metadata());
+        mode(0o755);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            found.unwrap().ino(),
+            std::fs::metadata(&drop_box).unwrap().ino()
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert_ne!(
+            found.map_or(0, |dir| dir.ino()),
+            std::fs::metadata(root.path()).unwrap().ino()
+        );
+        // A file in the place of a directory is an error too.
+        let file = root.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        forced(FsClass::Local, None, || {
+            let below = FsClass::of_destination(&file.join("sub/out.con"));
+            assert_eq!(below, FsClass::Network);
+        });
     }
 
     #[cfg(unix)]
