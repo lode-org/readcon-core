@@ -515,13 +515,7 @@ fn store_ranked_slice(file: &std::fs::File, bytes: &[u8], offset: u64) -> std::i
 }
 
 fn open_ranked_spare(path: &Path, total: u64) -> std::io::Result<std::path::PathBuf> {
-    let spare = crate::writer::prepare_rewrite_spare(path)?;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&spare)?;
+    let (spare, file) = crate::writer::open_rewrite_spare(path)?;
     if file.metadata()?.len() != total {
         file.set_len(total)?;
     }

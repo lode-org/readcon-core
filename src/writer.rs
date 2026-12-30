@@ -3588,6 +3588,33 @@ fn create_scratch(path: &Path) -> io::Result<File> {
     open.read(true).write(true).create_new(true).open(path)
 }
 
+/// Give `file` the group and permission bits of the file at `dest` that it
+/// replaces.
+///
+/// The owner can always read and write it, since the ranks of a job open it by
+/// name. A filesystem that refuses the change keeps the mode of a new file.
+fn keep_mode(file: &File, dest: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
+        if let Ok(old) = std::fs::metadata(dest)
+            && old.is_file()
+            && let Ok(new) = file.metadata()
+        {
+            let mut mode = old.permissions().mode() & 0o777 | 0o600;
+            if new.gid() != old.gid() && fchown(file, None, Some(old.gid())).is_err() {
+                // Those bits were for another group. Allow what others may do.
+                mode &= !0o070 | (mode & 0o007) << 3;
+            }
+            if new.permissions().mode() & 0o777 != mode {
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (file, dest);
+}
+
 /// A file that is not the destination until [`Unpublished::commit`].
 struct Unpublished {
     file: File,
@@ -3606,18 +3633,23 @@ impl Drop for Unpublished {
 impl Unpublished {
     fn create(dest: &Path) -> io::Result<Self> {
         match open_unnamed(&destination_dir(dest)) {
-            Some(file) => Ok(Self {
-                file,
-                scratch: None,
-            }),
+            Some(file) => {
+                keep_mode(&file, dest);
+                Ok(Self {
+                    file,
+                    scratch: None,
+                })
+            }
             None => Self::named(dest),
         }
     }
 
     fn named(dest: &Path) -> io::Result<Self> {
         let scratch = scratch_name(&destination_dir(dest));
+        let file = create_scratch(&scratch)?;
+        keep_mode(&file, dest);
         Ok(Self {
-            file: create_scratch(&scratch)?,
+            file,
             scratch: Some(scratch),
         })
     }
@@ -3927,19 +3959,12 @@ pub fn publish_ranked_slices(
 ) -> io::Result<()> {
     let total: u64 = slices.iter().map(|slice| slice.len() as u64).sum();
     if rewrite {
-        let spare = prepare_rewrite_spare(path)?;
-        {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&spare)?;
-            if file.metadata()?.len() != total {
-                file.set_len(total)?;
-            }
-            write_slices_at(&file, slices)?;
+        let (spare, file) = open_rewrite_spare(path)?;
+        if file.metadata()?.len() != total {
+            file.set_len(total)?;
         }
+        write_slices_at(&file, slices)?;
+        drop(file);
         return publish_rewrite(&spare, path, keep_spare);
     }
     if let Ok(value) = std::env::var("READCON_RANKED_WRITE") {
@@ -4042,7 +4067,7 @@ fn open_unnamed(dir: &Path) -> Option<File> {
         use std::os::fd::FromRawFd;
         let bytes = dir.as_os_str().as_encoded_bytes();
         let c_dir = std::ffi::CString::new(bytes).ok()?;
-        let fd = unsafe { libc::open(c_dir.as_ptr(), libc::O_TMPFILE | libc::O_RDWR, 0o600) };
+        let fd = unsafe { libc::open(c_dir.as_ptr(), libc::O_TMPFILE | libc::O_RDWR, 0o666) };
         if fd < 0 {
             return None;
         }
@@ -4619,14 +4644,18 @@ pub(crate) fn rewrite_names(path: &Path) -> io::Result<(std::path::PathBuf, std:
 /// The spare is the inode the next rewrite overwrites. A crash during the
 /// name swap leaves that inode under the hold name; adopt it so the pages
 /// are not thrown away.
-pub(crate) fn prepare_rewrite_spare(path: &Path) -> io::Result<std::path::PathBuf> {
+pub(crate) fn open_rewrite_spare(path: &Path) -> io::Result<(std::path::PathBuf, File)> {
     let (spare, hold) = rewrite_names(path)?;
     if !spare.exists() && hold.exists() {
         std::fs::rename(&hold, &spare)?;
     } else if hold.exists() {
         std::fs::remove_file(&hold)?;
     }
-    Ok(spare)
+    let mut open = OpenOptions::new();
+    open.read(true).write(true).create(true).truncate(false);
+    let file = open.open(&spare)?;
+    keep_mode(&file, path);
+    Ok((spare, file))
 }
 
 /// Publish `spare` as `path`.
@@ -4837,14 +4866,7 @@ pub fn rewrite_frame_refs_to_path(
     keep_spare: bool,
 ) -> Result<(), WriteError> {
     check_frames_cell_finite(frames)?;
-    let spare = prepare_rewrite_spare(path).map_err(WriteError::Io)?;
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&spare)
-        .map_err(WriteError::Io)?;
+    let (spare, file) = open_rewrite_spare(path).map_err(WriteError::Io)?;
     store_frames_in(&file, frames, workers, precision, canonical, bind)?;
     drop(file);
     publish_rewrite(&spare, path, keep_spare).map_err(WriteError::Io)
@@ -6915,6 +6937,83 @@ mod publish_tests {
         let err = publish_new(&path, |err| err, |file| file.write_all(b"new")).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EISDIR), "{err}");
         assert_eq!(scratches(dir.path()), Vec::<PathBuf>::new());
+    }
+
+    /// An unnamed and a named scratch both take the umask.
+    #[cfg(unix)]
+    #[test]
+    fn a_published_file_has_the_mode_of_a_created_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |name: &str| {
+            let meta = std::fs::metadata(dir.path().join(name)).unwrap();
+            meta.permissions().mode() & 0o777
+        };
+        File::create(dir.path().join("created")).unwrap();
+        publish_new(&dir.path().join("unnamed"), |err| err, |_| Ok(())).unwrap();
+        publish_bytes(&dir.path().join("named"), b"").unwrap();
+        assert_eq!(mode("unnamed"), mode("created"));
+        assert_eq!(mode("named"), mode("created"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_file_keeps_its_mode() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private.con");
+        let link = dir.path().join("link.con");
+        let create = |mode| {
+            let _ = std::fs::remove_file(&path);
+            File::create(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let slices = |rewrite| publish_ranked_slices(&path, &[b"new"], rewrite, true);
+        let writes: [(&str, &dyn Fn() -> io::Result<()>); _] = [
+            ("unnamed", &|| publish_new(&path, |err| err, |_| Ok(()))),
+            ("named", &|| publish_bytes(&path, b"new")),
+            ("ranked", &|| slices(false)),
+            ("new spare", &|| slices(true)),
+            ("parked spare", &|| slices(true)),
+        ];
+        for (label, write) in writes {
+            for kept in [0o640, 0o600] {
+                create(kept);
+                write().unwrap();
+                assert_eq!(mode(&path), kept, "{label}");
+            }
+        }
+        create(0o400);
+        publish_bytes(&path, b"new").unwrap();
+        assert_eq!(mode(&path), 0o600);
+        symlink(&path, &link).unwrap();
+        publish_bytes(&link, b"new").unwrap();
+        assert_eq!(mode(&link), 0o600);
+    }
+
+    /// The group of a project directory is often not the first one of its user.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_replaced_file_keeps_its_group() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("project.con");
+        File::create(&path).unwrap();
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let groups = status.lines().find_map(|line| line.strip_prefix("Groups:"));
+        let own = std::fs::metadata(&path).unwrap().gid();
+        let other = groups
+            .unwrap()
+            .split_whitespace()
+            .map(|gid| gid.parse().unwrap())
+            .find(|&gid: &u32| gid != own && chown(&path, None, Some(gid)).is_ok());
+        // A user with one group cannot make such a file.
+        let Some(other) = other else { return };
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        publish_bytes(&path, b"new").unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!((meta.gid(), meta.mode() & 0o777), (other, 0o640));
     }
 }
 
