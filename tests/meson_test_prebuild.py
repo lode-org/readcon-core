@@ -8,7 +8,6 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 
@@ -19,15 +18,6 @@ def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     if extra:
         env.update(extra)
     return env
-
-
-def _is_offline(env: dict[str, str]) -> bool:
-    return env.get("CARGO_NET_OFFLINE", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
 
 
 def _run(cmd: list[str], *, cwd: Path, env: dict[str, str]) -> None:
@@ -269,202 +259,6 @@ fn main() {
     _write_stamp(Path(args.stamp))
 
 
-def _cmd_staticlib_alloc(args: argparse.Namespace) -> None:
-    src_root = Path(args.src_root)
-    base = Path(args.target_dir)
-    env = _clean_env()
-
-    meson_work = base / "staticlib-system-alloc"
-    shutil.rmtree(meson_work, ignore_errors=True)
-    meson_work.mkdir(parents=True, exist_ok=True)
-    try:
-        _run(
-            [
-                sys.executable,
-                str(src_root / "scripts" / "meson_cargo_build.py"),
-                "--cargo",
-                args.cargo,
-                "--src-root",
-                str(src_root),
-                "--target-dir",
-                str(meson_work / "cargo-target"),
-                "--profile",
-                "release",
-                "--separate-crate-types",
-                "--cdylib-features",
-                "capi,mimalloc-allocator",
-                "--staticlib-features",
-                "capi,static_system_alloc",
-                "--staticlib-no-lto",
-                "--cxx-link-features",
-                "zstd,chemfiles",
-                "--meson-cc-file-env",
-                "READCON_MESON_CC_FILE",
-                "--meson-link-args-file-env",
-                "READCON_MESON_LINK_ARGS_FILE",
-                "--shared-name",
-                "libreadcon_core.so",
-                "--static-name",
-                "libreadcon_core.a",
-                "--out-shared",
-                str(meson_work / "libreadcon_core.so"),
-                "--out-static",
-                str(meson_work / "libreadcon_core.a"),
-            ],
-            cwd=src_root,
-            env=env,
-        )
-    finally:
-        shutil.rmtree(meson_work, ignore_errors=True)
-
-    if args.with_cmake:
-        cmake_work = base / "cmake-both-system-alloc"
-        shutil.rmtree(cmake_work, ignore_errors=True)
-        cmake_work.mkdir(parents=True, exist_ok=True)
-        try:
-            _run(
-                [
-                    args.cargo,
-                    "rustc",
-                    "--lib",
-                    "--locked",
-                    f"--target-dir={cmake_work / 'cargo-target'}",
-                    "--features=capi,mimalloc-allocator",
-                    "--manifest-path",
-                    str(src_root / "Cargo.toml"),
-                    "--",
-                    "--crate-type=cdylib",
-                    "-Clink-arg=-Wl,-soname,libreadcon_core.so",
-                ],
-                cwd=src_root,
-                env=env,
-            )
-            _run(
-                [
-                    args.cargo,
-                    "rustc",
-                    "--lib",
-                    "--locked",
-                    f"--target-dir={cmake_work / 'cargo-target-static'}",
-                    "--features=capi,static_system_alloc",
-                    "--manifest-path",
-                    str(src_root / "Cargo.toml"),
-                    "--",
-                    "--crate-type=staticlib",
-                ],
-                cwd=src_root,
-                env=env,
-            )
-        finally:
-            shutil.rmtree(cmake_work, ignore_errors=True)
-
-    _write_stamp(Path(args.stamp))
-
-
-def _pyo3_requirement(src_root: Path) -> str:
-    prefix = 'pyo3 = { version = "'
-    for line in (src_root / "Cargo.toml").read_text(encoding="utf-8").splitlines():
-        if line.startswith(prefix):
-            return line[len(prefix) :].split('"', 1)[0]
-    raise RuntimeError("Cargo.toml has no pyo3 version")
-
-
-def _cmd_python_dlopen(args: argparse.Namespace) -> None:
-    src_root = Path(args.src_root)
-    base = Path(args.target_dir)
-    env = _clean_env()
-    work = base / "python-rlib-dlopen"
-    shutil.rmtree(work, ignore_errors=True)
-    try:
-        wheel_target = work / "wheel-target"
-        base_wheel_cmd = [
-            args.cargo,
-            "rustc",
-            "--locked",
-            "--offline",
-            "--release",
-            "--lib",
-            "--features",
-            "python",
-            "--crate-type",
-            "cdylib",
-            "--target-dir",
-            str(wheel_target),
-            "--manifest-path",
-            str(src_root / "Cargo.toml"),
-        ]
-        probe = subprocess.run(
-            base_wheel_cmd,
-            cwd=str(src_root),
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if probe.returncode != 0:
-            missing_crate = (
-                "failed to download" in probe.stderr
-                or "--offline was specified" in probe.stderr
-            )
-            if missing_crate and not _is_offline(env):
-                online_cmd = [arg for arg in base_wheel_cmd if arg != "--offline"]
-                _run(online_cmd, cwd=src_root, env=env)
-            else:
-                sys.stdout.write(probe.stdout)
-                sys.stderr.write(probe.stderr)
-                raise SystemExit(probe.returncode)
-
-        consumer_dir = work / "consumer"
-        _write_file(
-            consumer_dir / "Cargo.toml",
-            f"""[package]
-name = "readcon-rlib-consumer"
-version = "0.0.0"
-edition = "2024"
-
-[lib]
-name = "_consumer"
-crate-type = ["cdylib"]
-
-[dependencies]
-pyo3 = {{ version = "{_pyo3_requirement(src_root)}", features = ["extension-module"] }}
-readcon-core = {{ path = "{src_root}" }}
-""",
-        )
-        _write_file(
-            consumer_dir / "src" / "lib.rs",
-            """use pyo3::prelude::*;
-
-#[pyfunction]
-fn atomic_number(symbol: &str) -> u64 {
-    readcon_core::helpers::symbol_to_atomic_number(symbol)
-}
-
-#[pymodule]
-fn _consumer(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_function(wrap_pyfunction!(atomic_number, module)?)?;
-    Ok(())
-}
-""",
-        )
-        _run(
-            [
-                args.cargo,
-                "build",
-                "--release",
-                "--offline",
-                "--target-dir",
-                str(work / "consumer-target"),
-            ],
-            cwd=consumer_dir,
-            env=env,
-        )
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
-
-    _write_stamp(Path(args.stamp))
-
-
 def _cmd_cargo_test_no_run(args: argparse.Namespace) -> None:
     src_root = Path(args.src_root)
     _run(
@@ -517,21 +311,6 @@ def main(argv: list[str] | None = None) -> int:
     p_cons.add_argument("--target-dir", required=True)
     p_cons.add_argument("--stamp", required=True)
     p_cons.set_defaults(func=_cmd_capi_consumers)
-
-    p_static = sub.add_parser("staticlib-alloc")
-    p_static.add_argument("--cargo", required=True)
-    p_static.add_argument("--src-root", required=True)
-    p_static.add_argument("--target-dir", required=True)
-    p_static.add_argument("--stamp", required=True)
-    p_static.add_argument("--with-cmake", action="store_true")
-    p_static.set_defaults(func=_cmd_staticlib_alloc)
-
-    p_py = sub.add_parser("python-dlopen")
-    p_py.add_argument("--cargo", required=True)
-    p_py.add_argument("--src-root", required=True)
-    p_py.add_argument("--target-dir", required=True)
-    p_py.add_argument("--stamp", required=True)
-    p_py.set_defaults(func=_cmd_python_dlopen)
 
     p_tests = sub.add_parser("cargo-test-no-run")
     p_tests.add_argument("--cargo", required=True)

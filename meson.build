@@ -267,10 +267,11 @@ print(has_nm)
     _has_llvm_nm = _test_env_probe.length() > 2 and _test_env_probe[2].strip() == '1'
     _test_target_dir = _user_cargo_target_dir != '' ? _user_cargo_target_dir : (_mbproot / 'cargo-test-target')
     _test_build_dir = _user_cargo_build_dir != '' ? _user_cargo_build_dir : (_mbproot / 'cargo-workspaces' / '{workspace-path-hash}')
-    _test_cargo_env = {
+    _prebuild_cargo_env = {
         'CARGO_TARGET_DIR': _test_target_dir,
         'CARGO_BUILD_BUILD_DIR': _test_build_dir,
     }
+    _test_cargo_env = _prebuild_cargo_env
     _test_deps = []
     if fs.is_file(_msproot / 'tests' / 'meson_test_prebuild.py')
         _prebuild_script = files('tests/meson_test_prebuild.py')
@@ -319,20 +320,51 @@ emit(root.joinpath("examples").glob("*.rs"))
             _test_binding_deps += files('tests/c/check_readcon_library.c')
         endif
 
-        _test_staticlib_deps = _test_rust_deps + files('CMakeLists.txt', 'scripts/meson_cargo_build.py')
+        _consumer_common_deps = []
+        if fs.is_file(_msproot / 'tests' / 'consumer_fixtures' / 'stage.py')
+            _consumer_common_deps = files(
+                'tests/consumer_fixtures/stage.py',
+                'tests/consumer_fixtures/prepare.rs',
+                'tests/consumer_fixtures/work.rs',
+            )
+        endif
+
+        _test_tls_cdylib_deps = _test_rust_deps + _consumer_common_deps
+        if fs.is_file(_msproot / 'tests' / 'cdylib_static_tls.rs')
+            _test_tls_cdylib_deps += files('tests/cdylib_static_tls.rs')
+        endif
+        if fs.is_file(_msproot / 'tests' / 'consumer_fixtures' / 'tls.rs')
+            _test_tls_cdylib_deps += files('tests/consumer_fixtures/tls.rs')
+        endif
+
+        _test_rlib_alloc_deps = _test_rust_deps + _consumer_common_deps
+        if fs.is_file(_msproot / 'tests' / 'rlib_system_alloc.rs')
+            _test_rlib_alloc_deps += files('tests/rlib_system_alloc.rs')
+        endif
+        if fs.is_file(_msproot / 'tests' / 'consumer_fixtures' / 'rlib.rs')
+            _test_rlib_alloc_deps += files('tests/consumer_fixtures/rlib.rs')
+        endif
+
+        _test_staticlib_deps = _test_rust_deps + _consumer_common_deps + files('CMakeLists.txt', 'scripts/meson_cargo_build.py')
         if fs.is_file(_msproot / 'scripts' / 'libstdcxx.cmake')
             _test_staticlib_deps += files('scripts/libstdcxx.cmake')
         endif
         if fs.is_file(_msproot / 'tests' / 'staticlib_system_alloc.rs')
             _test_staticlib_deps += files('tests/staticlib_system_alloc.rs')
         endif
+        if fs.is_file(_msproot / 'tests' / 'consumer_fixtures' / 'allocator.rs')
+            _test_staticlib_deps += files('tests/consumer_fixtures/allocator.rs')
+        endif
         if _test_dep_probe.length() > 3 and _test_dep_probe[3].strip() != ''
             _test_staticlib_deps += files(_test_dep_probe[3].strip().split('|'))
         endif
 
-        _test_python_dlopen_deps = _test_rust_deps
+        _test_python_dlopen_deps = _test_rust_deps + _consumer_common_deps
         if fs.is_file(_msproot / 'tests' / 'python_rlib_dlopen.rs')
             _test_python_dlopen_deps += files('tests/python_rlib_dlopen.rs')
+        endif
+        if fs.is_file(_msproot / 'tests' / 'consumer_fixtures' / 'python.rs')
+            _test_python_dlopen_deps += files('tests/consumer_fixtures/python.rs')
         endif
 
         _test_capi_consumer_deps = _test_rust_deps
@@ -384,7 +416,7 @@ emit(root.joinpath("examples").glob("*.rs"))
                     '--touch-artifact', 'debug/' + _cargo_shared,
                     '--stamp', '@OUTPUT@',
                 ],
-                env: _test_cargo_env,
+                env: _prebuild_cargo_env,
                 console: true,
                 build_by_default: true,
             )
@@ -406,7 +438,7 @@ emit(root.joinpath("examples").glob("*.rs"))
                     '--touch-artifact', 'debug/' + _cargo_shared,
                     '--stamp', '@OUTPUT@',
                 ],
-                env: _test_cargo_env,
+                env: _prebuild_cargo_env,
                 console: true,
                 build_by_default: true,
             )
@@ -431,7 +463,7 @@ emit(root.joinpath("examples").glob("*.rs"))
                     '--touch-artifact', 'debug/' + _cargo_shared,
                     '--stamp', '@OUTPUT@',
                 ],
-                env: _test_cargo_env,
+                env: _prebuild_cargo_env,
                 console: true,
                 build_by_default: true,
             )
@@ -460,7 +492,7 @@ emit(root.joinpath("examples").glob("*.rs"))
                 depend_files: _test_rust_deps,
                 depends: [readcon_cargo],
                 command: _capi_gate_cmd,
-                env: _test_cargo_env,
+                env: _prebuild_cargo_env,
                 console: true,
                 build_by_default: true,
             )
@@ -478,92 +510,87 @@ emit(root.joinpath("examples").glob("*.rs"))
                     '--target-dir', _test_target_dir,
                     '--stamp', '@OUTPUT@',
                 ],
-                env: _test_cargo_env,
+                env: _prebuild_cargo_env,
                 console: true,
                 build_by_default: true,
             )
         endif
-        if host_machine.system() == 'linux'
+        if host_machine.system() == 'linux' and fs.is_file(_msproot / 'tests' / 'consumer_fixtures' / 'stage.py')
+            _stage_script = files('tests/consumer_fixtures/stage.py')
+            _test_cargo_env += {'READCON_MESON_TEST_FIXTURES': _mbproot}
             _test_deps += custom_target(
                 'readcon-test-tls-cdylib',
-                output: 'readcon-test-tls-cdylib.stamp',
-                depend_files: _test_rust_deps,
+                output: 'cargo-test-fixture-tls-cdylib.sha256',
+                depend_files: _test_tls_cdylib_deps,
                 depends: [readcon_cargo],
                 command: [
                     _py,
-                    _prebuild_script,
-                    'cargo-rustc',
-                    '--cargo', cargo_prog.full_path(),
-                    '--src-root', _msproot,
-                    '--target-dir', _test_target_dir / 'tls-cdylib',
-                    '--crate-type', 'cdylib',
-                    '--profile', 'release',
-                    '--features', 'capi,mimalloc-allocator',
-                    '--stamp', '@OUTPUT@',
+                    _stage_script,
+                    'build',
+                    '@OUTPUT@',
+                    rustc_prog.full_path(),
+                    'tls-cdylib',
                 ],
-                env: _test_cargo_env,
+                env: _prebuild_cargo_env,
                 console: true,
                 build_by_default: true,
             )
             if _has_llvm_nm
                 _test_deps += custom_target(
                     'readcon-test-rlib-alloc',
-                    output: 'readcon-test-rlib-alloc.stamp',
-                    depend_files: _test_rust_deps,
+                    output: 'cargo-test-fixture-rlib-system-alloc.sha256',
+                    depend_files: _test_rlib_alloc_deps,
                     depends: [readcon_cargo],
                     command: [
                         _py,
-                        _prebuild_script,
-                        'cargo-rustc',
-                        '--cargo', cargo_prog.full_path(),
-                        '--src-root', _msproot,
-                        '--target-dir', _test_target_dir / 'rlib-system-alloc',
-                        '--crate-type', 'rlib',
-                        '--profile', 'release',
-                        '--stamp', '@OUTPUT@',
+                        _stage_script,
+                        'build',
+                        '@OUTPUT@',
+                        rustc_prog.full_path(),
+                        'rlib-system-alloc',
                     ],
-                    env: _test_cargo_env,
+                    env: _prebuild_cargo_env,
                     console: true,
                     build_by_default: true,
                 )
             endif
-            _staticlib_cmd = [
-                _py,
-                _prebuild_script,
-                'staticlib-alloc',
-                '--cargo', cargo_prog.full_path(),
-                '--src-root', _msproot,
-                '--target-dir', _test_target_dir,
-                '--stamp', '@OUTPUT@',
-            ]
+            _staticlib_fixtures = ['staticlib-system-alloc']
             if _has_cmake
-                _staticlib_cmd += ['--with-cmake']
+                _staticlib_fixtures += [
+                    'cmake-static-system-alloc',
+                    'cmake-both-system-alloc',
+                ]
             endif
             _test_deps += custom_target(
                 'readcon-test-staticlib-alloc',
-                output: 'readcon-test-staticlib-alloc.stamp',
+                output: 'cargo-test-fixture-staticlib-alloc.sha256',
                 depend_files: _test_staticlib_deps,
                 depends: [readcon_cargo],
-                command: _staticlib_cmd,
-                env: _test_cargo_env,
+                command: [
+                    _py,
+                    _stage_script,
+                    'build',
+                    '@OUTPUT@',
+                    rustc_prog.full_path(),
+                ] + _staticlib_fixtures,
+                env: _prebuild_cargo_env,
                 console: true,
                 build_by_default: true,
             )
             _test_deps += custom_target(
                 'readcon-test-python-dlopen',
-                output: 'readcon-test-python-dlopen.stamp',
+                output: 'cargo-test-fixture-python-rlib-dlopen.sha256',
                 depend_files: _test_python_dlopen_deps,
                 depends: [readcon_cargo],
                 command: [
                     _py,
-                    _prebuild_script,
-                    'python-dlopen',
-                    '--cargo', cargo_prog.full_path(),
-                    '--src-root', _msproot,
-                    '--target-dir', _test_target_dir,
-                    '--stamp', '@OUTPUT@',
+                    _stage_script,
+                    'build',
+                    '@OUTPUT@',
+                    rustc_prog.full_path(),
+                    'python-rlib-dlopen',
                 ],
-                env: _test_cargo_env,
+                env: _prebuild_cargo_env,
                 console: true,
                 build_by_default: true,
             )
@@ -581,7 +608,7 @@ emit(root.joinpath("examples").glob("*.rs"))
                 '--src-root', _msproot,
                 '--stamp', '@OUTPUT@',
             ],
-            env: _test_cargo_env,
+            env: _prebuild_cargo_env,
             console: true,
             build_by_default: true,
         )

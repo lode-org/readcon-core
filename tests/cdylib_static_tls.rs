@@ -7,6 +7,13 @@ use std::path::PathBuf;
 use std::process::Command;
 
 #[cfg(target_os = "linux")]
+#[path = "consumer_fixtures/tls.rs"]
+mod tls;
+#[cfg(target_os = "linux")]
+#[path = "consumer_fixtures/work.rs"]
+mod work;
+
+#[cfg(target_os = "linux")]
 fn target_base() -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     std::env::var_os("CARGO_TARGET_DIR")
@@ -23,26 +30,7 @@ fn target_base() -> PathBuf {
 
 #[cfg(target_os = "linux")]
 fn cdylib() -> PathBuf {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let target = target_base().join("tls-cdylib");
-    let status = Command::new("cargo")
-        .args([
-            "rustc",
-            "--locked",
-            "--release",
-            "--lib",
-            "--crate-type",
-            "cdylib",
-            "--features",
-            "capi,mimalloc-allocator",
-            "--target-dir",
-        ])
-        .arg(&target)
-        .arg("--manifest-path")
-        .arg(manifest.join("Cargo.toml"))
-        .status()
-        .expect("cargo rustc");
-    assert!(status.success(), "cdylib build failed");
+    let target = work::build_or_verify("tls-cdylib", target_base().join("tls-cdylib"), tls::build);
     let so = target.join("release").join("libreadcon_core.so");
     assert!(so.is_file(), "missing {}", so.display());
     so

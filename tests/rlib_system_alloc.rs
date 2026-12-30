@@ -3,6 +3,13 @@
 mod common;
 
 #[cfg(target_os = "linux")]
+#[path = "consumer_fixtures/rlib.rs"]
+mod rlib;
+#[cfg(target_os = "linux")]
+#[path = "consumer_fixtures/work.rs"]
+mod work;
+
+#[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::process::Command;
@@ -91,25 +98,11 @@ fn default_rlib_defines_no_allocator_shim_or_mimalloc() {
         ));
         return;
     }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let target = work_dir("rlib-system-alloc");
-    let _ = std::fs::remove_dir_all(&target);
-    let built = Command::new("cargo")
-        .args([
-            "rustc",
-            "--locked",
-            "--release",
-            "--lib",
-            "--crate-type",
-            "rlib",
-            "--target-dir",
-        ])
-        .arg(&target)
-        .arg("--manifest-path")
-        .arg(root.join("Cargo.toml"))
-        .status()
-        .expect("cargo rustc");
-    assert!(built.success(), "default rlib build failed");
+    let target = work::build_or_verify(
+        "rlib-system-alloc",
+        work_dir("rlib-system-alloc"),
+        rlib::build,
+    );
 
     let rlib = target.join("release").join("libreadcon_core.rlib");
     assert!(rlib.is_file(), "missing {}", rlib.display());
