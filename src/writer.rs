@@ -3663,7 +3663,8 @@ impl Unpublished {
         crate::fsclass::settle(&self.file)?;
         if let Some(scratch) = &self.scratch {
             std::fs::rename(scratch, dest)?;
-        } else {
+        } else if link_unnamed(&self.file, dest, None).is_err() {
+            // `dest` exists, so this file needs a name that can replace it.
             let scratch = scratch_name(&destination_dir(dest));
             link_unnamed(&self.file, &scratch, Some(dest))?;
         }
@@ -6804,26 +6805,54 @@ mod publish_tests {
         assert_eq!(std::fs::read(&taken).unwrap(), b"keep");
     }
 
+    /// How often `body` does something in `mask` to a scratch name in `dir`.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    fn scratch_events(dir: &Path, mask: u32, body: impl FnOnce()) -> usize {
+        use std::os::fd::FromRawFd;
+        let name = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(unsafe { libc::inotify_add_watch(fd, name.as_ptr(), mask) } >= 0);
+        let mut events = unsafe { File::from_raw_fd(fd) };
+        body();
+        let mut seen = [0u8; 4096];
+        let n = events.read(&mut seen).unwrap_or(0);
+        let mark = b".readcon-write-";
+        seen[..n].windows(mark.len()).filter(|w| w == mark).count()
+    }
+
     /// Closing a second descriptor can take the only report of a failed
     /// writeback, so the staged one is the only one.
     #[cfg(all(target_os = "linux", not(miri)))]
     #[test]
     fn slices_are_stored_through_the_staged_descriptor() {
-        use std::os::fd::FromRawFd;
         let dir = tempfile::tempdir().unwrap();
-        let name = std::ffi::CString::new(dir.path().as_os_str().as_encoded_bytes()).unwrap();
-        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-        // The close keeps two opens from being reported as one.
+        // The close keeps two opens from being reported as one, and the only
+        // one has the final name.
         let mask = libc::IN_OPEN | libc::IN_CLOSE_WRITE;
-        assert!(unsafe { libc::inotify_add_watch(fd, name.as_ptr(), mask) } >= 0);
-        let mut events = unsafe { File::from_raw_fd(fd) };
-        publish_ranked_slices(&dir.path().join("out"), &[b"ab", b"c"], false, false).unwrap();
-        let mut seen = [0u8; 4096];
-        let n = events.read(&mut seen).unwrap_or(0);
-        let mark = b".readcon-write-";
-        let events = seen[..n].windows(mark.len()).filter(|w| w == mark).count();
-        // The one close has the final name.
+        let events = scratch_events(dir.path(), mask, || {
+            let out = dir.path().join("out");
+            publish_ranked_slices(&out, &[b"ab", b"c"], false, false).unwrap();
+        });
         assert_eq!(events, 1);
+    }
+
+    /// The first publish links the file under its name. The second replaces it.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn a_new_file_needs_no_scratch_name() {
+        let dir = tempfile::tempdir().unwrap();
+        if open_unnamed(dir.path()).is_none() {
+            return;
+        }
+        let path = dir.path().join("out.con");
+        for text in [b"new", b"old"] {
+            let events = scratch_events(dir.path(), libc::IN_CREATE, || {
+                publish_new(&path, |err| err, |file| file.write_all(text)).unwrap();
+            });
+            assert_eq!(events, usize::from(text == b"old"));
+            assert_eq!(std::fs::read(&path).unwrap(), text);
+        }
+        assert!(scratches(dir.path()).is_empty());
     }
 
     /// `write` stores one byte, then is interrupted, then stores the rest.

@@ -19,7 +19,8 @@ reads back as the same binary64 value.
 
 A path write of plain CON text stores the new bytes before it publishes
 them. On Linux the
-store is an unnamed file. =linkat= and =rename= run in a helper that
+store is an unnamed file. =linkat= gives a new file its name. To replace a
+file, =linkat= and =rename= run in a helper that
 outlives the writer, so a kill does not leave a partial destination or a
 scratch name. Where that unnamed file is unavailable, a
 =.readcon-write-*.tmp= is removed if the write fails.
