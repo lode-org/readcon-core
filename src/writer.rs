@@ -4729,6 +4729,24 @@ fn store_pipeline_in(
             result => return result,
         }
     }
+    let mut out = file;
+    out.seek(SeekFrom::Start(0)).map_err(WriteError::Io)?;
+    pipe_groups(file, frames, workers, precision, canonical, bind)?;
+    finish_open_length(file).map_err(WriteError::Io)
+}
+
+/// Format groups of frames on `workers` threads and write them in order here.
+fn pipe_groups(
+    mut file: &File,
+    frames: &[&ConFrame],
+    workers: usize,
+    precision: Option<usize>,
+    canonical: bool,
+    bind: bool,
+) -> Result<(), WriteError> {
+    // Several groups per worker so the first one finishes early and the
+    // copy overlaps the rest. Uniform frames skip the weight scan;
+    // a mixed trajectory is packed by byte weight.
     let groups = workers.saturating_mul(4).max(workers);
     let ranges = group_frame_ranges(frames, groups);
     let pieces: Vec<&[&ConFrame]> = ranges
@@ -4736,9 +4754,11 @@ fn store_pipeline_in(
         .map(|&(start, end)| &frames[start..end])
         .collect();
     let format_threads = pipeline_format_threads(workers).min(pieces.len().max(1));
+    // Depth 2 keeps the copy on the caller's core. A deep queue lets
+    // every group finish first and the copy becomes a second pass.
     let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Result<Vec<u8>, WriteError>)>(2);
     let next_job = std::sync::atomic::AtomicUsize::new(0);
-    let result = std::thread::scope(|scope| -> Result<(), WriteError> {
+    std::thread::scope(|scope| {
         for _ in 0..format_threads {
             let tx = tx.clone();
             let pieces = &pieces;
@@ -4757,8 +4777,8 @@ fn store_pipeline_in(
             });
         }
         drop(tx);
-        let mut out = file;
-        out.seek(SeekFrom::Start(0)).map_err(WriteError::Io)?;
+        // Dropped on an early return, which ends a formatter blocked in `send`.
+        let rx = rx;
         let mut next = 0usize;
         let mut pending = BTreeMap::<usize, Vec<u8>>::new();
         while next < pieces.len() {
@@ -4767,15 +4787,12 @@ fn store_pipeline_in(
                 .map_err(|err| WriteError::Io(io::Error::other(err.to_string())))?;
             pending.insert(index, part?);
             while let Some(part) = pending.remove(&next) {
-                out.write_all(&part).map_err(WriteError::Io)?;
+                file.write_all(&part).map_err(WriteError::Io)?;
                 next += 1;
             }
         }
-        out.flush().map_err(WriteError::Io)?;
-        Ok(())
-    });
-    result?;
-    finish_open_length(file).map_err(WriteError::Io)
+        file.flush().map_err(WriteError::Io)
+    })
 }
 
 /// Rewrite `path` with `frames` for a workload that keeps this trajectory name.
@@ -5755,56 +5772,8 @@ fn pipeline_frame_groups(
             result => return finish_unpublished(staged, path, result),
         }
     }
-    // Several groups per worker so the first one finishes early and the
-    // copy overlaps the rest. Uniform frames skip the weight scan;
-    // a mixed trajectory is packed by byte weight.
-    let groups = workers.saturating_mul(4).max(workers);
-    let ranges = group_frame_ranges(frames, groups);
-    let pieces: Vec<&[&ConFrame]> = ranges
-        .iter()
-        .map(|&(start, end)| &frames[start..end])
-        .collect();
-    let format_threads = pipeline_format_threads(workers).min(pieces.len().max(1));
-    // Depth 2 keeps the copy on the caller's core. A deep queue lets
-    // every group finish first and the copy becomes a second pass.
-    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Result<Vec<u8>, WriteError>)>(2);
-    let next_job = std::sync::atomic::AtomicUsize::new(0);
     let staged = begin_unpublished(path)?;
-    let result = std::thread::scope(|scope| {
-        for _ in 0..format_threads {
-            let tx = tx.clone();
-            let pieces = &pieces;
-            let next_job = &next_job;
-            scope.spawn(move || {
-                loop {
-                    let index = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if index >= pieces.len() {
-                        break;
-                    }
-                    let message = format_group_bytes(pieces[index], 1, precision, canonical, bind);
-                    if tx.send((index, message)).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        drop(tx);
-        let mut file = &staged.file;
-        let mut next = 0usize;
-        let mut pending = BTreeMap::<usize, Vec<u8>>::new();
-        while next < pieces.len() {
-            let (index, part) = rx
-                .recv()
-                .map_err(|err| WriteError::Io(io::Error::other(err.to_string())))?;
-            pending.insert(index, part?);
-            while let Some(part) = pending.remove(&next) {
-                file.write_all(&part).map_err(WriteError::Io)?;
-                next += 1;
-            }
-        }
-        file.flush().map_err(WriteError::Io)?;
-        Ok(())
-    });
+    let result = pipe_groups(&staged.file, frames, workers, precision, canonical, bind);
     finish_unpublished(staged, path, result)
 }
 
@@ -6966,6 +6935,28 @@ mod publish_tests {
         publish_bytes(&path, b"new").unwrap();
         let meta = std::fs::metadata(&path).unwrap();
         assert_eq!((meta.gid(), meta.mode() & 0o777), (other, 0o640));
+    }
+
+    /// The formatters are still blocked in `send` when the first write fails.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_disk_ends_a_threaded_write() {
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let text = include_str!("../resources/test/tiny_cuh2.con");
+            let frame = crate::iterators::ConFrameIterator::new(text)
+                .next()
+                .unwrap()
+                .unwrap();
+            let frames = vec![&frame; 200];
+            let full = File::options().write(true).open("/dev/full").unwrap();
+            done.send(pipe_groups(&full, &frames, 8, None, false, false))
+        });
+        let limit = std::time::Duration::from_secs(60);
+        match wait.recv_timeout(limit).expect("the write returns") {
+            Err(WriteError::Io(err)) => assert_eq!(err.raw_os_error(), Some(libc::ENOSPC)),
+            other => panic!("{other:?}"),
+        }
     }
 }
 

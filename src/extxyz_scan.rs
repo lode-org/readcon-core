@@ -2829,6 +2829,8 @@ pub fn extxyz_path_with_threads(
             });
         }
         drop(tx);
+        // Dropped on an early return, which ends a formatter blocked in `send`.
+        let rx = rx;
         use std::io::Write;
         file.write_all(header.as_bytes())
             .map_err(|err| err.to_string())?;
@@ -3041,6 +3043,32 @@ pub fn write_extxyz_path(path: &Path, tables: &XyzTables) -> Result<(), ConvertE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The formatters are still blocked in `send` when the first write fails.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_disk_ends_a_threaded_extxyz_write() {
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let n_atoms = 100_000;
+            let pos = XyzColumn {
+                name: "pos".into(),
+                kind: b'R',
+                width: 3,
+                text: Vec::new(),
+                real: vec![0.5; 3 * n_atoms],
+            };
+            let cell = [10.0, 10.0, 10.0, 90.0, 90.0, 90.0];
+            let full = std::path::Path::new("/dev/full");
+            done.send(
+                extxyz_path_with_threads(full, 1, n_atoms, &cell, &[&pos], 8)
+                    .map_err(|err| err.to_string()),
+            )
+        });
+        let limit = std::time::Duration::from_secs(60);
+        let result = wait.recv_timeout(limit).expect("the write returns");
+        assert!(result.unwrap_err().contains("No space left"));
+    }
 
     fn expanded_species(tables: &XyzTables) -> Vec<String> {
         if let Some(symbol) = &tables.uniform_species {
