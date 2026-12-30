@@ -9414,6 +9414,29 @@ mod nonfile_phased {
     #[cfg(target_os = "linux")]
     const BLOCKED: std::time::Duration = std::time::Duration::from_secs(60);
 
+    /// One atomic write must fit even when the per-user pipe quota is full.
+    /// A single page also exercises the writer when the tail spans many pages.
+    #[cfg(target_os = "linux")]
+    fn prepare_prefix(out: &std::fs::File, prefix: &[u8]) -> usize {
+        assert!(prefix.len() <= libc::PIPE_BUF);
+        // SAFETY: `out` is the open write end. Only this FIFO is resized.
+        let rc = unsafe { libc::fcntl(out.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
+        let rc = if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
+            // SAFETY: `out` is the open write end. `F_GETPIPE_SZ` only queries capacity.
+            unsafe { libc::fcntl(out.as_raw_fd(), libc::F_GETPIPE_SZ) }
+        } else {
+            rc
+        };
+        assert!(
+            rc >= 4096,
+            "F_SETPIPE_SZ: {}",
+            std::io::Error::last_os_error()
+        );
+        let capacity = usize::try_from(rc).expect("positive capacity");
+        assert!(prefix.len() <= capacity);
+        capacity
+    }
+
     fn plain_fixture() -> Vec<u8> {
         std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/test/tiny_cuh2.con"))
             .expect("fixture")
@@ -9666,14 +9689,7 @@ mod nonfile_phased {
         let path_w = path.clone();
         let writer = std::thread::spawn(move || {
             let mut out = std::fs::File::create(&path_w).expect("open fifo for write");
-            // SAFETY: `out` is the write end of this fifo. The call only
-            // changes that pipe's capacity. One later read cannot hold the tail.
-            let rc = unsafe { libc::fcntl(out.as_raw_fd(), libc::F_SETPIPE_SZ, 65536) };
-            assert!(
-                rc >= 65536,
-                "F_SETPIPE_SZ: {}",
-                std::io::Error::last_os_error()
-            );
+            assert!(prepare_prefix(&out, &prefix) < tail.len());
             out.write_all(&prefix).expect("prefix");
             let start = std::time::Instant::now();
             loop {
@@ -9819,27 +9835,26 @@ mod nonfile_phased {
             return Err(std::io::Error::last_os_error());
         }
         let mut off = 0usize;
-        while off < tail.len() {
-            match out.write(&tail[off..]) {
-                Ok(0) => return Ok(()),
-                Ok(n) => off += n,
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe && off == 0 => {
-                    return Err(err);
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => break,
-                Err(err) => return Err(err),
-            }
-        }
-        let accepted = i64::try_from(off).expect("tail len");
-        if queued_bytes(out)? - before != accepted {
-            return Ok(());
-        }
         let unread = || std::io::Error::new(std::io::ErrorKind::BrokenPipe, "tail still queued");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            if queued_bytes(out)? - before != accepted {
+            // A reader may drain the tail in several pipefuls. Keep offering
+            // bytes until the entire tail fits or the last reader closes.
+            while off < tail.len() {
+                match out.write(&tail[off..]) {
+                    Ok(0) => return Ok(()),
+                    Ok(n) => off += n,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe && off == 0 => {
+                        return Err(err);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => break,
+                    Err(err) => return Err(err),
+                }
+            }
+            let accepted = i64::try_from(off).expect("tail len");
+            if off == tail.len() && queued_bytes(out)? - before != accepted {
                 return Ok(());
             }
             let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -9850,7 +9865,7 @@ mod nonfile_phased {
             let millis = libc::c_int::try_from(slice.as_millis()).unwrap_or(libc::c_int::MAX);
             let mut pfd = libc::pollfd {
                 fd: out.as_raw_fd(),
-                events: 0,
+                events: if off < tail.len() { libc::POLLOUT } else { 0 },
                 revents: 0,
             };
             // SAFETY: `pfd` is one valid `pollfd` for the open descriptor
@@ -9863,10 +9878,10 @@ mod nonfile_phased {
                 }
                 return Err(err);
             }
-            if queued_bytes(out)? - before != accepted {
-                return Ok(());
-            }
             if rc > 0 && pfd.revents & libc::POLLERR != 0 {
+                if queued_bytes(out)? - before != accepted {
+                    return Ok(());
+                }
                 return Err(unread());
             }
         }
@@ -9891,14 +9906,7 @@ mod nonfile_phased {
         let prefix = prefix.to_vec();
         let writer = std::thread::spawn(move || {
             let mut out = std::fs::File::create(&path_w).expect("open fifo for write");
-            // SAFETY: `out` is the write end of this fifo. The call only
-            // changes that pipe's capacity.
-            let rc = unsafe { libc::fcntl(out.as_raw_fd(), libc::F_SETPIPE_SZ, 1 << 20) };
-            assert!(
-                rc >= 1 << 20,
-                "F_SETPIPE_SZ: {}",
-                std::io::Error::last_os_error()
-            );
+            prepare_prefix(&out, &prefix);
             out.write_all(&prefix).expect("prefix");
             // The sender lives until the reader has returned or the wait is
             // over, so this cannot hang.
@@ -10085,8 +10093,24 @@ mod nonfile_phased {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_forked_reader_through_held_prefix_is_not_unread() {
+        struct ForkedReader {
+            pid: libc::pid_t,
+            report_rd: libc::c_int,
+        }
+
+        impl Drop for ForkedReader {
+            fn drop(&mut self) {
+                // SAFETY: `pid` and `report_rd` belong exclusively to this guard.
+                unsafe {
+                    libc::close(self.report_rd);
+                    libc::kill(self.pid, libc::SIGKILL);
+                    libc::waitpid(self.pid, std::ptr::null_mut(), 0);
+                }
+            }
+        }
+
         let prefix = b"user\n{\"con_spec_version\":2}\n10 10 nope\r ".to_vec();
-        let ((pid, report_rd), wrote) = held_prefix("fork-reads", &prefix, |path| {
+        let (child, wrote) = held_prefix("fork-reads", &prefix, |path| {
             let file = std::fs::File::open(path).expect("open fifo");
             let read_fd = file.as_raw_fd();
             let mut report = [0i32; 2];
@@ -10123,14 +10147,13 @@ mod nonfile_phased {
             }
             unsafe { libc::close(report[1]) };
             drop(file);
-            (pid, report[0])
+            ForkedReader {
+                pid,
+                report_rd: report[0],
+            }
         });
-        let z = read_ne_u64(report_rd);
-        unsafe {
-            libc::close(report_rd);
-            libc::kill(pid, libc::SIGKILL);
-            libc::waitpid(pid, std::ptr::null_mut(), 0);
-        }
+        let z = read_ne_u64(child.report_rd);
+        drop(child);
         assert_eq!(z, Some(65536), "child z count");
         assert!(wrote.is_ok(), "a read tail must not look unread: {wrote:?}");
     }
