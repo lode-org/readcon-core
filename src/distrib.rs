@@ -134,20 +134,27 @@ mod with_mpi {
         /// Broadcast a byte blob from `root`. `data` is read on `root` and
         /// ignored elsewhere; every rank returns the root's bytes.
         pub fn bcast_bytes(&self, root: usize, data: &[u8]) -> Vec<u8> {
+            // The first message holds the length and the head of the blob. Only
+            // a longer blob needs a second one.
+            const HEAD: usize = 1024 - 8;
             let r = self.inner.process_at_rank(root as i32);
-            let mut n: u64 = if self.rank() == root {
-                data.len() as u64
-            } else {
-                0
-            };
-            r.broadcast_into(&mut n);
+            let mut first = [0u8; 8 + HEAD];
+            if self.rank() == root {
+                let n = data.len().min(HEAD);
+                first[..8].copy_from_slice(&(data.len() as u64).to_le_bytes());
+                first[8..8 + n].copy_from_slice(&data[..n]);
+            }
+            r.broadcast_into(&mut first[..]);
+            let (len, head) = first.split_first_chunk().expect("8 length bytes");
+            let len = u64::from_le_bytes(*len) as usize;
             let mut buf = if self.rank() == root {
                 data.to_vec()
             } else {
-                vec![0u8; n as usize]
+                head[..len.min(HEAD)].to_vec()
             };
-            if n > 0 {
-                r.broadcast_into(&mut buf[..]);
+            buf.resize(len, 0);
+            if len > HEAD {
+                r.broadcast_into(&mut buf[HEAD..]);
             }
             buf
         }
