@@ -1190,7 +1190,7 @@ fn wrap_slab(delta: [f64; 3], u: [f64; 3], v: [f64; 3]) -> Result<[f64; 3], Corr
 }
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    rgsafemath_core::dot2(&a, &b)
 }
 
 fn axpy(y: [f64; 3], alpha: f64, x: [f64; 3]) -> [f64; 3] {
@@ -1253,9 +1253,7 @@ fn lagrange_reduce(mut u: [f64; 3], mut v: [f64; 3]) -> [[f64; 3]; 2] {
 }
 
 fn det3(m: [[f64; 3]; 3]) -> f64 {
-    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    rgsafemath_core::cell_geometry_certified(&m, 0.0).signed_volume
 }
 
 fn invert_cell(m: [[f64; 3]; 3]) -> Option<([[f64; 3]; 3], f64)> {
@@ -1293,9 +1291,9 @@ fn cell_inverse(cell: [[f64; 3]; 3]) -> Result<[[f64; 3]; 3], CorrespondenceErro
 /// Row vector times a row-major matrix.
 fn mul_row(v: [f64; 3], m: [[f64; 3]; 3]) -> [f64; 3] {
     [
-        v[0] * m[0][0] + v[1] * m[1][0] + v[2] * m[2][0],
-        v[0] * m[0][1] + v[1] * m[1][1] + v[2] * m[2][1],
-        v[0] * m[0][2] + v[1] * m[1][2] + v[2] * m[2][2],
+        rgsafemath_core::dot2(&v, &[m[0][0], m[1][0], m[2][0]]),
+        rgsafemath_core::dot2(&v, &[m[0][1], m[1][1], m[2][1]]),
+        rgsafemath_core::dot2(&v, &[m[0][2], m[1][2], m[2][2]]),
     ]
 }
 

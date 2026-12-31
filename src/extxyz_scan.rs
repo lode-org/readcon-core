@@ -259,17 +259,12 @@ fn lattice_cell(lattice: &[u8], frame: usize) -> Result<[f64; 6], ConvertError> 
             frame,
         ));
     }
-    let length = |i: usize| {
-        (values[i] * values[i] + values[i + 1] * values[i + 1] + values[i + 2] * values[i + 2])
-            .sqrt()
-    };
+    let length = |i: usize| rgsafemath_core::blue_norm2(&values[i..i + 3]);
     let la = length(0);
     let lb = length(3);
     let lc = length(6);
-    let dot = |i: usize, j: usize| {
-        values[i] * values[j] + values[i + 1] * values[j + 1] + values[i + 2] * values[j + 2]
-    };
-    let angle = |cos_v: f64| cos_v.clamp(-1.0, 1.0).acos().to_degrees();
+    let dot = |i: usize, j: usize| rgsafemath_core::dot2(&values[i..i + 3], &values[j..j + 3]);
+    let angle = |cos_v: f64| rgsafemath_core::acos_certified(cos_v.clamp(-1.0, 1.0)).to_degrees();
     let gamma = angle(dot(0, 3) / (la * lb));
     let beta = angle(dot(0, 6) / (la * lc));
     let alpha = angle(dot(3, 6) / (lb * lc));
@@ -2490,8 +2485,10 @@ fn cos_sin(degrees: f64) -> (f64, f64) {
     if (degrees - 180.0).abs() < 1e-8 {
         return (-1.0, 0.0);
     }
-    let radians = degrees.to_radians();
-    (radians.cos(), radians.sin())
+    (
+        rgsafemath_core::cos_deg_certified(degrees),
+        rgsafemath_core::sin_deg_certified(degrees),
+    )
 }
 
 pub fn lattice_from_cell(cell: &[f64]) -> Result<[f64; 9], ConvertError> {
