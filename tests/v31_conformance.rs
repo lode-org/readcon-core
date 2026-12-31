@@ -286,7 +286,7 @@ fn m10_zstd_reads_every_frame() {
     assert_eq!(frames.len(), 2, "zstd must yield both concatenated frames");
 }
 
-/// CON-line2.5, CON-line2.6, CON-units.6.
+/// CON line2.5, CON line2.6, CON-units.6.
 #[test]
 fn m11_json_majors_zero_and_one_are_unsupported() {
     for ver in [0, 1, 9] {
@@ -324,7 +324,7 @@ Coordinates of Component 1
     );
 }
 
-/// CON-line2.1, CON-line2.2, CON-line2.3, CON-error.2.
+/// CON line2.1, CON line2.2, CON line2.3, CON-error.2.
 #[test]
 fn m12_metadata_errors_name_line_two() {
     let missing = "\
@@ -921,7 +921,8 @@ fn cell_matrix_prefers_lattice_vectors_and_builds_the_rest() {
 fn sheared_flat_cell_roundoff_window_is_bounded() {
     let alpha_for_rho = |rho: f64| {
         let gamma = 60.0_f64.to_radians();
-        (gamma.sin() * (1.0 - rho).sqrt()).acos().to_degrees()
+        rgsafemath_core::acos_certified(rgsafemath_core::sin_certified(gamma) * (1.0 - rho).sqrt())
+            .to_degrees()
     };
     let inside = cell_vectors([10.0; 3], [alpha_for_rho(-5.0e-13), 90.0, 60.0]);
     let outside = cell_vectors([10.0; 3], [alpha_for_rho(-2.0e-12), 90.0, 60.0]);
@@ -1156,7 +1157,7 @@ Coordinates of Component 1
     );
 }
 
-/// CON-line2.1, CON-line2.7, CON-line2.8, CON-line2.9, CON-line2.10,
+/// CON line2.1, CON line2.7, CON line2.8, CON line2.9, CON line2.10,
 /// CON-status.1, CON-file.3, CON-file.4.
 #[test]
 fn later_minors_and_line_endings_are_accepted() {
