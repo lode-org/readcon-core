@@ -425,6 +425,21 @@ thread_local! {
     static FAULT: std::cell::RefCell<Option<Fault>> = const { std::cell::RefCell::new(None) };
 }
 
+/// The number of names in `dir`, without those of removed files.
+///
+/// An NFS client keeps such a file as `.nfs*` while it is open, and a child
+/// process of another test can hold a copy of the handle.
+#[cfg(test)]
+pub(crate) fn count_names(dir: &Path) -> usize {
+    let entries = std::fs::read_dir(dir).unwrap();
+    entries
+        .filter(|entry| {
+            let name = entry.as_ref().unwrap().file_name();
+            !name.as_encoded_bytes().starts_with(b".nfs")
+        })
+        .count()
+}
+
 /// Run `body` with `fault` called before each read of a file on this thread.
 /// Its error is the one of the read.
 #[cfg(test)]

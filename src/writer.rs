@@ -7791,7 +7791,7 @@ mod network_files {
             let err = forced(FsClass::Network, Some(libc::EDQUOT), write).unwrap_err();
             assert_eq!(err.raw_os_error(), Some(libc::EDQUOT), "{label}");
             assert_eq!(std::fs::read(&path).unwrap(), b"keep", "{label}");
-            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "{label}");
+            assert_eq!(crate::fsclass::count_names(dir.path()), 1, "{label}");
         };
         let io_error = |err: WriteError| match err {
             WriteError::Io(err) => err,
