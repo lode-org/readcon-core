@@ -2947,10 +2947,13 @@ pub const CELL_CZ_ROUNDING: f64 = 1e-12;
 /// `1 - cos_beta * cos_beta - cy * cy`. Each product is its own statement
 /// so a multiply and an add are not contracted.
 pub fn cell_cz_squared(angles_deg: [f64; 3]) -> f64 {
-    let cos_alpha = rgsafemath_core::cos_deg_certified(angles_deg[0]);
-    let cos_beta = rgsafemath_core::cos_deg_certified(angles_deg[1]);
-    let cos_gamma = rgsafemath_core::cos_deg_certified(angles_deg[2]);
-    let sin_gamma = rgsafemath_core::sin_deg_certified(angles_deg[2]);
+    let alpha = angles_deg[0].to_radians();
+    let beta = angles_deg[1].to_radians();
+    let gamma = angles_deg[2].to_radians();
+    let cos_alpha = rgsafemath_core::cos_certified(alpha);
+    let cos_beta = rgsafemath_core::cos_certified(beta);
+    let cos_gamma = rgsafemath_core::cos_certified(gamma);
+    let sin_gamma = rgsafemath_core::sin_certified(gamma);
     let product = cos_beta * cos_gamma;
     let cy = (cos_alpha - product) / sin_gamma;
     let cos_beta_sq = cos_beta * cos_beta;
@@ -3047,10 +3050,13 @@ pub fn require_real_cell(angles_deg: [f64; 3]) -> Result<f64, ParseError> {
 /// is not a real cell; callers that accept a frame use [`require_real_cell`].
 pub fn cell_vectors(lengths: [f64; 3], angles_deg: [f64; 3]) -> [[f64; 3]; 3] {
     let [a_len, b_len, c_len] = lengths;
-    let cos_alpha = rgsafemath_core::cos_deg_certified(angles_deg[0]);
-    let cos_beta = rgsafemath_core::cos_deg_certified(angles_deg[1]);
-    let cos_gamma = rgsafemath_core::cos_deg_certified(angles_deg[2]);
-    let sin_gamma = rgsafemath_core::sin_deg_certified(angles_deg[2]);
+    let alpha = angles_deg[0].to_radians();
+    let beta = angles_deg[1].to_radians();
+    let gamma = angles_deg[2].to_radians();
+    let cos_alpha = rgsafemath_core::cos_certified(alpha);
+    let cos_beta = rgsafemath_core::cos_certified(beta);
+    let cos_gamma = rgsafemath_core::cos_certified(gamma);
+    let sin_gamma = rgsafemath_core::sin_certified(gamma);
     let product = cos_beta * cos_gamma;
     let cy = (cos_alpha - product) / sin_gamma;
     let cz = require_real_cell(angles_deg).unwrap_or(f64::NAN);
