@@ -22,8 +22,9 @@ them. On Linux the
 store is an unnamed file. =linkat= gives a new file its name. To replace a
 file, =linkat= and =rename= run in a helper that
 outlives the writer, so a kill does not leave a partial destination or a
-scratch name. Where that unnamed file is unavailable, a
-=.readcon-write-*.tmp= is removed if the write fails.
+scratch name. On a remote filesystem, and where that unnamed file is
+unavailable, a =.readcon-write-*.tmp= is renamed, and removed if the write
+fails.
 The name has a random part and is created with =O_EXCL=, so two nodes
 with the same pid do not share a scratch.
 The published path

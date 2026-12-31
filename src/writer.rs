@@ -3599,6 +3599,7 @@ fn keep_mode(file: &File, dest: &Path) {
 /// A file that is not the destination until [`Unpublished::commit`].
 struct Unpublished {
     file: File,
+    class: FsClass,
     /// The name of `file` until it is published, if it has one.
     scratch: Option<std::path::PathBuf>,
 }
@@ -3613,16 +3614,20 @@ impl Drop for Unpublished {
 
 impl Unpublished {
     fn create(dest: &Path) -> io::Result<Self> {
-        match open_unnamed(&destination_dir(dest)) {
-            Some(file) => {
+        if let Some(file) = open_unnamed(&destination_dir(dest)) {
+            let class = FsClass::of_file(&file);
+            // An SMB server deletes an unnamed file when it is closed, also
+            // after the file was linked and has taken the place of `dest`.
+            if class != FsClass::Network {
                 keep_mode(&file, dest);
-                Ok(Self {
+                return Ok(Self {
                     file,
+                    class,
                     scratch: None,
-                })
+                });
             }
-            None => Self::named(dest),
         }
+        Self::named(dest)
     }
 
     fn named(dest: &Path) -> io::Result<Self> {
@@ -3630,6 +3635,7 @@ impl Unpublished {
         let file = create_scratch(&scratch)?;
         keep_mode(&file, dest);
         Ok(Self {
+            class: FsClass::of_file(&file),
             file,
             scratch: Some(scratch),
         })
@@ -3650,7 +3656,7 @@ impl Unpublished {
 
     /// Replace `dest` with this file. A failure removes the scratch name.
     fn commit(mut self, dest: &Path) -> io::Result<()> {
-        crate::fsclass::settle(&self.file)?;
+        crate::fsclass::settle_as(self.class, &self.file)?;
         if let Some(scratch) = &self.scratch {
             std::fs::rename(scratch, dest)?;
         } else if link_unnamed(&self.file, dest, None).is_err() {
@@ -4685,8 +4691,8 @@ pub(crate) fn format_binding_columns(
 ///
 /// On Linux the store is an unnamed file (`O_TMPFILE`), so a killed writer
 /// leaves neither a partial destination nor a scratch name. A named
-/// `.readcon-write-*.tmp` is used only where `O_TMPFILE` is unavailable,
-/// and that name is removed if the write fails. A symbolic link at `path` is
+/// `.readcon-write-*.tmp` is used on a remote filesystem and where `O_TMPFILE`
+/// is unavailable, and that name is removed if the write fails. A symbolic link at `path` is
 /// replaced and not followed.
 pub fn write_frame_refs_to_path(
     path: &std::path::Path,
@@ -6955,6 +6961,7 @@ mod publish_on_every_host {
 #[cfg(test)]
 mod publish_tests {
     use super::*;
+    use crate::fsclass::forced;
     #[cfg(unix)]
     use std::path::PathBuf;
 
@@ -7345,6 +7352,23 @@ mod publish_tests {
         assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(std::fs::read(&fixed).unwrap(), b"previous");
         assert_eq!(scratches(dir.path()), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_remote_file_has_a_name_before_it_is_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.con");
+        let named = |class| {
+            forced(class, None, || Unpublished::create(&path))
+                .unwrap()
+                .scratch
+                .is_some()
+        };
+        assert!(named(FsClass::Network));
+        assert_eq!(
+            [FsClass::Local, FsClass::Parallel].map(named),
+            [open_unnamed(dir.path()).is_none(); 2]
+        );
     }
 
     #[cfg(unix)]

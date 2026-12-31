@@ -225,11 +225,16 @@ fn detect(_: &File, _: Option<&Metadata>) -> FsClass {
 /// quota is spent or the server is gone, so the bytes are sent now.
 /// A local disk has already reserved the space.
 pub(crate) fn settle(file: &File) -> io::Result<()> {
+    settle_as(FsClass::of_file(file), file)
+}
+
+/// [`settle`] for a caller that knows the class of `file`.
+pub(crate) fn settle_as(class: FsClass, file: &File) -> io::Result<()> {
     #[cfg(test)]
     if let Some((_, Some(errno))) = FORCED.get() {
         return Err(io::Error::from_raw_os_error(errno));
     }
-    if FsClass::of_file(file).maps() {
+    if class.maps() {
         return Ok(());
     }
     match file.sync_data() {
