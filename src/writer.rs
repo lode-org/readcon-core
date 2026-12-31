@@ -3658,7 +3658,7 @@ impl Unpublished {
     fn commit(mut self, dest: &Path) -> io::Result<()> {
         crate::fsclass::settle_as(self.class, &self.file)?;
         if let Some(scratch) = &self.scratch {
-            std::fs::rename(scratch, dest)?;
+            rename_over(scratch, dest)?;
         } else if link_unnamed(&self.file, dest, None).is_err() {
             // `dest` exists, so this file needs a name that can replace it.
             let scratch = scratch_name(&destination_dir(dest));
@@ -3667,6 +3667,30 @@ impl Unpublished {
         self.scratch = None;
         Ok(())
     }
+}
+
+/// Rename `from` to `dest`, which other nodes may be replacing or reading.
+///
+/// An NFS client then returns ETXTBSY, and an SMB server EACCES, for a short
+/// time. The last error is the one that counts.
+fn rename_over(from: &Path, dest: &Path) -> io::Result<()> {
+    retry_busy(|| std::fs::rename(from, dest), std::thread::sleep)
+}
+
+fn retry_busy(
+    mut rename: impl FnMut() -> io::Result<()>,
+    mut wait: impl FnMut(std::time::Duration),
+) -> io::Result<()> {
+    use io::ErrorKind::{ExecutableFileBusy, PermissionDenied};
+    for millis in [1, 10, 100] {
+        match rename() {
+            Err(err) if matches!(err.kind(), ExecutableFileBusy | PermissionDenied) => {
+                wait(std::time::Duration::from_millis(millis));
+            }
+            done => return done,
+        }
+    }
+    rename()
 }
 
 /// Replace `dest` with `bytes` by way of a named scratch, so without the
@@ -4792,7 +4816,7 @@ pub(crate) fn publish_rewrite(spare: &Path, path: &Path, keep_spare: bool) -> io
         if hold.exists() {
             std::fs::remove_file(&hold)?;
         }
-        std::fs::rename(spare, path)?;
+        rename_over(spare, path)?;
         return Ok(());
     }
     if path.exists() {
@@ -4801,7 +4825,7 @@ pub(crate) fn publish_rewrite(spare: &Path, path: &Path, keep_spare: bool) -> io
         }
         std::fs::hard_link(path, &hold)?;
     }
-    std::fs::rename(spare, path)?;
+    rename_over(spare, path)?;
     if hold.exists() {
         std::fs::rename(&hold, spare)?;
     }
@@ -7352,6 +7376,29 @@ mod publish_tests {
         assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(std::fs::read(&fixed).unwrap(), b"previous");
         assert_eq!(scratches(dir.path()), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_rename_that_is_refused_for_a_moment_is_tried_again() {
+        use io::ErrorKind::{ExecutableFileBusy, NotFound, PermissionDenied};
+        let run = |refusals: usize, kind: io::ErrorKind| {
+            let (mut calls, mut waits) = (0, 0);
+            let rename = || {
+                calls += 1;
+                if calls <= refusals {
+                    Err(kind.into())
+                } else {
+                    Ok(())
+                }
+            };
+            let done = retry_busy(rename, |_| waits += 1);
+            (done.is_ok(), calls, waits)
+        };
+        assert_eq!(run(0, PermissionDenied), (true, 1, 0));
+        assert_eq!(run(3, PermissionDenied), (true, 4, 3));
+        assert_eq!(run(3, ExecutableFileBusy), (true, 4, 3));
+        assert_eq!(run(9, PermissionDenied), (false, 4, 3));
+        assert_eq!(run(1, NotFound), (false, 1, 0));
     }
 
     #[test]
