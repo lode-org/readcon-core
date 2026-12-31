@@ -1182,7 +1182,7 @@ inline SelectionResult ConFrame::select(std::string_view selection) const {
 }
 
 /**
- * @brief Reads the first frame from a .con file using mmap.
+ * @brief Reads the first frame from a .con file.
  * @throws std::runtime_error on failure.
  */
 inline ConFrame read_first_frame(const std::filesystem::path &path) {
@@ -1282,7 +1282,7 @@ inline std::size_t chemfiles_nsteps(const std::filesystem::path &path) {
 }
 
 /**
- * @brief Reads all frames from a .con file using mmap.
+ * @brief Reads all frames from a .con file.
  * @throws std::runtime_error on failure.
  */
 inline std::vector<ConFrame>

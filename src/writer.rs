@@ -3543,17 +3543,6 @@ pub fn write_frames_to_vec_with_threads(
     write_frame_refs_with_threads(&refs, workers, precision, canonical)
 }
 
-/// Write `frames` to `path`.
-///
-/// Each worker formats a contiguous run. A prefix sum of those lengths
-/// is the file offset, and each run is written with `pwrite` at that
-/// offset. The bytes match [`write_frame_refs_with_threads`].
-///
-/// The destination is replaced only after every byte is stored. On Linux
-/// the store is an unnamed file (`O_TMPFILE`), so a killed writer leaves
-/// neither a partial destination nor a scratch name. A named
-/// `.readcon-write-*.tmp` is used only where `O_TMPFILE` is unavailable,
-/// and that name is removed if the write fails.
 fn destination_dir(path: &Path) -> std::path::PathBuf {
     match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
@@ -4691,6 +4680,12 @@ pub(crate) fn format_binding_columns(
 /// formats its coordinate lines on those workers. `precision` is the decimal
 /// count, or the writer default when `None`. `canonical` selects the
 /// canonical header. `bind` writes each frame through [`ConFrameWriter::write_frame_bound`].
+///
+/// On Linux the store is an unnamed file (`O_TMPFILE`), so a killed writer
+/// leaves neither a partial destination nor a scratch name. A named
+/// `.readcon-write-*.tmp` is used only where `O_TMPFILE` is unavailable,
+/// and that name is removed if the write fails. A symbolic link at `path` is
+/// replaced and not followed.
 pub fn write_frame_refs_to_path(
     path: &std::path::Path,
     frames: &[&ConFrame],

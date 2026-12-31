@@ -688,7 +688,8 @@ std::thread_local! {
 /// Frees the lines that this thread has cached.
 ///
 /// A thread that is started for one call holds this until it ends. The
-/// cache is not dropped with its thread, so each call would leave lines behind.
+/// cache is dropped with its thread only under Miri, so each call would leave
+/// lines behind.
 pub(crate) struct WorkerMetaLines;
 
 impl Drop for WorkerMetaLines {

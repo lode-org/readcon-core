@@ -46,7 +46,7 @@ It is not a change to the file encoding.
 The on-disk CON text does not change with the filesystem under it.
 The reference reader and writer ask for the filesystem only where the answer
 changes what they do, and put it in one of four classes.
-On Linux =fstatfs= names it.
+On Linux and Android =fstatfs= names it.
 
 - Local: btrfs, ZFS, bcachefs, overlay, EROFS, ramfs, eCryptfs, and UBIFS,
   and on a block device ext2 to ext4, XFS, F2FS, FAT, exFAT, NTFS, HFS+,
@@ -102,11 +102,14 @@ A read error in the middle of that walk is returned, except that =count_frames= 
 A scratch file is =.readcon-write-<pid>-<random>.tmp=, created with
 =O_EXCL=, so nodes that share a directory do not share a scratch.
 The =.rcidx= sidecar is published the same way.
-A scratch takes the group and the permission bits of the file it replaces,
+On a local filesystem neither file is synced before its rename.
+A scratch takes the group and the permission bits that the file it replaces
+has when the write starts,
 and its owner can always read and write it, since the ranks of a job open it
 by name.
 A group that the writer is not in is not kept, and neither is an access
 control list.
+A filesystem that refuses to set the bits leaves those of a new file.
 
 An overlay mount reports overlay, not the filesystem under it, so a layer on
 a network filesystem is not detected and the overlay is local.

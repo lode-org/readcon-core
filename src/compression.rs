@@ -82,8 +82,8 @@ pub const MMAP_THRESHOLD: u64 = 64 * 1024;
 /// Detection strategy:
 /// 1. Read the first 4 bytes to check magic bytes.
 /// 2. If gzip or zstd: decompress entire file to a String.
-/// 3. If uncompressed and smaller than [`MMAP_THRESHOLD`]: read the rest into a String.
-/// 4. If uncompressed and at least [`MMAP_THRESHOLD`]: memory-mapped I/O.
+/// 3. If uncompressed, at least [`MMAP_THRESHOLD`] and on a local filesystem: memory-mapped I/O.
+/// 4. Any other uncompressed file: read the rest into a String.
 ///
 /// The path is opened once and every byte comes from that handle, so a
 /// pipe works and a file replaced during the call is not mixed in.
@@ -110,8 +110,9 @@ pub fn read_file_text(path: &Path) -> Result<String, Box<dyn std::error::Error>>
 
 /// Bytes of one file, mapped when a plain file is large enough.
 ///
-/// Compressed input is decoded into a buffer. A plain file under 64 KiB,
-/// or anything that is not a regular file, is read into a buffer. A larger
+/// Compressed input is decoded into a buffer. A plain file under 64 KiB or
+/// on a filesystem that other nodes share, and anything that is not a
+/// regular file, is read into a buffer. A larger
 /// plain file stays mapped for the parse and is not copied. The bytes are
 /// not checked as UTF-8; the parser reports a bad byte when it reaches it.
 pub enum ByteSource {

@@ -2131,7 +2131,8 @@ struct RKRConFrameWriter *create_writer_zstd_with_precision_c(const char *filena
 
 /**
  * Reads the first frame from a .con file.
- * Uses `read_to_string` for small files (< 64 KiB) and mmap for larger ones.
+ * Maps an uncompressed file of 64 KiB or more on a local filesystem, and
+ * reads any other file into memory.
  * Stops after the first frame rather than parsing the entire file.
  * The caller OWNS the returned handle and MUST call `free_rkr_frame`.
  * Returns NULL on error.
@@ -2142,7 +2143,7 @@ struct RKRConFrameWriter *create_writer_zstd_with_precision_c(const char *filena
 struct RKRConFrame *rkr_read_first_frame(const char *filename_c);
 
 /**
- * Reads all frames from a .con file using mmap.
+ * Reads all frames from a .con file.
  * Returns an array of frame handles and sets `num_frames` to the count.
  * The caller OWNS both the array and each frame handle.
  * Free frames with `free_rkr_frame` and the array with `free_rkr_frame_array`.

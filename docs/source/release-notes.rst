@@ -206,6 +206,7 @@ They are still written in place where a rename would change more than the
 bytes or is not allowed: the path is a symbolic link, a pipe, or a device,
 its directory takes no new file, or, on Unix, the file has several hard links
 or another owner.
+Plain CON text and CON-bin replace a symbolic link instead.
 
 A writer that stays open between frames (``ConFrameWriter::from_path``, its
 gzip and zstd forms, and the C writer handle) also writes in place, because
@@ -358,7 +359,8 @@ renames that file onto the path only after every byte is stored. The
 default store is Parallel: one pwrite per rank at the precomputed
 offsets, including on ext2, ext3, ext4, XFS, and btrfs. Lustre, GPFS,
 BeeGFS, and other parallel filesystems use collective MPI-IO. NFS, SMB, and
-other network filesystems gather onto rank 0. ``READCON_RANKED_WRITE`` selects
+other network filesystems gather onto rank 0, and so does a small file on
+any filesystem that other nodes share. ``READCON_RANKED_WRITE`` selects
 ``sequential``, ``parallel``, or ``mpiio``. Rank 0 reads it and broadcasts
 the choice. One gather of the frame offsets and block hashes then writes the ``.rcidx``
 sidecar. Until the rename the new bytes are a second copy, and the
