@@ -2620,10 +2620,7 @@ fn equal_parts(text: &str, threads: usize) -> Result<Option<Vec<(u64, FrameColum
             let start = n * thread / threads;
             let end = n * (thread + 1) / threads;
             let chunk = &text[start * span..end * span];
-            jobs.push(scope.spawn(move || {
-                let _lines = crate::types::WorkerMetaLines;
-                (start as u64, accumulate_frames(chunk, start as u64))
-            }));
+            jobs.push(scope.spawn(move || (start as u64, accumulate_frames(chunk, start as u64))));
         }
         for job in jobs {
             match job.join() {
