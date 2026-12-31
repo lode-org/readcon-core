@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::fsclass::FsClass;
 
@@ -3994,72 +3996,133 @@ fn child_may_share_memory() -> bool {
     !cfg!(any(asan_run, msan_run))
 }
 
-/// Start a child that exits with what `run` returns. `run` may only make
-/// system calls.
-///
-/// `fork` copies the page tables, which takes longer than the rest of a small
-/// write. This child uses the memory of its parent, as in `posix_spawn`, and
-/// is forked only where that is refused.
-///
-/// The child that shares memory sends no `SIGCHLD` when it exits. So a handler
-/// or a thread that waits for any child does not collect it, nor does the
-/// kernel where that signal is ignored. Only a wait with `__WALL` finds it.
+/// A number in a page that a forked child shares with its parent.
 #[cfg(target_os = "linux")]
-fn start_child<F: Fn() -> i32>(run: &F) -> io::Result<libc::pid_t> {
-    extern "C" fn enter<F: Fn() -> i32>(run: *mut libc::c_void) -> libc::c_int {
-        // Every Linux errno fits the 8 bits of an exit status.
-        // SAFETY: `run` is the argument of `start_child`, which waits.
-        unsafe { libc::_exit((*run.cast::<F>())()) }
+struct SharedCode(*mut libc::c_void);
+
+#[cfg(target_os = "linux")]
+impl SharedCode {
+    const LEN: usize = size_of::<AtomicI32>();
+
+    fn new(code: i32) -> Option<Self> {
+        let access = libc::PROT_READ | libc::PROT_WRITE;
+        let flags = libc::MAP_SHARED | libc::MAP_ANONYMOUS;
+        let page = unsafe { libc::mmap(std::ptr::null_mut(), Self::LEN, access, flags, -1, 0) };
+        (page != libc::MAP_FAILED).then(|| {
+            let shared = Self(page);
+            shared.code().store(code, Ordering::Release);
+            shared
+        })
     }
-    let mut stack = Vec::<u128>::with_capacity(4096);
-    // SAFETY: `CLONE_VFORK` stops this thread until the child has exited, so
-    // `run`, the stack and errno have one user at a time. The stack grows
-    // down on every Linux target of Rust. No signal handler can run on it,
-    // since all signals are blocked. A kill of this process leaves the
-    // memory mapped until the child exits.
-    unsafe {
-        let mut all = std::mem::zeroed::<libc::sigset_t>();
-        let mut old = std::mem::zeroed::<libc::sigset_t>();
-        libc::sigfillset(&mut all);
-        libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut old);
-        let mut pid = -1;
-        if child_may_share_memory() {
-            let top = stack.as_mut_ptr().add(stack.capacity());
-            let flags = libc::CLONE_VM | libc::CLONE_VFORK;
-            let arg = std::ptr::from_ref(run).cast_mut().cast();
-            pid = libc::clone(enter::<F>, top.cast(), flags, arg);
-        }
-        if pid < 0 {
-            pid = libc::fork();
-            if pid == 0 {
-                libc::_exit(run());
+
+    fn code(&self) -> &AtomicI32 {
+        // SAFETY: the page is mapped until the drop, and starts with zeros.
+        unsafe { &*self.0.cast() }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SharedCode {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.0, Self::LEN) };
+    }
+}
+
+/// A child process that leaves its result in memory.
+///
+/// Its exit status is not used, because another wait of this program can take
+/// it: a wait for any child finds a forked one, and with `__WALL` or
+/// `__WCLONE` also one that shares memory. A pipe would do as well, but a
+/// process that another thread forks can keep its write end open, and then a
+/// read waits for a helper that was killed.
+#[cfg(target_os = "linux")]
+struct Child<'a> {
+    pid: libc::pid_t,
+    own: &'a AtomicI32,
+    /// Used instead of `own` by a forked child.
+    page: Option<SharedCode>,
+}
+
+#[cfg(target_os = "linux")]
+impl Child<'_> {
+    /// What a child that has not finished has left.
+    const NOTHING: i32 = -1;
+
+    /// Start a child that leaves what `run` returns in `own`, which holds
+    /// [`Self::NOTHING`]. `run` may only make system calls.
+    ///
+    /// `fork` copies the page tables, which takes longer than the rest of a
+    /// small write. This child uses the memory of its parent, as in
+    /// `posix_spawn`, and is forked only where that is refused.
+    ///
+    /// The child that shares memory sends no `SIGCHLD` when it exits, so the
+    /// program is not told of a child that it did not start.
+    fn start<'a, F: Fn() -> i32>(run: &F, own: &'a AtomicI32) -> io::Result<Child<'a>> {
+        extern "C" fn enter<F: Fn() -> i32>(job: *mut libc::c_void) -> libc::c_int {
+            // SAFETY: `job` is a local of `start`, which waits.
+            unsafe {
+                let (run, own) = &*job.cast::<(&F, &AtomicI32)>();
+                own.store(run(), Ordering::Release);
+                libc::_exit(0)
             }
         }
-        let started = match pid {
-            0.. => Ok(pid),
-            _ => Err(io::Error::last_os_error()),
-        };
-        libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
-        started
+        let mut stack = Vec::<u128>::with_capacity(4096);
+        let mut job = (run, own);
+        let mut page = None;
+        // SAFETY: `CLONE_VFORK` stops this thread until the child has exited,
+        // so `run`, the stack and errno have one user at a time. The stack
+        // grows down on every Linux target of Rust. No signal handler can run
+        // on it, since all signals are blocked. A kill of this process leaves
+        // the memory mapped until the child exits.
+        unsafe {
+            let mut all = std::mem::zeroed::<libc::sigset_t>();
+            let mut old = std::mem::zeroed::<libc::sigset_t>();
+            libc::sigfillset(&mut all);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut old);
+            let mut pid = -1;
+            if child_may_share_memory() {
+                let top = stack.as_mut_ptr().add(stack.capacity());
+                let flags = libc::CLONE_VM | libc::CLONE_VFORK;
+                pid = libc::clone(enter::<F>, top.cast(), flags, (&raw mut job).cast());
+            }
+            if pid < 0 {
+                page = SharedCode::new(Self::NOTHING);
+                if let Some(page) = &page {
+                    pid = libc::fork();
+                    if pid == 0 {
+                        page.code().store(run(), Ordering::Release);
+                        libc::_exit(0);
+                    }
+                }
+            }
+            let started = match pid {
+                0.. => Ok(Child { pid, own, page }),
+                _ => Err(io::Error::last_os_error()),
+            };
+            libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+            started
+        }
+    }
+
+    /// The result, once the child has exited.
+    fn wait(self) -> io::Result<i32> {
+        // `ECHILD` says that the child has exited and another wait took it.
+        while unsafe { libc::waitpid(self.pid, std::ptr::null_mut(), libc::__WALL) } < 0
+            && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+        {}
+        let left = self.page.as_ref().map_or(self.own, SharedCode::code);
+        match left.load(Ordering::Acquire) {
+            Self::NOTHING => Err(io::Error::other("the publishing process was killed")),
+            code => Ok(code),
+        }
     }
 }
 
 /// The errno, or 0, that `run` returns in a child process.
 #[cfg(target_os = "linux")]
 fn in_child(run: impl Fn() -> i32) -> io::Result<i32> {
-    let pid = start_child(&run)?;
-    let mut status = 0;
-    while unsafe { libc::waitpid(pid, &mut status, libc::__WALL) } < 0 {
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
-        }
-    }
-    if libc::WIFEXITED(status) {
-        Ok(libc::WEXITSTATUS(status))
-    } else {
-        Err(io::Error::other("the publishing process was killed"))
-    }
+    let own = AtomicI32::new(Child::NOTHING);
+    Child::start(&run, &own)?.wait()
 }
 
 fn open_unnamed(dir: &Path) -> Option<File> {
@@ -6964,14 +7027,14 @@ mod publish_tests {
         assert_eq!(run_in_child(), (libc::ENOSPC, child_may_share_memory()));
     }
 
-    /// Some sandboxes refuse a `clone` that shares memory.
+    /// Run `body` where a `clone` that shares memory is refused, as in some
+    /// sandboxes. `None` where such a filter cannot be installed.
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64"),
         not(any(miri, tsan_run))
     ))]
-    #[test]
-    fn a_child_is_forked_where_clone_is_refused() {
+    fn without_clone<T: Send + 'static>(body: fn() -> T) -> Option<T> {
         let step = |code: u32, k: u32, jt, jf| libc::sock_filter {
             code: code as u16,
             jt,
@@ -6999,11 +7062,54 @@ mod publish_tests {
                 libc::prctl(own, 1, 0, 0, 0) == 0
                     && libc::prctl(libc::PR_SET_SECCOMP, mode, &program) == 0
             };
-            refused.then(run_in_child)
+            refused.then(body)
         });
-        if let Some(ran) = thread.join().unwrap() {
+        thread.join().unwrap()
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        not(any(miri, tsan_run))
+    ))]
+    #[test]
+    fn a_child_is_forked_where_clone_is_refused() {
+        if let Some(ran) = without_clone(run_in_child) {
             assert_eq!(ran, (libc::ENOSPC, false));
         }
+    }
+
+    /// Another wait takes the child first, as one for any child can. The
+    /// destination was already replaced then, so an error would be wrong.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        not(any(miri, tsan_run))
+    ))]
+    #[test]
+    fn a_child_that_another_wait_took_still_reports() {
+        fn check() {
+            let die = || unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+            let runs: [(&dyn Fn() -> i32, _); _] = [
+                (&|| libc::ENOSPC, Some(libc::ENOSPC)),
+                (&|| 0, Some(0)),
+                (&die, None),
+            ];
+            for (run, expect) in runs {
+                for taken in [false, true] {
+                    let own = AtomicI32::new(Child::NOTHING);
+                    let child = Child::start(&run, &own).unwrap();
+                    if taken {
+                        let null = std::ptr::null_mut();
+                        let pid = unsafe { libc::waitpid(child.pid, null, libc::__WALL) };
+                        assert_eq!(pid, child.pid);
+                    }
+                    assert_eq!(child.wait().ok(), expect);
+                }
+            }
+        }
+        check();
+        without_clone(check);
     }
 
     /// The parent is killed while its child waits. The child then goes on and
@@ -7067,7 +7173,8 @@ mod publish_tests {
                     action.sa_flags = flags;
                     let set = libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut());
                     let mut info = std::mem::zeroed();
-                    let taken = start_child(&|| 0).is_err()
+                    let own = AtomicI32::new(Child::NOTHING);
+                    let taken = Child::start(&|| 0, &own).is_err()
                         || libc::waitid(libc::P_ALL, 0, &mut info, libc::WEXITED) == 0;
                     let code = in_child(|| libc::ENOSPC).ok();
                     let failed = set != 0 || taken || code != Some(libc::ENOSPC);
