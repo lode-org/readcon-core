@@ -271,7 +271,11 @@ fn write_store(
         RankedStore::Sequential => write_ranked_sequential(comm, &tmp, bytes, plan),
         RankedStore::MpiIo => write_mpiio(comm, &tmp, bytes, offset, total, plan.piece),
     };
-    collective(comm, wrote, "write")?;
+    let wrote = collective(comm, wrote, "write");
+    if wrote.is_err() && held.is_none() && comm.rank() == 0 && !keep_spare {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    wrote?;
     let published = match held {
         Some(store) => crate::writer::commit_shared_store(store, path),
         None if comm.rank() == 0 => crate::writer::publish_rewrite(&tmp, path, keep_spare),
@@ -1838,6 +1842,7 @@ mod wide_rank_sha {
                     let err = store(b'b', by, rewrite).expect_err("a failed store");
                     assert!(err.to_string().contains("rank 1: "), "{err}");
                     assert_eq!(std::fs::read(&out).unwrap(), b"aaaaaaaa");
+                    assert!(rank != 0 || !dir.join("out.con.rewrite").exists());
                 }
             }
         });

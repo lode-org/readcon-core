@@ -3917,14 +3917,17 @@ pub fn publish_ranked_slices(
 ) -> io::Result<()> {
     let total: u64 = slices.iter().map(|slice| slice.len() as u64).sum();
     if rewrite {
-        let (spare, file) = open_rewrite_spare(path)?;
-        if file.metadata()?.len() != total {
-            file.set_len(total)?;
-        }
-        write_slices_at(&file, slices)?;
-        crate::fsclass::settle(&file)?;
-        drop(file);
-        return publish_rewrite(&spare, path, keep_spare);
+        return fill_spare(
+            path,
+            keep_spare,
+            |err| err,
+            |file| {
+                if file.metadata()?.len() != total {
+                    file.set_len(total)?;
+                }
+                write_slices_at(file, slices)
+            },
+        );
     }
     if let Ok(value) = std::env::var("READCON_RANKED_WRITE") {
         ranked_store_override(&value)
@@ -4802,6 +4805,25 @@ pub(crate) fn open_rewrite_spare(path: &Path) -> io::Result<(std::path::PathBuf,
     Ok((spare, file))
 }
 
+/// Replace `path` with the spare after `store` has filled it. Without
+/// `keep_spare` a failure removes the spare too, since it may be what fills
+/// the disk.
+fn fill_spare<E>(
+    path: &Path,
+    keep_spare: bool,
+    map_io: impl Fn(io::Error) -> E,
+    store: impl FnOnce(&File) -> Result<(), E>,
+) -> Result<(), E> {
+    let (spare, file) = open_rewrite_spare(path).map_err(&map_io)?;
+    let stored = store(&file).and_then(|()| crate::fsclass::settle(&file).map_err(&map_io));
+    drop(file);
+    if stored.is_err() && !keep_spare {
+        let _ = std::fs::remove_file(&spare);
+    }
+    stored?;
+    publish_rewrite(&spare, path, keep_spare).map_err(map_io)
+}
+
 /// Publish `spare` as `path`.
 ///
 /// `path` keeps the previous complete file until `rename`. When
@@ -5026,11 +5048,9 @@ pub fn rewrite_frame_refs_to_path(
     keep_spare: bool,
 ) -> Result<(), WriteError> {
     check_frames_cell_finite(frames)?;
-    let (spare, file) = open_rewrite_spare(path).map_err(WriteError::Io)?;
-    store_frames_in(&file, frames, workers, precision, canonical, bind)?;
-    crate::fsclass::settle(&file).map_err(WriteError::Io)?;
-    drop(file);
-    publish_rewrite(&spare, path, keep_spare).map_err(WriteError::Io)
+    fill_spare(path, keep_spare, WriteError::Io, |file| {
+        store_frames_in(file, frames, workers, precision, canonical, bind)
+    })
 }
 
 /// [`write_frames_to_vec_with_threads`] over borrowed frames.
@@ -7666,11 +7686,7 @@ mod network_files {
             let err = forced(FsClass::Network, Some(libc::EDQUOT), write).unwrap_err();
             assert_eq!(err.raw_os_error(), Some(libc::EDQUOT), "{label}");
             assert_eq!(std::fs::read(&path).unwrap(), b"keep", "{label}");
-            assert_eq!(
-                scratches(dir.path()),
-                Vec::<std::path::PathBuf>::new(),
-                "{label}"
-            );
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "{label}");
         };
         let io_error = |err: WriteError| match err {
             WriteError::Io(err) => err,
@@ -7687,7 +7703,7 @@ mod network_files {
             publish_ranked_slices(&path, &[b"new"], true, false)
         });
         check("frames into the spare", &|| {
-            rewrite_frame_refs_to_path(&path, &[&frame], 1, None, false, false, true)
+            rewrite_frame_refs_to_path(&path, &[&frame], 1, None, false, false, false)
                 .map_err(io_error)
         });
     }
