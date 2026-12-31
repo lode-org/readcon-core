@@ -335,6 +335,10 @@ fn parse_expr(s: &str) -> Result<(f64, Dimension), ParseError> {
     Ok((factor, dim))
 }
 
+fn is_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte > 127
+}
+
 fn parse_atom(s: &str) -> Result<(f64, Dimension, usize), ParseError> {
     let bytes = s.as_bytes();
     if bytes.is_empty() {
@@ -363,9 +367,7 @@ fn parse_atom(s: &str) -> Result<(f64, Dimension, usize), ParseError> {
     }
     // identifier [ ^ number ]
     let mut j = 0;
-    while j < bytes.len()
-        && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] > 127)
-    {
+    while j < bytes.len() && is_name_byte(bytes[j]) {
         j += 1;
     }
     if j == 0 {
@@ -739,7 +741,7 @@ pub fn canonicalize_unit_expression_for_version(
             continue;
         }
         let start = i;
-        while i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] > 127) {
+        while i < bytes.len() && is_name_byte(bytes[i]) {
             i += 1;
         }
         if start == i {
@@ -966,6 +968,19 @@ mod tests {
             canonicalize_unit_expression(mixed).unwrap(),
             NATURAL_TIME_UNIT
         );
+    }
+
+    #[test]
+    fn every_base_unit_is_canonicalized_to_the_same_value() {
+        for BaseUnit { name, value } in BASE_UNITS {
+            let preferred = canonicalize_unit_expression(name).unwrap();
+            let (factor, _) = parse_unit_expression(&preferred).unwrap();
+            assert_eq!(factor.to_bits(), value.si_factor.to_bits(), "{name}");
+            assert_eq!(canonicalize_unit_expression(&preferred).unwrap(), preferred);
+        }
+        for (unit, preferred) in [("a0", "bohr"), ("ev/a0^2", "eV / bohr^2")] {
+            assert_eq!(canonicalize_unit_expression(unit).unwrap(), preferred);
+        }
     }
 
     /// CON-units.5 and CON-units.16: each alias of the mass, the length, and
