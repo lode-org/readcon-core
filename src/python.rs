@@ -6059,14 +6059,10 @@ fn path_is_compressed(path: &Path) -> Result<bool, SlabFail> {
     crate::compression::path_is_compressed(path).map_err(|err| boxed_reader_fail(Box::new(err)))
 }
 
+/// Opens the path once, so the magic bytes are those of the file that is read.
 fn open_slab_reader(path: &Path) -> Result<Box<dyn std::io::Read>, SlabFail> {
-    if path_is_compressed(path)? {
-        let src = crate::compression::open_decoded(path).map_err(boxed_reader_fail)?;
-        Ok(Box::new(src))
-    } else {
-        let file = std::fs::File::open(path).map_err(|err| boxed_reader_fail(Box::new(err)))?;
-        Ok(Box::new(file))
-    }
+    let src = crate::compression::open_decoded(path).map_err(boxed_reader_fail)?;
+    Ok(src)
 }
 
 fn plain_budget(path: &Path) -> Option<u64> {
@@ -12839,6 +12835,27 @@ fn atomic_numbers_from_runs(runs: &[SymbolRun<'_>]) -> Vec<u64> {
         data.extend(std::iter::repeat_n(atomic, run.count));
     }
     data
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod slab_reader_tests {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+
+    /// A pipe gives each byte once, so a second open would lose the magic.
+    #[test]
+    fn a_slab_reader_opens_its_file_once() {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"one frame").unwrap();
+        drop(writer);
+        let path = format!("/proc/self/fd/{}", reader.as_raw_fd());
+        let Ok(mut src) = super::open_slab_reader(path.as_ref()) else {
+            panic!("the pipe did not open");
+        };
+        let mut text = Vec::new();
+        src.read_to_end(&mut text).unwrap();
+        assert_eq!(text, b"one frame");
+    }
 }
 
 #[cfg(test)]

@@ -148,9 +148,31 @@ impl MagicProbe {
 /// A `read` of a pipe returns only the bytes queued, and a remote client
 /// may return fewer than were asked for, so only four bytes or a `read` of
 /// 0 end the probe. The bytes stay in front of the rest of the handle.
+///
+/// A CephFS client can still hold length 0 for a file that another node just
+/// published, and `read` then returns 0. The `fstat` asks the server.
 pub(crate) fn probe_magic(file: &mut std::fs::File) -> io::Result<MagicProbe> {
     #[cfg(test)]
     crate::fsclass::read_fault()?;
+    probe_twice(file, |file| {
+        file.metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    })
+}
+
+/// Probe again when the first `read` returned 0 and the file is not empty.
+fn probe_twice(
+    file: &mut std::fs::File,
+    has_bytes: impl FnOnce(&std::fs::File) -> bool,
+) -> io::Result<MagicProbe> {
+    let probe = probe_once(file)?;
+    if probe.n == 0 && has_bytes(file) {
+        return probe_once(file);
+    }
+    Ok(probe)
+}
+
+fn probe_once(file: &mut std::fs::File) -> io::Result<MagicProbe> {
     let mut probe = MagicProbe {
         buf: [0; 4],
         n: 0,
@@ -1992,6 +2014,23 @@ mod tests {
     use super::*;
     use crate::fsclass::{FsClass, forced};
     use std::io::Write;
+
+    /// The first `read` returns 0 while the client still holds length 0.
+    #[test]
+    fn a_stale_length_of_zero_does_not_end_the_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frames.con.gz");
+        std::fs::write(&path, b"").unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        assert_eq!(probe_magic(&mut file).unwrap().bytes(), b"");
+        let renewed = |_: &std::fs::File| std::fs::write(&path, b"\x1f\x8b\x08\x00rest").is_ok();
+        let probe = probe_twice(&mut file, renewed).unwrap();
+        assert_eq!(probe.bytes(), b"\x1f\x8b\x08\x00");
+        assert!(!probe.saw_eof);
+        let mut rest = Vec::new();
+        file.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"rest");
+    }
 
     /// A pipe that delivers one byte per `read` still gives four.
     #[test]
