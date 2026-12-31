@@ -4643,10 +4643,12 @@ pub(crate) fn rewrite_names(path: &Path) -> io::Result<(std::path::PathBuf, std:
 /// are not thrown away.
 pub(crate) fn open_rewrite_spare(path: &Path) -> io::Result<(std::path::PathBuf, File)> {
     let (spare, hold) = rewrite_names(path)?;
-    if !spare.exists() && hold.exists() {
-        std::fs::rename(&hold, &spare)?;
-    } else if hold.exists() {
-        std::fs::remove_file(&hold)?;
+    if hold.exists() {
+        if spare.exists() {
+            std::fs::remove_file(&hold)?;
+        } else {
+            std::fs::rename(&hold, &spare)?;
+        }
     }
     let mut open = OpenOptions::new();
     open.read(true).write(true).create(true).truncate(false);
@@ -4763,6 +4765,7 @@ fn store_pipeline_in(
             for (index, frame) in frames.iter().enumerate() {
                 guards.push(scope.spawn(move || {
                     pin_writer_worker(index);
+                    let _lines = crate::types::WorkerMetaLines;
                     format_group_bytes(std::slice::from_ref(frame), 1, precision, canonical, bind)
                 }));
             }
@@ -4826,6 +4829,7 @@ fn pipe_groups(
             let pieces = &pieces;
             let next_job = &next_job;
             scope.spawn(move || {
+                let _lines = crate::types::WorkerMetaLines;
                 loop {
                     let index = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if index >= pieces.len() {
@@ -4967,6 +4971,7 @@ fn format_frames_apart(
         for (index, frame) in frames.iter().enumerate() {
             guards.push(scope.spawn(move || {
                 pin_writer_worker(index);
+                let _lines = crate::types::WorkerMetaLines;
                 format_group_bytes(std::slice::from_ref(frame), 1, precision, canonical, bind)
             }));
         }
@@ -5014,6 +5019,7 @@ fn format_packed_buffers(
             let piece = &frames[start..end];
             guards.push(scope.spawn(move || -> Result<Vec<u8>, WriteError> {
                 pin_writer_worker(thread);
+                let _lines = crate::types::WorkerMetaLines;
                 if span == 0 {
                     return Ok(Vec::new());
                 }
@@ -5057,6 +5063,7 @@ fn format_pipeline_groups(
             let next_job = &next_job;
             guards.push(scope.spawn(move || {
                 let mut local = Vec::new();
+                let _lines = crate::types::WorkerMetaLines;
                 loop {
                     let index = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if index >= pieces.len() {
@@ -5534,6 +5541,7 @@ fn packed_frame_lengths(
             guards.push(scope.spawn(move || {
                 #[cfg(feature = "parallel")]
                 crate::parser::pin_worker(thread);
+                let _lines = crate::types::WorkerMetaLines;
                 frames[start..end]
                     .iter()
                     .map(|frame| packed_float_widths(frame))
@@ -5692,6 +5700,7 @@ fn place_packed(
             let piece = &frames[start..end];
             guards.push(scope.spawn(move || -> Result<(), WriteError> {
                 pin_writer_worker(thread);
+                let _lines = crate::types::WorkerMetaLines;
                 if span == 0 {
                     return Ok(());
                 }
@@ -5791,6 +5800,7 @@ fn pipeline_frame_groups(
             for (index, frame) in frames.iter().enumerate() {
                 guards.push(scope.spawn(move || {
                     pin_writer_worker(index);
+                    let _lines = crate::types::WorkerMetaLines;
                     format_group_bytes(std::slice::from_ref(frame), 1, precision, canonical, bind)
                 }));
             }
@@ -7158,6 +7168,29 @@ mod publish_tests {
         match wait.recv_timeout(limit).expect("the write returns") {
             Err(WriteError::Io(err)) => assert_eq!(err.raw_os_error(), Some(libc::ENOSPC)),
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// The hold name has the old spare after a crash between two renames.
+    #[test]
+    fn a_rewrite_uses_a_spare_and_then_a_held_one() {
+        for (spare, hold, text) in [
+            (None, None, ""),
+            (Some("spare"), None, "spare"),
+            (None, Some("hold"), "hold"),
+            (Some("spare"), Some("hold"), "spare"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("out");
+            let (spare_name, hold_name) = rewrite_names(&path).unwrap();
+            for (name, old) in [(&spare_name, spare), (&hold_name, hold)] {
+                if let Some(old) = old {
+                    std::fs::write(name, old).unwrap();
+                }
+            }
+            let (opened, _file) = open_rewrite_spare(&path).unwrap();
+            assert_eq!(std::fs::read_to_string(opened).unwrap(), text);
+            assert!(!hold_name.exists());
         }
     }
 }
@@ -8663,6 +8696,45 @@ Coordinates of Component 1
                 });
             }
         });
+    }
+
+    /// The caller has the line cached before it writes, so a worker that
+    /// leaves its own cache behind adds a reference.
+    #[test]
+    fn a_threaded_write_leaves_no_cached_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.con");
+        let text = "grid\n{\"con_spec_version\":2,\"lattice_vectors\":[[9,0,0],[0,9,0],[0,0,9]]}\n9 9 9\n90 90 90\n0 0\n0 0\n1\n1\n1.0\nCu\nCoordinates of Component 1\n0 0 0 0 0\n";
+        let frame = frames_from_text(text, Some(1)).unwrap().remove(0);
+        assert!(frame.header.lattice_vectors().is_some());
+        let before = frame.header.metadata.line_references();
+        let check = |what: &str| {
+            assert_eq!(frame.header.metadata.line_references(), before, "{what}");
+        };
+        // One worker for each frame, then more frames than workers.
+        for count in [4, 200] {
+            let frames = vec![&frame; count];
+            super::write_frame_refs_to_path(&path, &frames, 8, None, false, false).unwrap();
+            check("write");
+            super::rewrite_frame_refs_to_path(&path, &frames, 8, None, false, false, false)
+                .unwrap();
+            check("rewrite");
+            super::format_frame_refs_unstored(&frames, 8, None, false, false).unwrap();
+            check("format");
+        }
+        // The paths of a write that is too large for a test.
+        let frames = vec![&frame; 200];
+        let lengths = super::packed_frame_lengths(&frames, 8, None, false, false).unwrap();
+        check("lengths");
+        super::format_packed_buffers(&frames, &lengths, 8, None, false, false).unwrap();
+        check("packed buffers");
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        super::place_packed(&file, &frames, &lengths, 8, None, false, false).unwrap();
+        check("packed file");
     }
 }
 

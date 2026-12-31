@@ -457,6 +457,12 @@ impl FrameMeta {
         self.map.get().is_some()
     }
 
+    /// How many values hold the line, the cached copies of it included.
+    #[cfg(test)]
+    pub(crate) fn line_references(&self) -> usize {
+        std::sync::Arc::strong_count(&self.raw)
+    }
+
     fn with_map<R>(&self, f: impl FnOnce(&BTreeMap<String, serde_json::Value>) -> R) -> R {
         if let Some(map) = self.map.get() {
             return f(map);
@@ -677,6 +683,18 @@ std::thread_local! {
     #[cfg(miri)]
     static META_LINE_CACHE: std::cell::RefCell<Vec<ParsedMetaLine>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Frees the lines that this thread has cached.
+///
+/// A thread that is started for one call holds this until it ends. The
+/// cache is not dropped with its thread, so each call would leave lines behind.
+pub(crate) struct WorkerMetaLines;
+
+impl Drop for WorkerMetaLines {
+    fn drop(&mut self) {
+        META_LINE_CACHE.with(|cell| drop(cell.take()));
+    }
 }
 
 pub(crate) fn metadata_map_from_line(line: &str) -> BTreeMap<String, serde_json::Value> {
