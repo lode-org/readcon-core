@@ -311,7 +311,7 @@ pub fn read_block(
     };
     match bcast_result(comm, decided)?[..] {
         [1, _] => read_shared(comm, path, threads),
-        [_, small] => read_scatter(comm, path, threads, small == 0),
+        [_, small] => read_scatter(comm, path, threads, small != 0),
         _ => Err("rank 0 sent no read mode".into()),
     }
 }
@@ -335,15 +335,27 @@ fn auto_mode(plain: bool, shared_fs: bool, len: u64, ranks: usize) -> (ReadMode,
     (mode, small)
 }
 
+/// What rank 0 does with the `.rcidx` file beside the data.
+#[derive(Clone, Copy, PartialEq)]
+enum Sidecar {
+    Skip,
+    Read,
+    Refresh,
+}
+
 /// Rank 0: read the file and scan or load its index.
-fn root_index(path: &Path, write_sidecar: bool) -> Result<(FileContents, FrameIndex), String> {
+fn root_index(path: &Path, sidecar: Sidecar) -> Result<(FileContents, FrameIndex), String> {
     let fc = compression::read_file_contents(path).map_err(|e| e.to_string())?;
     let mapped = matches!(fc, FileContents::Mapped(_));
     let text = fc.as_str_sliced().map_err(|e| e.to_string())?;
     // A checked scan refuses to store an index that stops at a bad frame.
     // The read still has to parse that frame: its start is in the unchecked
     // scan, and the span parser reports the file line.
-    let idx = match frame_index::load_or_build(path, text, write_sidecar && mapped) {
+    let index = match sidecar {
+        Sidecar::Skip => FrameIndex::scan(text),
+        _ => frame_index::load_or_build(path, text, sidecar == Sidecar::Refresh && mapped),
+    };
+    let idx = match index {
         Ok(idx) => idx,
         Err(crate::error::ParseError::Io(msg)) => return Err(msg),
         Err(_) => {
@@ -518,7 +530,7 @@ fn shared_layout(path: &Path, file: &File, len: u64) -> Result<Vec<u64>, String>
         Some((span, n)) => vec![len, span as u64, n as u64],
         None => {
             // The index is of the file that `path` names now.
-            let (_text, idx) = root_index(path, true)?;
+            let (_text, idx) = root_index(path, Sidecar::Refresh)?;
             [&[idx.data_len, 0], &idx.offsets[..]].concat()
         }
     };
@@ -541,7 +553,7 @@ fn read_shared(comm: &Comm, path: &Path, threads: Option<usize>) -> Result<RankF
     let mut seen = None;
     let once = || read_shared_once(comm, path, threads, &mut seen);
     match crate::fsclass::retry_stale(stale, once) {
-        Err(err) if stale(&err) => read_scatter(comm, path, threads, true),
+        Err(err) if stale(&err) => read_scatter(comm, path, threads, false),
         read => read,
     }
 }
@@ -632,18 +644,20 @@ fn wait_until_root_scanned(comm: &Comm, scan: impl FnOnce()) {
     }
 }
 
-/// `wait` lets the other ranks sleep during a long scan.
+/// In a `small` file rank 0 finds the frames sooner than it could open the
+/// sidecar. The other ranks sleep during a longer scan.
 fn read_scatter(
     comm: &Comm,
     path: &Path,
     threads: Option<usize>,
-    wait: bool,
+    small: bool,
 ) -> Result<RankFrames, BoxErr> {
+    let sidecar = if small { Sidecar::Skip } else { Sidecar::Read };
     let p = comm.size();
     let mut root_data = None;
     let mut packed_slot = None;
     let mut scan = || {
-        packed_slot = Some(root_index(path, false).and_then(|(fc, idx)| {
+        packed_slot = Some(root_index(path, sidecar).and_then(|(fc, idx)| {
             // Scatterv counts are C ints.
             let too_big = (0..p).any(|k| {
                 let (lo, hi, _) = block_bytes(&idx, &block_range(idx.len(), p, k));
@@ -657,7 +671,7 @@ fn read_scatter(
             Ok(b)
         }));
     };
-    if wait {
+    if !small {
         wait_until_root_scanned(comm, scan);
     } else if comm.rank() == 0 {
         scan();
@@ -1008,6 +1022,27 @@ mod tests {
                 assert_eq!(got.n_total, 2);
             });
             assert_eq!(opens, 1, "shared read");
+        });
+    }
+
+    #[test]
+    fn a_small_remote_read_does_not_open_the_sidecar() {
+        use crate::fsclass::{FsClass, forced};
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("small.con");
+        let text = two_frames().replace("{not-json", "{\"con_spec_version\":2}");
+        std::fs::write(&path, text).unwrap();
+        let sidecar = crate::frame_index::sidecar_path(&path);
+        std::fs::write(&sidecar, b"stale").unwrap();
+        with_comm(|comm| {
+            let opens = |class, mode| {
+                opens_during(&sidecar, || {
+                    let read = || read_block(comm, &path, mode, Some(1));
+                    assert_eq!(forced(class, None, read).expect("read").n_total, 2);
+                })
+            };
+            assert_eq!(opens(FsClass::Network, ReadMode::Auto), 0);
+            assert_eq!(opens(FsClass::Local, ReadMode::Scatter), 1);
         });
     }
 

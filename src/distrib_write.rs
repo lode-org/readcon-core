@@ -1397,6 +1397,21 @@ mod ranked_sink_tests {
         assert_eq!(got, expect, "stale bytes after a same-length rewrite");
     }
 
+    /// The sync of a remote store finds a full disk, so nothing is reserved.
+    #[test]
+    fn a_remote_store_is_not_sized_before_it_is_written() {
+        use crate::fsclass::{FsClass, forced};
+        let dir = tempfile::tempdir().unwrap();
+        let len = |class| {
+            let path = dir.path().join("out.con");
+            let store = forced(class, None, || crate::writer::begin_shared_store(&path, 9));
+            store.unwrap().file().metadata().unwrap().len()
+        };
+        assert_eq!(len(FsClass::Network), 0);
+        assert_eq!(len(FsClass::Local), 9);
+        assert_eq!(len(FsClass::Parallel), 9);
+    }
+
     /// The default store is the shared publisher. It leaves no `.rewrite` file.
     #[test]
     fn a_fresh_ranked_file_leaves_no_rewrite_sibling() {

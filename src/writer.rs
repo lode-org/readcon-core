@@ -3731,7 +3731,11 @@ pub(crate) fn begin_shared_store(dest: &Path, len: u64) -> io::Result<SharedStor
         let _ = std::fs::create_dir_all(parent);
     }
     let mut staged = Unpublished::create(dest)?;
-    allocate_len(&staged.file, len)?;
+    // A server would need one more request, and the commit asks it anyway
+    // whether the bytes fit.
+    if staged.class != FsClass::Network {
+        allocate_len(&staged.file, len)?;
+    }
     let path = staged.expose(dest)?;
     Ok(SharedStore { staged, path })
 }
