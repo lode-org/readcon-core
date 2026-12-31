@@ -1688,7 +1688,7 @@ mod aos_soa_agreement_tests {
         for i in 0..n {
             let vx = (i as f64) * 1.0e-4 - 0.02;
             let vy = ((i * 3) % 11) as f64 * -1.0e-3;
-            let vz = (i as f64).sin() * 0.01;
+            let vz = rgsafemath_core::sin_certified(i as f64) * 0.01;
             text.push_str(&format!("{vx:.8} {vy:.8} {vz:.8} 0 {i}\n"));
         }
         text.push_str("\nCu\nForces of Component 1\n");
