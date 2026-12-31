@@ -72,10 +72,11 @@ On Linux ``fstatfs`` names it.
 - Network: every other filesystem without a block device.
   That covers NFS, SMB, AFS, 9p, and FUSE, and also a client that the
   library has no name for.
-  A 9p client can report the magic of its server, so ext4 without a block
-  device is in this class too.
-  A 9p client of a btrfs, ZFS, bcachefs, overlay, or tmpfs server cannot be
-  told from a local mount, and is local.
+  A 9p client can report the magic of its server.
+  So a file without a block device is of another class only if
+  ``/proc/self/mountinfo`` does not list its device as a 9p mount.
+  The table is not read for a file that answers a system call which 9p does
+  not have, as files on tmpfs, btrfs, ZFS, and most overlays do.
   Rank 0 writes the file.
 
 macOS and FreeBSD report whether a mount is local, and Windows reports the
@@ -110,8 +111,14 @@ by name.
 A group that the writer is not in is not kept, and neither is an access
 control list.
 
-An overlay mount reports overlay, not the filesystem under it, so a
-network upper layer is not detected.
+An overlay mount reports overlay, not the filesystem under it, so a layer on
+a network filesystem is not detected and the overlay is local.
+The mount table names the layers by paths of the mount namespace that made the
+overlay, and in a container these can be missing or name another directory.
+Linux does not allow a layer to change under a mounted overlay, so a map of
+such a file is safe as long as nobody else writes to the layers.
+A late write error of a network upper layer is not reported.
+eCryptfs is treated in the same way.
 
 Velocity time-unit override
 ---------------------------

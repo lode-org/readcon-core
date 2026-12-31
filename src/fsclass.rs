@@ -96,13 +96,65 @@ fn detect(file: &File, meta: Option<&Metadata>) -> FsClass {
     if unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) } != 0 {
         return FsClass::Network;
     }
-    // The word is signed, and 32 bits wide on some targets.
-    classify(stat.f_type as u32, || {
+    let dev = || {
         let dev = match meta {
-            Some(meta) => Ok(meta.dev()),
-            None => file.metadata().map(|meta| meta.dev()),
+            Some(meta) => meta.dev(),
+            None => file.metadata().ok()?.dev(),
         };
-        dev.is_ok_and(|dev| libc::major(dev) != 0)
+        // Android has them signed.
+        #[allow(clippy::unnecessary_cast)]
+        Some((libc::major(dev) as u32, libc::minor(dev) as u32))
+    };
+    // The word is signed, and 32 bits wide on some targets.
+    let magic = stat.f_type as u32;
+    classify(magic, dev, |minor| {
+        is_9p(file, minor, || std::fs::read("/proc/self/mountinfo"))
+    })
+}
+
+/// Whether `file`, on the anonymous device `minor`, is of a 9p mount in the
+/// mount `table`. Without a table the answer is yes, which assumes the least.
+///
+/// Each file that [`never_9p`] does not settle reads the table. The kernel
+/// gives the device of an unmounted filesystem to the next mount, so an
+/// answer that was kept could be about another one.
+#[cfg(all(any(target_os = "linux", target_os = "android"), not(miri)))]
+fn is_9p(file: &File, minor: u32, table: impl FnOnce() -> io::Result<Vec<u8>>) -> bool {
+    !never_9p(file)
+        && table().map_or(true, |table| {
+            lists_9p(&String::from_utf8_lossy(&table), minor)
+        })
+}
+
+/// Whether `file` answers a call that the 9p client does not have: the seals
+/// of a tmpfs file, or the inode flags of btrfs, ZFS, bcachefs and overlayfs.
+/// A `false` says nothing.
+#[cfg(all(any(target_os = "linux", target_os = "android"), not(miri)))]
+fn never_9p(file: &File) -> bool {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    // The kernel stores an `int`, although the request names a `long`.
+    let mut flags: libc::c_long = 0;
+    // SAFETY: `flags` outlives the call, which stores nothing else.
+    unsafe {
+        libc::fcntl(fd, libc::F_GET_SEALS) >= 0
+            || libc::ioctl(fd, libc::FS_IOC_GETFLAGS as _, &mut flags) == 0
+    }
+}
+
+/// Whether `table`, in the format of `/proc/self/mountinfo`, has a 9p mount
+/// on the anonymous device `minor`.
+///
+/// A line is `id parent major:minor root point options [tags] - type ...`.
+/// A btrfs subvolume and a file of an overlay can have a device that no line
+/// names. Every file of a 9p mount has the device of its line.
+#[cfg(any(all(any(target_os = "linux", target_os = "android"), not(miri)), test))]
+fn lists_9p(table: &str, minor: u32) -> bool {
+    let device = format!("0:{minor}");
+    table.lines().any(|line| {
+        line.split_once(" - ").is_some_and(|(mount, filesystem)| {
+            filesystem.starts_with("9p ") && mount.split(' ').nth(2) == Some(&device)
+        })
     })
 }
 
@@ -213,11 +265,15 @@ pub(crate) fn read_file(path: &Path) -> io::Result<Vec<u8>> {
 /// a block device.
 /// Any other filesystem without a block device is a network client (NFS, SMB,
 /// AFS) or a FUSE daemon that may be one.
-/// The device is asked for ext4 and XFS too, because a 9p client reports the
-/// magic of its server.
+/// A 9p client reports the magic of its server, so an anonymous device,
+/// whose major number is 0, is checked for every magic.
 #[cfg(any(all(any(target_os = "linux", target_os = "android"), not(miri)), test))]
-fn classify(magic: u32, on_block_device: impl FnOnce() -> bool) -> FsClass {
-    match magic {
+fn classify(
+    magic: u32,
+    dev: impl FnOnce() -> Option<(u32, u32)>,
+    is_9p: impl FnOnce(u32) -> bool,
+) -> FsClass {
+    let class = match magic {
         0x0102_1994 => FsClass::Tmpfs,
         0x9123_683E     // btrfs
         | 0x794C_7630   // overlayfs
@@ -238,8 +294,13 @@ fn classify(magic: u32, on_block_device: impl FnOnce() -> bool) -> FsClass {
         | 0x0116_1970   // GFS2
         | 0x7461_636F   // OCFS2
         => FsClass::Parallel,
-        _ if on_block_device() => FsClass::Local,
-        _ => FsClass::Network,
+        _ if dev().is_some_and(|(major, _)| major != 0) => return FsClass::Local,
+        _ => return FsClass::Network,
+    };
+    match dev() {
+        Some((0, minor)) if is_9p(minor) => FsClass::Network,
+        Some(_) => class,
+        None => FsClass::Network,
     }
 }
 
@@ -269,7 +330,7 @@ mod tests {
     use super::*;
 
     fn anonymous(magic: u32) -> FsClass {
-        classify(magic, || false)
+        classify(magic, || Some((0, 40)), |_| false)
     }
 
     /// The magics are those of `linux/magic.h`, coreutils `stat`, and ROMIO.
@@ -312,10 +373,73 @@ mod tests {
         }
     }
 
+    const MOUNTS: &str = "22 1 0:21 / / rw - btrfs /dev/sda rw\n\
+        23 22 0:300 / /mnt/a\\040b rw shared:1 master:2 - 9p host rw,trans=virtio\n\
+        24 22 0:30 / /9p rw - tmpfs 9p rw\n\
+        25 22 8:44 / /disk rw - ext4 /dev/sda1 rw\n";
+
+    #[test]
+    fn a_9p_mount_is_remote_whatever_magic_its_server_has() {
+        for magic in [
+            0x0102_1994,
+            0x9123_683E,
+            0x794C_7630,
+            0x2FC1_2FC1,
+            0x0BD0_0BD0,
+        ] {
+            let on = |dev| classify(magic, || dev, |minor| lists_9p(MOUNTS, minor));
+            let listed = anonymous(magic);
+            assert_ne!(listed, FsClass::Network);
+            assert_eq!(on(Some((0, 300))), FsClass::Network, "{magic:#x}");
+            // The last is a btrfs subvolume, which no line names.
+            for minor in [21, 30, 77] {
+                assert_eq!(on(Some((0, minor))), listed, "{magic:#x} {minor}");
+            }
+            assert_eq!(on(None), FsClass::Network, "{magic:#x}");
+        }
+    }
+
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn a_device_of_the_mount_table_is_that_of_its_files() {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(dev) = std::fs::metadata("/proc/self/").map(|meta| meta.dev()) else {
+            return;
+        };
+        let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        assert_eq!(libc::major(dev), 0);
+        assert!(!lists_9p(&table, libc::minor(dev)));
+        assert!(lists_9p(
+            &table.replace(" - proc ", " - 9p "),
+            libc::minor(dev)
+        ));
+    }
+
+    /// No file of `/proc` has seals or inode flags, and neither has one of 9p.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn a_reused_device_is_looked_up_again() {
+        use std::os::fd::FromRawFd;
+        let file = File::open("/proc/self/status").unwrap();
+        let on = |table: &str| is_9p(&file, 300, || Ok(table.into()));
+        assert!(!on(&MOUNTS.replace(" - 9p ", " - ramfs ")));
+        assert!(on(MOUNTS));
+        assert!(is_9p(&file, 21, || Err(io::ErrorKind::NotFound.into())));
+        // tmpfs is settled without a table.
+        let fd = unsafe { libc::memfd_create(c"class".as_ptr(), 0) };
+        assert!(fd >= 0);
+        let file = unsafe { File::from_raw_fd(fd) };
+        assert!(!is_9p(&file, 300, || unreachable!()));
+    }
+
     #[test]
     fn an_unlisted_magic_on_a_block_device_is_local() {
         for magic in [0xEF53, 0x5846_5342, 0x6573_5546, 0xF2F5_2010] {
-            assert_eq!(classify(magic, || true), FsClass::Local, "{magic:#x}");
+            assert_eq!(
+                classify(magic, || Some((8, 1)), |_| unreachable!()),
+                FsClass::Local,
+                "{magic:#x}"
+            );
         }
     }
 
