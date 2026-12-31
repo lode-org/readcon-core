@@ -20,6 +20,10 @@ pub(crate) enum FsClass {
     /// Shared by many nodes that may write disjoint ranges of one file together.
     #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
     Parallel,
+    /// [`Parallel`](Self::Parallel), but the client can lose a write that does
+    /// not continue the last one, so a file is written from front to back.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+    Ordered,
     /// Shared by many nodes whose caches agree only when a file is closed.
     Network,
 }
@@ -42,7 +46,7 @@ impl FsClass {
         match self {
             Self::Local | Self::Tmpfs => RankedStore::Parallel,
             Self::Parallel => RankedStore::MpiIo,
-            Self::Network => RankedStore::Sequential,
+            Self::Ordered | Self::Network => RankedStore::Sequential,
         }
     }
 
@@ -377,12 +381,12 @@ fn classify(
         | 0x4750_4653   // GPFS
         | 0x1983_0326   // BeeGFS
         | 0xAAD7_AAEA   // PanFS
-        | 0x2003_0528   // OrangeFS
         | 0x00C3_6400   // Ceph
         | 0x1803_1977   // WekaFS
         | 0x0116_1970   // GFS2
         | 0x7461_636F   // OCFS2
             => (FsClass::Parallel, false),
+        0x2003_0528 => (FsClass::Ordered, false), // OrangeFS
         _ => return FsClass::Network,
     };
     match dev() {
@@ -486,12 +490,12 @@ mod tests {
             0x4750_4653,
             0x1983_0326,
             0xAAD7_AAEA,
-            0x2003_0528,
             0x0116_1970,
             0x7461_636F,
         ] {
             assert_eq!(anonymous(magic), FsClass::Parallel, "{magic:#x}");
         }
+        assert_eq!(anonymous(0x2003_0528), FsClass::Ordered);
         let remote = [
             ("nfs", 0x6969),
             ("cifs", 0xFF53_4D42),
@@ -600,6 +604,7 @@ mod tests {
         assert_eq!(policy(FsClass::Local), (true, RankedStore::Parallel));
         assert_eq!(policy(FsClass::Tmpfs), (true, RankedStore::Parallel));
         assert_eq!(policy(FsClass::Parallel), (false, RankedStore::MpiIo));
+        assert_eq!(policy(FsClass::Ordered), (false, RankedStore::Sequential));
         assert_eq!(policy(FsClass::Network), (false, RankedStore::Sequential));
     }
 

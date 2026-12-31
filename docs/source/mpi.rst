@@ -104,11 +104,12 @@ On a local filesystem the store is Parallel: one pwrite per rank at the
 offsets from the layout pass.
 ext2, ext3, ext4, XFS, btrfs, ZFS, tmpfs, and overlay use that store, and so
 do the other local filesystems that the implementation notes list.
-Lustre, GPFS, BeeGFS, PanFS, OrangeFS, CephFS, WekaFS, GFS2, and OCFS2 use
+Lustre, GPFS, BeeGFS, PanFS, CephFS, WekaFS, GFS2, and OCFS2 use
 collective MPI-IO into the same scratch.
 NFS, SMB, 9p, FUSE without a block device, and every filesystem that the
 library does not know gather onto rank 0, because independent writes on
 those clients are not coherent.
+OrangeFS gathers too, because its client can lose a write out of order.
 So does a disk that is local to rank 0 and a network mount on another rank.
 On a parallel or network filesystem each rank syncs what it wrote before the
 rename, so a quota or writeback error on any node fails the write on all ranks.

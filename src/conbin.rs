@@ -2641,29 +2641,9 @@ fn equal_parts(text: &str, threads: usize) -> Result<Option<Vec<(u64, FrameColum
     Ok(Some(built))
 }
 
-fn write_at(file: &File, mut bytes: &[u8], mut offset: u64) -> Result<(), ParseError> {
-    while !bytes.is_empty() {
-        #[cfg(unix)]
-        let wrote = {
-            use std::os::unix::fs::FileExt;
-            file.write_at(bytes, offset)
-                .map_err(|err| ParseError::ValidationError(err.to_string()))?
-        };
-        #[cfg(not(unix))]
-        let wrote = {
-            use std::os::windows::fs::FileExt;
-            file.seek_write(bytes, offset)
-                .map_err(|err| ParseError::ValidationError(err.to_string()))?
-        };
-        if wrote == 0 {
-            return Err(ParseError::ValidationError(
-                "positioned write stored no bytes".into(),
-            ));
-        }
-        bytes = &bytes[wrote..];
-        offset += wrote as u64;
-    }
-    Ok(())
+fn write_at(file: &File, bytes: &[u8], offset: u64) -> Result<(), ParseError> {
+    crate::writer::pwrite_full(file, bytes, offset)
+        .map_err(|err| ParseError::ValidationError(err.to_string()))
 }
 
 fn store_at<T: StoreLe>(file: &File, values: &[T], offset: u64) -> Result<(), ParseError> {
@@ -2809,7 +2789,7 @@ fn write_parts_at(
     Ok(header)
 }
 
-fn write_conbin_body(
+pub(crate) fn write_conbin_body(
     file: &mut File,
     text: &str,
     binary32: bool,
@@ -2817,6 +2797,7 @@ fn write_conbin_body(
     threads: usize,
 ) -> Result<ConBinHeader, ParseError> {
     if threads > 1
+        && crate::fsclass::FsClass::of_file(file) != crate::fsclass::FsClass::Ordered
         && let Some(parts) = equal_parts(text, threads)?
     {
         return write_parts_at(file, &parts, binary32, page);

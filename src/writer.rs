@@ -5880,12 +5880,18 @@ fn place_packed(
     if total == 0 {
         return Ok(());
     }
+    let class = FsClass::of_file(file);
+    let workers = if class == FsClass::Ordered {
+        1
+    } else {
+        workers
+    };
     let ranges = pack_frames_by_weight(lengths, workers);
     let mut prefix = vec![0u64; lengths.len() + 1];
     for (index, len) in lengths.iter().enumerate() {
         prefix[index + 1] = prefix[index] + *len as u64;
     }
-    let maps = FsClass::of_file(file).maps();
+    let maps = class.maps();
     // One mapping per worker, dropped on that worker. Tearing down a single
     // 184 MB map was a serial tail after the formatters had finished.
     std::thread::scope(|scope| {
@@ -6326,26 +6332,16 @@ fn store_disjoint_parts(file: &File, parts: &[Vec<u8>]) -> io::Result<()> {
     if total == 0 {
         return Ok(());
     }
+    let class = FsClass::of_file(file);
     // SAFETY: the file has `total` bytes and only this call writes them.
-    if file_is_tmpfs(file)
+    if class == FsClass::Tmpfs
         && let Ok(map) = unsafe { map_span(file, 0, total) }
     {
         store_mapped_parts(map, parts, &offsets);
-        Ok(())
-    } else {
-        std::thread::scope(|scope| {
-            let mut guards = Vec::new();
-            for (part, at) in parts.iter().zip(offsets) {
-                guards.push(scope.spawn(move || pwrite_full(file, part, at)));
-            }
-            for guard in guards {
-                guard
-                    .join()
-                    .unwrap_or_else(|_| Err(io::Error::other("pwrite worker")))?;
-            }
-            Ok(())
-        })
+        return Ok(());
     }
+    let slices: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+    pwrite_parts(file, class, &slices)
 }
 
 fn store_mapped_parts(mut map: memmap2::MmapMut, parts: &[Vec<u8>], offsets: &[u64]) {
@@ -6461,17 +6457,22 @@ fn formatted_parts(
 }
 
 pub(crate) fn pwrite_borrowed(file: &File, parts: &[&[u8]]) -> io::Result<()> {
-    let mut offset = 0u64;
-    let mut offsets = Vec::with_capacity(parts.len());
-    for part in parts {
-        offsets.push(offset);
-        offset += part.len() as u64;
+    file.set_len(parts.iter().map(|part| part.len() as u64).sum())?;
+    pwrite_parts(file, FsClass::of_file(file), parts)
+}
+
+/// Write `parts` one after the other in the file, each on its own thread if
+/// `class` allows that.
+fn pwrite_parts(file: &File, class: FsClass, parts: &[&[u8]]) -> io::Result<()> {
+    if class == FsClass::Ordered {
+        return write_slices_at(file, parts);
     }
-    file.set_len(offset)?;
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
-        for (part, at) in parts.iter().zip(offsets) {
+        let mut at = 0u64;
+        for part in parts {
             handles.push(scope.spawn(move || pwrite_full(file, part, at)));
+            at += part.len() as u64;
         }
         for handle in handles {
             handle
@@ -6483,7 +6484,9 @@ pub(crate) fn pwrite_borrowed(file: &File, parts: &[&[u8]]) -> io::Result<()> {
 }
 
 /// Store all of `buf` at `offset`. The cursor of a Unix file does not move.
-fn pwrite_full(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+pub(crate) fn pwrite_full(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+    #[cfg(all(test, unix))]
+    note_pwrite(file, offset);
     // Miri has no positioned write.
     #[cfg(any(miri, not(any(unix, windows))))]
     {
@@ -6500,6 +6503,21 @@ fn pwrite_full(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
         use std::os::windows::fs::FileExt;
         write_all_with(buf, offset, |rest, at| file.seek_write(rest, at))
     }
+}
+
+/// Device and inode, offset, and thread of a [`pwrite_full`].
+#[cfg(all(test, unix))]
+type Pwrite = ((u64, u64), u64, std::thread::ThreadId);
+#[cfg(all(test, unix))]
+static PWRITES: std::sync::Mutex<Vec<Pwrite>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(all(test, unix))]
+fn note_pwrite(file: &File, offset: u64) {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata().unwrap();
+    let thread = std::thread::current().id();
+    let note = ((meta.dev(), meta.ino()), offset, thread);
+    PWRITES.lock().unwrap().push(note);
 }
 
 /// Repeat a positioned `write` until all of `buf` is stored. Windows has no
@@ -7702,6 +7720,62 @@ mod network_files {
         let parts = [b"ab".to_vec(), Vec::new(), b"cde".to_vec()];
         forced(FsClass::Tmpfs, None, || store_disjoint_parts(&file, &parts)).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"abcde");
+    }
+
+    /// The OrangeFS client drops a range when the next write is before it.
+    #[cfg(unix)]
+    #[test]
+    fn an_ordered_file_is_written_from_front_to_back() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let frames: Vec<ConFrame> = (0..8).map(|_| frame(200)).collect();
+        let refs: Vec<&ConFrame> = frames.iter().collect();
+        let lengths = packed_frame_lengths(&refs, 4, None, false, false).unwrap();
+        let text = format_group_bytes(&refs, 1, None, false, false).unwrap();
+        let check = |label: &str, want: &[u8], write: &dyn Fn(&File) -> io::Result<()>| {
+            let threads = |class| {
+                let _ = std::fs::remove_file(&path);
+                let file = write_only(&path);
+                let meta = file.metadata().unwrap();
+                let id = (meta.dev(), meta.ino());
+                let take = || -> Vec<_> {
+                    let mut noted = PWRITES.lock().unwrap();
+                    noted.extract_if(.., |note| note.0 == id).collect()
+                };
+                // A removed file of another test may have had this inode.
+                take();
+                forced(class, None, || write(&file)).unwrap();
+                assert!(std::fs::read(&path).unwrap() == want, "{label}");
+                let mine = take();
+                let sorted = mine.is_sorted_by_key(|note| note.1);
+                let threads: std::collections::HashSet<_> =
+                    mine.iter().map(|note| note.2).collect();
+                (sorted, threads.len())
+            };
+            assert!(threads(FsClass::Parallel).1 > 1, "{label}");
+            let (sorted, threads) = threads(FsClass::Ordered);
+            assert!(sorted && threads <= 1, "{label}");
+        };
+        check("groups", &text, &|file| {
+            place_packed(file, &refs, &lengths, 4, None, false, false).map_err(io::Error::other)
+        });
+        let parts: Vec<Vec<u8>> = text.chunks(5000).map(<[u8]>::to_vec).collect();
+        check("parts", &text, &|file| store_disjoint_parts(file, &parts));
+        let slices: Vec<&[u8]> = text.chunks(5000).collect();
+        check("slices", &text, &|file| pwrite_borrowed(file, &slices));
+        // A CON-bin writer splits frames that start with one title.
+        let one = String::from_utf8(text[..lengths[0]].to_vec()).unwrap();
+        let titled = format!("title{one}").repeat(8);
+        let columns = |file: &File, threads| {
+            let mut file = file.try_clone()?;
+            crate::conbin::write_conbin_body(&mut file, &titled, false, 4096, threads)
+                .map(drop)
+                .map_err(io::Error::other)
+        };
+        columns(&write_only(&path), 1).unwrap();
+        let conbin = std::fs::read(&path).unwrap();
+        check("columns", &conbin, &|file| columns(file, 4));
     }
 
     /// A quota error that arrives when the data is stored keeps the

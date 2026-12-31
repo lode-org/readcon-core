@@ -56,7 +56,7 @@ Filesystem class
 
 The on-disk CON text does not change with the filesystem under it.
 The reference reader and writer ask for the filesystem only where the answer
-changes what they do, and put it in one of four classes.
+changes what they do, and put it in one of five classes.
 On Linux and Android ``fstatfs`` names it.
 That is a request to the server of a network filesystem, so the device of the
 last one is remembered and its files are not asked about again.
@@ -68,13 +68,15 @@ last one is remembered and its files are not asked about again.
 
 - tmpfs: as local, with smaller write ranges.
 
-- Parallel: Lustre, GPFS, BeeGFS, PanFS, OrangeFS, CephFS, WekaFS, GFS2,
-  and OCFS2.
+- Parallel: Lustre, GPFS, BeeGFS, PanFS, CephFS, WekaFS, GFS2, and OCFS2.
   Ranked writes are collective MPI-IO.
 
+- Ordered: OrangeFS.
+  One thread of one rank writes a file from front to back.
+
 - Network: every other filesystem.
-  That covers NFS, SMB, AFS, 9p, and FUSE, and also one that the library has
-  no name for.
+  That covers NFS, SMB, AFS, 9p, and FUSE without a block device, and also one
+  that the library has no name for.
   A cluster filesystem such as StorNext or ACFS has a block device that other
   nodes mount too, so a block device does not make a filesystem local.
   A 9p client can report the magic of its server.
@@ -89,10 +91,10 @@ network protocol of an open file, so the class there is local or network.
 Any other system is network.
 ``READCON_RANKED_WRITE`` overrides the ranked store.
 
-On these shared filesystems, parallel and network, a small ranked file goes
-through rank 0.
+On these shared filesystems, parallel, ordered, and network, a small ranked
+file goes through rank 0.
 
-A parallel or network file is never mapped.
+A file on a shared filesystem is never mapped.
 Its server can take a page back or refuse to store one, and a mapped
 access reports that as ``SIGBUS`` where ``read`` and ``write`` return an error.
 A write to a local file that the system refuses to map uses ``write`` too.
@@ -103,6 +105,12 @@ default, ``write``, ``fsync``, and ``close`` can all succeed after a failed writ
 The library cannot see that, and a plain read back can be answered from the
 page cache of the same node.
 Mount it with ``dfuse --disable-wb-cache`` where a lost write must be an error.
+The OrangeFS client of Linux 7.3 loses data without an error when two writes
+that do not touch each other end up in one page that is not written back yet.
+The first one then reads back as zeros.
+Threads and ranks that write one file together do that at the borders of
+their ranges, so a file there is written from front to back.
+``READCON_RANKED_WRITE`` set to ``parallel`` or ``mpiio`` gives that up.
 The file of a writer that stays open between frames is written in place and
 not renamed.
 Such a writer does not sync every frame, so an error that arrives later is

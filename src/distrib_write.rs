@@ -21,9 +21,9 @@
 //!   the scratch instead, which removes the second copy.
 //!   [`crate::writer::commit_shared_store`] publishes the file with one
 //!   rename. No spare is left behind.
-//!   Lustre, GPFS, BeeGFS, PanFS, OrangeFS, CephFS, WekaFS, GFS2, and
-//!   OCFS2 use `MPI_File_write_at_all` into that scratch. NFS, SMB, 9p,
-//!   DAOS, and a generic FUSE mount gather onto rank 0, and so does a
+//!   Lustre, GPFS, BeeGFS, PanFS, CephFS, WekaFS, GFS2, and OCFS2 use
+//!   `MPI_File_write_at_all` into that scratch. NFS, SMB, 9p, OrangeFS,
+//!   DAOS, and FUSE without a block device gather onto rank 0, and so does a
 //!   small file on any filesystem that other nodes share. On those
 //!   filesystems every rank syncs what it wrote before the rename.
 //!   `READCON_RANKED_WRITE`, read on rank 0, names the store:
