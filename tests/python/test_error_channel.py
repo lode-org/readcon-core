@@ -290,7 +290,9 @@ def test_iterators_agree_on_a_short_tail_at_eof(tmp_path):
 
 def test_a_streamed_file_names_the_line_of_an_error(tmp_path):
     path = tmp_path / "bad.con"
-    path.write_text(_good_frame() * 2 + _good_frame().replace("90", "x", 1), encoding="utf-8")
+    path.write_text(
+        _good_frame() * 2 + _good_frame().replace("90", "x", 1), encoding="utf-8"
+    )
 
     def error(**kwargs):
         with pytest.raises(readcon.ConError) as caught:
