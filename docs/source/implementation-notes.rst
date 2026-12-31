@@ -58,6 +58,8 @@ The on-disk CON text does not change with the filesystem under it.
 The reference reader and writer ask for the filesystem only where the answer
 changes what they do, and put it in one of four classes.
 On Linux and Android ``fstatfs`` names it.
+That is a request to the server of a network filesystem, so the device of the
+last one is remembered and its files are not asked about again.
 
 - Local: btrfs, ZFS, bcachefs, overlay, EROFS, ramfs, eCryptfs, and UBIFS,
   and on a block device ext2 to ext4, XFS, F2FS, FAT, exFAT, NTFS, HFS+,

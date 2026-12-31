@@ -3,6 +3,8 @@
 use std::fs::{File, Metadata};
 use std::io;
 use std::path::Path;
+#[cfg(any(all(any(target_os = "linux", target_os = "android"), not(miri)), test))]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(any(feature = "mpi", test))]
 use crate::writer::RankedStore;
@@ -87,29 +89,79 @@ fn nearest_dir(path: &Path) -> io::Result<File> {
     found
 }
 
+/// The device of the last filesystem that was [`FsClass::Network`], or 0.
+///
+/// The client asks its server for every `fstatfs`, but not for the `fstat` of
+/// a file that it has just opened.
+/// The kernel can give the number to another filesystem after an unmount.
+/// That one then counts as remote too, which is slower and safe.
+#[cfg(all(any(target_os = "linux", target_os = "android"), not(miri)))]
+static REMOTE: AtomicU64 = AtomicU64::new(0);
+
+/// [`FsClass::Network`] for the device in `last`, else the answer of `ask`.
+#[cfg(any(all(any(target_os = "linux", target_os = "android"), not(miri)), test))]
+fn ask_once(
+    last: &AtomicU64,
+    device: impl Fn() -> Option<u64>,
+    ask: impl FnOnce() -> FsClass,
+) -> FsClass {
+    let known = last.load(Ordering::Relaxed);
+    if known != 0 && device() == Some(known) {
+        return FsClass::Network;
+    }
+    let class = ask();
+    if class == FsClass::Network
+        && let Some(device) = device()
+    {
+        last.store(device, Ordering::Relaxed);
+    }
+    class
+}
+
+/// Whether `dir` is known to be [`FsClass::Network`] without a question to a
+/// server. A `false` says nothing.
+pub(crate) fn known_remote(dir: &Path) -> bool {
+    #[cfg(test)]
+    if let Some((class, _)) = FORCED.get() {
+        return class == FsClass::Network;
+    }
+    #[cfg(all(any(target_os = "linux", target_os = "android"), not(miri)))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let last = REMOTE.load(Ordering::Relaxed);
+        last != 0 && std::fs::metadata(dir).is_ok_and(|meta| meta.dev() == last)
+    }
+    #[cfg(not(all(any(target_os = "linux", target_os = "android"), not(miri))))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
 /// A failed query is [`FsClass::Network`], which assumes the least.
 #[cfg(all(any(target_os = "linux", target_os = "android"), not(miri)))]
 fn detect(file: &File, meta: Option<&Metadata>) -> FsClass {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
-    let mut stat = unsafe { std::mem::zeroed::<libc::statfs>() };
-    if unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) } != 0 {
-        return FsClass::Network;
-    }
-    let dev = || {
-        let dev = match meta {
-            Some(meta) => meta.dev(),
-            None => file.metadata().ok()?.dev(),
-        };
+    let device = std::cell::LazyCell::new(|| match meta {
+        Some(meta) => Some(meta.dev()),
+        None => file.metadata().ok().map(|meta| meta.dev()),
+    });
+    let ask = || {
+        let mut stat = unsafe { std::mem::zeroed::<libc::statfs>() };
+        if unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) } != 0 {
+            return FsClass::Network;
+        }
         // Android has them signed.
         #[allow(clippy::unnecessary_cast)]
-        Some((libc::major(dev) as u32, libc::minor(dev) as u32))
+        let dev = || device.map(|dev| (libc::major(dev) as u32, libc::minor(dev) as u32));
+        // The word is signed, and 32 bits wide on some targets.
+        let magic = stat.f_type as u32;
+        classify(magic, dev, |minor| {
+            is_9p(file, minor, || std::fs::read("/proc/self/mountinfo"))
+        })
     };
-    // The word is signed, and 32 bits wide on some targets.
-    let magic = stat.f_type as u32;
-    classify(magic, dev, |minor| {
-        is_9p(file, minor, || std::fs::read("/proc/self/mountinfo"))
-    })
+    ask_once(&REMOTE, || *device, ask)
 }
 
 /// Whether `file`, on the anonymous device `minor`, is of a 9p mount in the
@@ -649,6 +701,34 @@ mod tests {
         let (_reader, writer) = io::pipe().unwrap();
         let pipe = File::from(std::os::fd::OwnedFd::from(writer));
         forced(FsClass::Network, None, || settle(&pipe)).unwrap();
+    }
+
+    #[test]
+    fn a_remote_device_is_asked_about_once() {
+        let last = AtomicU64::new(0);
+        let class = |device, answer| {
+            let mut asked = false;
+            let class = ask_once(
+                &last,
+                || device,
+                || {
+                    asked = true;
+                    answer
+                },
+            );
+            (class, asked)
+        };
+        use FsClass::{Local, Network, Parallel};
+        assert_eq!(class(Some(0), Local), (Local, true));
+        assert_eq!(class(Some(7), Network), (Network, true));
+        assert_eq!(class(Some(7), Local), (Network, false));
+        // Only that answer is safe for a device number that is used again.
+        for other in [Local, Parallel] {
+            assert_eq!(class(Some(8), other), (other, true));
+            assert_eq!(class(Some(8), other), (other, true));
+        }
+        assert_eq!(class(None, Network), (Network, true));
+        assert_eq!(class(Some(7), Local), (Network, false));
     }
 
     #[test]

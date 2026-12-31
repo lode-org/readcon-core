@@ -3614,10 +3614,12 @@ impl Drop for Unpublished {
 
 impl Unpublished {
     fn create(dest: &Path) -> io::Result<Self> {
-        if let Some(file) = open_unnamed(&destination_dir(dest)) {
+        let dir = destination_dir(dest);
+        // An SMB server deletes an unnamed file when it is closed, also after
+        // the file was linked and has taken the place of `dest`.
+        let remote = crate::fsclass::known_remote(&dir);
+        if !remote && let Some(file) = open_unnamed(&dir) {
             let class = FsClass::of_file(&file);
-            // An SMB server deletes an unnamed file when it is closed, also
-            // after the file was linked and has taken the place of `dest`.
             if class != FsClass::Network {
                 keep_mode(&file, dest);
                 return Ok(Self {
