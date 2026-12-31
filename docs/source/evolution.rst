@@ -219,8 +219,8 @@ Alternatives considered
 
 3. **readcon-db RCSO**: cooked SoA numerics inside LMDB. Fast screening
    (energy, formula, section presence). Not a round-trippable
-   checkpoint: constraints, ``atom_id``, JSON keys, and generator
-   comments are not the store's job.
+   checkpoint: ``atom_id``, JSON keys, and generator comments are not the
+   store's job.
 
 Decision
 ~~~~~~~~
