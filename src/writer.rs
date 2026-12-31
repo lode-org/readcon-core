@@ -2951,14 +2951,11 @@ fn stream_coord_rows(
             "coordinate block is too large",
         ))
     })?;
-    let mut map = {
-        file.set_len(reserve_end).map_err(WriteError::Io)?;
-        Some(unsafe { memmap2::MmapMut::map_mut(&*file).map_err(WriteError::Io)? })
+    file.set_len(reserve_end).map_err(WriteError::Io)?;
+    let Ok(mut map) = (unsafe { memmap2::MmapMut::map_mut(&*file) }) else {
+        return stream_coord_pipeline(file, atoms, coords, workers, prec, spec_version, want_vel);
     };
-    let dest_base = map
-        .as_mut()
-        .map(|mapping| mapping.as_mut_ptr() as usize + base as usize)
-        .unwrap_or(0);
+    let dest_base = map.as_mut_ptr() as usize + base as usize;
     let lengths: Vec<std::sync::atomic::AtomicU64> = (0..nparts)
         .map(|_| std::sync::atomic::AtomicU64::new(0))
         .collect();
@@ -3779,7 +3776,10 @@ fn reserve_len(file: &File, total: u64) -> io::Result<()> {
 #[cfg(all(not(miri), any(target_os = "linux", target_os = "android")))]
 fn reserve_blocks(file: &File, total: u64) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    let rc = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, total as libc::off_t) };
+    // `off_t` has 32 bits on some systems. `set_len` takes any length.
+    let total =
+        libc::off_t::try_from(total).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let rc = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, total) };
     if rc == 0 {
         Ok(())
     } else {
@@ -5753,6 +5753,22 @@ pub(crate) fn format_group_into(
     Ok(())
 }
 
+/// Map `len` bytes at `offset`. The caller then writes to the file if the
+/// system refuses, as it can for want of address space or of map entries.
+///
+/// # Safety
+/// No other handle shortens the file or stores into these bytes meanwhile.
+pub(crate) unsafe fn map_span(file: &File, offset: u64, len: u64) -> io::Result<memmap2::MmapMut> {
+    let len = usize::try_from(len).map_err(io::Error::other)?;
+    // `memmap2` rounds the offset down to a page of this system.
+    unsafe {
+        memmap2::MmapOptions::new()
+            .offset(offset)
+            .len(len)
+            .map_mut(file)
+    }
+}
+
 /// Text one worker holds before it writes it to a file it may not map.
 const PWRITE_PACKED_BYTES: usize = if cfg!(test) { 16 << 10 } else { 4 << 20 };
 
@@ -5803,9 +5819,9 @@ fn place_packed(
         return Ok(());
     }
     let ranges = pack_frames_by_weight(lengths, workers);
-    let mut prefix = vec![0usize; lengths.len() + 1];
+    let mut prefix = vec![0u64; lengths.len() + 1];
     for (index, len) in lengths.iter().enumerate() {
-        prefix[index + 1] = prefix[index] + len;
+        prefix[index + 1] = prefix[index] + *len as u64;
     }
     let maps = FsClass::of_file(file).maps();
     // One mapping per worker, dropped on that worker. Tearing down a single
@@ -5814,7 +5830,7 @@ fn place_packed(
         let mut guards = Vec::with_capacity(ranges.len());
         for (thread, &(start, end)) in ranges.iter().enumerate() {
             let offset = prefix[start];
-            let span = prefix[end] - prefix[start];
+            let span = prefix[end] - offset;
             let piece = &frames[start..end];
             guards.push(scope.spawn(move || -> Result<(), WriteError> {
                 pin_writer_worker(thread);
@@ -5822,20 +5838,12 @@ fn place_packed(
                 if span == 0 {
                     return Ok(());
                 }
-                if !maps {
-                    let lengths = &lengths[start..end];
-                    let at = offset as u64;
-                    return pwrite_packed(file, piece, lengths, at, precision, canonical, bind);
-                }
                 // SAFETY: the bytes of this group belong to this worker, and
-                // the file is not shortened while the scope runs. `memmap2`
-                // rounds the offset down to a page of this system.
-                let mut map = unsafe {
-                    memmap2::MmapOptions::new()
-                        .offset(offset as u64)
-                        .len(span)
-                        .map_mut(file)
-                        .map_err(WriteError::Io)?
+                // the file is not shortened while the scope runs.
+                let map = maps.then(|| unsafe { map_span(file, offset, span) });
+                let Some(Ok(mut map)) = map else {
+                    let lengths = &lengths[start..end];
+                    return pwrite_packed(file, piece, lengths, offset, precision, canonical, bind);
                 };
                 advise_shared_store(file, &map);
                 // A reused L2 buffer plus a plain or non-temporal copy was
@@ -6258,8 +6266,12 @@ fn store_disjoint_parts(file: &File, parts: &[Vec<u8>]) -> io::Result<()> {
     if total == 0 {
         return Ok(());
     }
-    if file_is_tmpfs(file) {
-        store_mapped_parts(file, parts, &offsets)
+    // SAFETY: the file has `total` bytes and only this call writes them.
+    if file_is_tmpfs(file)
+        && let Ok(map) = unsafe { map_span(file, 0, total) }
+    {
+        store_mapped_parts(map, parts, &offsets);
+        Ok(())
     } else {
         std::thread::scope(|scope| {
             let mut guards = Vec::new();
@@ -6276,17 +6288,7 @@ fn store_disjoint_parts(file: &File, parts: &[Vec<u8>]) -> io::Result<()> {
     }
 }
 
-fn store_mapped_parts(file: &File, parts: &[Vec<u8>], offsets: &[u64]) -> io::Result<()> {
-    let total = offsets
-        .last()
-        .copied()
-        .unwrap_or(0)
-        .saturating_add(parts.last().map(|part| part.len() as u64).unwrap_or(0));
-    let mut map = unsafe {
-        memmap2::MmapOptions::new()
-            .len(total as usize)
-            .map_mut(file)?
-    };
+fn store_mapped_parts(mut map: memmap2::MmapMut, parts: &[Vec<u8>], offsets: &[u64]) {
     let base = map.as_mut_ptr() as usize;
     std::thread::scope(|scope| {
         for (part, at) in parts.iter().zip(offsets) {
@@ -6305,7 +6307,6 @@ fn store_mapped_parts(file: &File, parts: &[Vec<u8>], offsets: &[u64]) -> io::Re
             });
         }
     });
-    Ok(())
 }
 
 fn write_group<W: Write>(
@@ -7483,7 +7484,8 @@ mod publish_tests {
     }
 }
 
-/// Every write path with a filesystem that must not be mapped.
+/// Every write path with a filesystem that must not be mapped, or a map
+/// that the system refuses.
 #[cfg(test)]
 mod network_files {
     #[cfg(unix)]
@@ -7520,10 +7522,14 @@ mod network_files {
         let lengths: Vec<usize> = texts.iter().map(Vec::len).collect();
         assert!(lengths[..3].iter().sum::<usize>() < PWRITE_PACKED_BYTES);
         assert!(lengths[3] > PWRITE_PACKED_BYTES);
-        for workers in [1, 3] {
+        for (class, workers) in [
+            (FsClass::Network, 1),
+            (FsClass::Network, 3),
+            (FsClass::Local, 3),
+        ] {
             let path = dir.path().join("packed.con");
             let file = write_only(&path);
-            forced(FsClass::Network, None, || {
+            forced(class, None, || {
                 place_packed(&file, &refs, &lengths, workers, None, false, false).unwrap();
             });
             assert!(std::fs::read(&path).unwrap() == texts.concat(), "{workers}");
@@ -7547,13 +7553,19 @@ mod network_files {
         for n in [1, 2, 3, 4097] {
             let frame = frame(n);
             let serial = write_frames_to_vec(std::slice::from_ref(&frame)).unwrap();
-            for workers in [1, 2, 8] {
+            for (class, workers) in [
+                (FsClass::Network, 1),
+                (FsClass::Network, 2),
+                (FsClass::Network, 8),
+                (FsClass::Local, 2),
+                (FsClass::Local, 8),
+            ] {
                 let path = dir.path().join("rows.con");
                 let mut writer = ConFrameWriter::new(Vec::<u8>::new())
                     .parallel_atoms(workers)
                     .map_rows(true)
                     .mapped_file(write_only(&path));
-                forced(FsClass::Network, None, || {
+                forced(class, None, || {
                     writer.write_frame(&frame).unwrap();
                 });
                 drop(writer);
@@ -7561,6 +7573,16 @@ mod network_files {
                 assert!(got == serial, "n={n} workers={workers}");
             }
         }
+    }
+
+    #[test]
+    fn parts_are_stored_without_a_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("parts");
+        let file = write_only(&path);
+        let parts = [b"ab".to_vec(), Vec::new(), b"cde".to_vec()];
+        forced(FsClass::Tmpfs, None, || store_disjoint_parts(&file, &parts)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"abcde");
     }
 
     /// A quota error that arrives when the data is stored keeps the

@@ -373,37 +373,25 @@ fn write_spelled(
     let (mut held, tmp) = stage_store(comm, path, total, false)?;
     trace(comm, "stage", staging);
     let formatting = std::time::Instant::now();
-    let mapped = (|| -> Result<Option<memmap2::MmapMut>, BoxErr> {
-        if local == 0 {
-            return Ok(None);
-        }
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&tmp)
-            .map_err(|err| err.to_string())?;
-        // SAFETY: the span stays inside the file rank 0 allocated.
-        let mut map = unsafe {
-            memmap2::MmapOptions::new()
-                .offset(offset)
-                .len(local)
-                .map_mut(&file)
-                .map_err(|err| err.to_string())?
-        };
-        crate::writer::advise_shared_store(&file, &map);
-        crate::writer::format_group_into(frames, &mut map, None, false, true)
-            .map_err(|err| err.to_string())?;
-        Ok(Some(map))
-    })();
+    let spelled = if local == 0 {
+        Ok(Spelled::Text(Vec::new()))
+    } else {
+        open_store(&tmp)
+            .map_err(BoxErr::from)
+            .and_then(|file| spell_frames(&file, frames, offset, local))
+    };
     trace(comm, "format-into-map", formatting);
-    let map = match collective(comm, mapped, "spell") {
-        Ok(map) => map,
+    let spelled = match collective(comm, spelled, "spell") {
+        Ok(spelled) => spelled,
         Err(err) => {
             drop(held);
             return Err(err);
         }
     };
-    let bytes: &[u8] = map.as_deref().unwrap_or(&[]);
+    let bytes = match &spelled {
+        Spelled::Map(map) => &map[..],
+        Spelled::Text(text) => &text[..],
+    };
     let indexing = std::time::Instant::now();
     let ready = local_ready(offset, bytes, total);
     trace(comm, "hash", indexing);
@@ -427,6 +415,36 @@ fn write_spelled(
     )?;
     trace(comm, "index", sidecar);
     Ok(total)
+}
+
+/// The bytes of this rank, in the file or beside it.
+enum Spelled {
+    Map(memmap2::MmapMut),
+    Text(Vec<u8>),
+}
+
+/// Store the `len` bytes that `frames` price to at `offset`.
+fn spell_frames(
+    file: &std::fs::File,
+    frames: &[&ConFrame],
+    offset: u64,
+    len: usize,
+) -> Result<Spelled, BoxErr> {
+    let spell = |out: &mut [u8]| {
+        crate::writer::format_group_into(frames, out, None, false, true)
+            .map_err(|err| BoxErr::from(err.to_string()))
+    };
+    // SAFETY: the span stays inside the file rank 0 allocated, and no other
+    // rank writes there.
+    if let Ok(mut map) = unsafe { crate::writer::map_span(file, offset, len as u64) } {
+        crate::writer::advise_shared_store(file, &map);
+        spell(&mut map)?;
+        return Ok(Spelled::Map(map));
+    }
+    let mut text = vec![0; len];
+    spell(&mut text)?;
+    file.write_all_at(&text, offset)?;
+    Ok(Spelled::Text(text))
 }
 
 /// Rank 0 makes the unpublished file of `total` bytes, either a fresh one
@@ -492,13 +510,13 @@ fn prepare_ranked_file(path: &Path, total: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Copy `body` into the file at `offset` through a shared mapping.
+/// Copy `body` into the file at `offset`, through a shared mapping if the
+/// system grants one.
 fn copy_mapped(file: &std::fs::File, body: &[u8], offset: u64) -> std::io::Result<()> {
-    let mut map = unsafe {
-        memmap2::MmapOptions::new()
-            .offset(offset)
-            .len(body.len())
-            .map_mut(file)?
+    // SAFETY: rank 0 allocated these bytes for this rank alone.
+    let map = unsafe { crate::writer::map_span(file, offset, body.len() as u64) };
+    let Ok(mut map) = map else {
+        return file.write_all_at(body, offset);
     };
     crate::writer::advise_shared_store(file, &map);
     map.copy_from_slice(body);
@@ -1236,6 +1254,27 @@ mod ranked_sink_tests {
         assert_eq!(&got[..4], b"abcd");
         assert_eq!(&got[8..12], b"WXYZ");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A handle without read access cannot be mapped for writing.
+    #[test]
+    fn a_refused_map_is_written_instead() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let mut builder = crate::types::ConFrameBuilder::new([10.0; 3], [90.0; 3]);
+        builder.add_atom("Cu", 0.1, 0.2, 0.3, [false; 3], 0, 63.546);
+        let frame = builder.build().unwrap();
+        let (text, _) = super::format_frames(&[&frame], None).unwrap();
+
+        let file = std::fs::File::create(&path).unwrap();
+        copy_mapped(&file, b"head", 0).unwrap();
+        let spelled = super::spell_frames(&file, &[&frame], 4, text.len()).unwrap();
+        assert!(matches!(spelled, super::Spelled::Text(bytes) if bytes == text));
+        assert_eq!(std::fs::read(&path).unwrap(), [b"head", &text[..]].concat());
+
+        let file = super::open_store(&path).unwrap();
+        let spelled = super::spell_frames(&file, &[&frame], 0, text.len()).unwrap();
+        assert!(matches!(spelled, super::Spelled::Map(bytes) if bytes[..] == text));
     }
 
     /// Resident pages of `path`. `mincore` does not fault.

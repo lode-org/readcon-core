@@ -93,6 +93,7 @@ through rank 0.
 A parallel or network file is never mapped.
 Its server can take a page back or refuse to store one, and a mapped
 access reports that as ``SIGBUS`` where ``read`` and ``write`` return an error.
+A write to a local file that the system refuses to map uses ``write`` too.
 Such a client can also report a full quota after ``write`` returned, so the
 data is synced before the rename that publishes it.
 The file of a writer that stays open between frames is written in place and

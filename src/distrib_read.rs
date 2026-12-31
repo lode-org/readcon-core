@@ -514,7 +514,8 @@ fn parse_ranked(
 /// `[len, 0, offsets.., ino]` for any other file, and nothing when `path` no
 /// longer names `file`.
 fn shared_layout(path: &Path, file: &File, len: u64) -> Result<Vec<u64>, String> {
-    let mut layout = match tiled_span(file, len as usize) {
+    let size = usize::try_from(len).map_err(|_| "the file is too large for this system")?;
+    let mut layout = match tiled_span(file, size) {
         Some((span, n)) => vec![len, span as u64, n as u64],
         None => {
             // The index is of the file that `path` names now.
