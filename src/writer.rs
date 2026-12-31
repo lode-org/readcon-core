@@ -4151,14 +4151,16 @@ fn finish_unpublished(
 }
 
 /// Replace `dest` with the bytes `write` stores, or leave `dest` untouched.
-pub(crate) fn publish_new<E>(
+/// Returns what `write` returns.
+pub(crate) fn publish_new<T, E>(
     dest: &Path,
     map_io: impl Fn(io::Error) -> E,
-    write: impl FnOnce(&mut File) -> Result<(), E>,
-) -> Result<(), E> {
+    write: impl FnOnce(&mut File) -> Result<T, E>,
+) -> Result<T, E> {
     let mut staged = Unpublished::create(dest).map_err(&map_io)?;
-    write(&mut staged.file)?;
-    staged.commit(dest).map_err(map_io)
+    let done = write(&mut staged.file)?;
+    staged.commit(dest).map_err(map_io)?;
+    Ok(done)
 }
 
 /// [`publish_new`] for a file that was always written in place.

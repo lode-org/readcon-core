@@ -2482,8 +2482,7 @@ pub fn write_from_con_with_threads(
         out_path,
         |err| ParseError::ValidationError(err.to_string()),
         |file| write_conbin_body(file, &text, binary32, page, threads),
-    )?;
-    read_header(out_path)
+    )
 }
 
 struct FrameColumns {
@@ -2710,7 +2709,7 @@ fn write_parts_at(
     parts: &[(u64, FrameColumns)],
     binary32: bool,
     page: usize,
-) -> Result<(), ParseError> {
+) -> Result<ConBinHeader, ParseError> {
     let n_atoms = parts[0].1.n_atoms;
     let mut n_frames = 0u64;
     let mut any_force = false;
@@ -2809,7 +2808,8 @@ fn write_parts_at(
         atom_ids: true,
     };
     let page_bytes = header_page_bytes(&header, page);
-    write_at(file, &page_bytes, 0)
+    write_at(file, &page_bytes, 0)?;
+    Ok(header)
 }
 
 fn write_conbin_body(
@@ -2818,7 +2818,7 @@ fn write_conbin_body(
     binary32: bool,
     page: usize,
     threads: usize,
-) -> Result<(), ParseError> {
+) -> Result<ConBinHeader, ParseError> {
     if threads > 1
         && let Some(parts) = equal_parts(text, threads)?
     {
@@ -2837,7 +2837,8 @@ fn write_conbin_body(
         cell: true,
         atom_ids: true,
     };
-    emit_built(file, &header, page, binary32, &built)
+    emit_built(file, &header, page, binary32, &built)?;
+    Ok(header)
 }
 
 /// A cell that is finite in binary64 can still be infinite in binary32. The
@@ -3180,6 +3181,27 @@ mod tests {
             mapped.positions_f64().unwrap(),
             &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
         );
+    }
+
+    /// Another writer may replace the file before this one returns.
+    #[test]
+    fn a_writer_returns_the_header_it_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.conbin");
+        let frame = include_str!("../resources/test/tiny_cuh2.con");
+        std::thread::scope(|scope| {
+            for frames in 1..=4 {
+                let con = dir.path().join(format!("{frames}.con"));
+                std::fs::write(&con, frame.repeat(frames as usize)).unwrap();
+                let out = &out;
+                scope.spawn(move || {
+                    for _ in 0..200 {
+                        let header = write_from_con_with_threads(&con, out, false, 1).unwrap();
+                        assert_eq!(header.n_frames, frames);
+                    }
+                });
+            }
+        });
     }
 
     #[test]
