@@ -188,8 +188,10 @@ fn detect(file: &File, _: Option<&Metadata>) -> FsClass {
     }
     const FILE_REMOTE_PROTOCOL_INFO: i32 = 13;
     const ERROR_INVALID_PARAMETER: i32 = 87;
-    // The first version is 116 bytes, and the call wants 8-byte alignment.
+    // The structure is 116 bytes, and the call wants 8-byte alignment. It
+    // starts with its version and its size, 16 bits each.
     let mut info = [0u64; 15];
+    info[0] = 116 << 16 | 2;
     let (ptr, size) = (info.as_mut_ptr().cast(), size_of_val(&info) as u32);
     let handle = file.as_raw_handle();
     let remote =
