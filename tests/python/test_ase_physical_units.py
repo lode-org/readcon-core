@@ -1,5 +1,7 @@
 """CON frames expose ASE geometry and cached results in ASE units."""
 
+import warnings
+
 import numpy as np
 import pytest
 from ase import Atoms, units
@@ -100,4 +102,38 @@ def test_to_ase_rejects_dimensionally_invalid_length():
         metadata={"units": {"length": "eV", "energy": "eV"}},
     )
     with pytest.raises(ValueError, match="incompatible units"):
+        frame.to_ase()
+
+
+NATURAL_FRAME = """natural unit
+{"con_spec_version":3,"con_spec_minor":1,"sections":["velocities"],"units":{"length":"angstrom","energy":"eV","time":"LABEL"}}
+10 10 10
+90 90 90
+
+0 0
+1
+1
+1.008
+H
+Coordinates of Component 1
+1 2 3 0 0
+
+H
+Velocities of Component 1
+0.5 0 0 0 0
+"""
+
+
+@pytest.mark.parametrize("label", ["(Da*Å^2/eV)^0.5", "( u * angstrom^2 / ev ) ^ 0.5"])
+def test_to_ase_does_not_warn_on_an_alias_of_the_natural_time_unit(label):
+    frame = readcon.read_con_string(NATURAL_FRAME.replace("LABEL", label))[0]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        atoms = frame.to_ase()
+    np.testing.assert_array_equal(atoms.get_velocities(), [[0.5, 0, 0]])
+
+
+def test_to_ase_warns_on_another_time_label_below_major_4():
+    frame = readcon.read_con_string(NATURAL_FRAME.replace("LABEL", "fs"))[0]
+    with pytest.warns(UserWarning, match="units.time fs is not applied"):
         frame.to_ase()

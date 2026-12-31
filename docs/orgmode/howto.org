@@ -459,6 +459,11 @@ minor 1, =units.time= is authoritative (CON-units.10), so the writer
 replaces =fs= with that natural-unit spelling. The numbers stay as
 they were. From minor 1, =units.time= is the velocity time unit.
 
+The mass, the length, and the energy in the natural unit may have any
+accepted alias, as in =(Da*A^2/ev)^0.5=. The writer stores one spelling:
+=(u*Å^2/eV)^0.5= on major 4, and =(amu*angstrom^2/eV)^0.5= on major 3 and
+earlier (CON-units.5).
+
 #+begin_src rust
 use readcon_core::units::unit_conversion_factor;
 let meters = unit_conversion_factor("angstrom", "m").unwrap();

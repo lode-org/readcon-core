@@ -552,7 +552,8 @@ A ranked write (=rkr_mpi_write_block=) stores a fresh file. The default
 store is Parallel: one pwrite per rank at the precomputed offsets.
 ext2, ext3, ext4, XFS, and btrfs use that store. Lustre, GPFS, BeeGFS,
 and other parallel filesystems use collective MPI-IO. NFS, SMB, and
-other network filesystems gather onto rank 0. =READCON_RANKED_WRITE= selects
+other network filesystems gather onto rank 0, and so does a small file on
+any filesystem that other nodes share. =READCON_RANKED_WRITE= selects
 =sequential=, =parallel=, or =mpiio=. Rank 0 reads it and broadcasts
 the choice. Leave it unset.
 =READCON_WRITE_TRACE=, when set, prints timing lines from the compressed

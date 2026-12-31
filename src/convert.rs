@@ -12,7 +12,7 @@ use crate::chemfiles_import::{self, ChemfilesImportError};
 use crate::compression;
 use crate::iterators::ConFrameIterator;
 use crate::types::ConFrame;
-use crate::writer::ConFrameWriter;
+use crate::writer::{ConFrameWriter, WriteError};
 
 /// Outcome of a successful convert.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,10 +155,15 @@ pub fn convert_path_to_con(input: &Path, output: &Path) -> Result<ConvertReport,
     let (frames, native_con) = read_frames_for_convert(input)?;
     let n_frames = frames.len();
     let n_atoms_last = frames.last().map(|f| f.atom_data.len()).unwrap_or(0);
-    let mut writer = ConFrameWriter::from_path(output)?;
-    writer
-        .extend(frames.iter())
-        .map_err(|e| ConvertError::Io(io::Error::other(e.to_string())))?;
+    crate::writer::publish_or_truncate(output, WriteError::Io, |file| {
+        let mut writer = ConFrameWriter::new(file);
+        writer.extend(frames.iter())?;
+        writer.flush().map_err(WriteError::Io)
+    })
+    .map_err(|err| match err {
+        WriteError::Io(err) => ConvertError::Io(err),
+        err => ConvertError::Io(io::Error::other(err.to_string())),
+    })?;
     Ok(ConvertReport {
         n_frames,
         n_atoms_last,

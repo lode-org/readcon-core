@@ -177,6 +177,18 @@ impl<'a> MemchrLines<'a> {
         }
     }
 
+    /// Count from `line`, the number of lines before this buffer.
+    pub(crate) fn resume_at_line(&mut self, line: u32) {
+        self.line_no = line;
+    }
+
+    /// Byte where the next line starts, and the number of lines before it.
+    pub(crate) fn next_line_start(&mut self) -> (usize, u32) {
+        self.clear_peek();
+        // A line rejected as UTF-8 is counted, and the cursor stays on it.
+        (self.pos, self.line_no - u32::from(self.utf8_bad))
+    }
+
     /// One line from the precomputed newline index.
     ///
     /// The cursor must sit on a line start (or at the end). The bytes of
@@ -751,6 +763,12 @@ impl<'a> ConFrameIterator<'a> {
         }
         let line = self.lines.line_no();
         if line == 0 { 1 } else { line }
+    }
+
+    /// `error`, which this cursor has just returned, with its line and frame.
+    pub(crate) fn located(&self, error: error::ParseError) -> error::LocatedParseError {
+        let line = self.error_line(&error);
+        error::LocatedParseError::new(error, line, self.frame_index)
     }
 
     fn note_skipped_frame(&mut self) -> Option<Result<(), error::ParseError>> {
@@ -1817,10 +1835,11 @@ fn public_load_error(err: LoadError) -> Box<dyn std::error::Error> {
 /// A regular file is opened again for that inflate. A plain file and a pipe
 /// are not: the magic bytes stay on the handle that read them.
 fn stream_frames(path: &Path) -> Result<Vec<types::ConFrame>, LoadError> {
-    crate::fsclass::retry_stale(
-        |err| matches!(err, LoadError::Io(err) if crate::fsclass::is_stale(err)),
-        || stream_frames_once(path),
-    )
+    crate::fsclass::retry_stale(load_is_stale, || stream_frames_once(path))
+}
+
+fn load_is_stale(err: &LoadError) -> bool {
+    matches!(err, LoadError::Io(err) if crate::fsclass::is_stale(err))
 }
 
 fn stream_frames_once(path: &Path) -> Result<Vec<types::ConFrame>, LoadError> {
@@ -1879,7 +1898,7 @@ fn stream_frames_once(path: &Path) -> Result<Vec<types::ConFrame>, LoadError> {
 ///
 /// The window is 128 MiB. A pipe stays on the handle that took the probe,
 /// including a pipe that reports a length.
-const PLAIN_FILE_REOPEN_MAX: u64 = 128 * 1024 * 1024;
+pub(crate) const PLAIN_FILE_REOPEN_MAX: u64 = 128 * 1024 * 1024;
 
 #[inline(always)]
 fn reopen_plain_file(file_len: u64, pipe: bool) -> bool {
@@ -6165,27 +6184,31 @@ fn parse_bytes_timed(bytes: &[u8], num_threads: Option<usize>) -> TimedParse {
 /// rejects is not reported as that many frames. A rejected frame is
 /// [`LoadError::Parse`] with that frame's file line and 0-based index,
 /// including when the failure is after the first frame.
+///
+/// A long file that is not mapped is parsed as it is read.
 pub fn count_frames(path: &Path) -> Result<usize, LoadError> {
-    // The same parse as a full read. A header walk accepts files whose rows
-    // the reader rejects, so the count and the read would disagree.
-    let source = crate::compression::read_bytes_owned(path).map_err(load_error_from_box)?;
-    let mut n = 0usize;
-    let mut iter = ConFrameIterator::from_bytes(source.as_slice());
-    loop {
-        match iter.next() {
-            Some(Ok(_)) => n += 1,
-            Some(Err(e)) => {
-                let line = iter.error_line(&e);
-                return Err(LoadError::Parse(error::LocatedParseError::new(
-                    e,
-                    line,
-                    iter.frame_index(),
-                )));
+    crate::fsclass::retry_stale(load_is_stale, || {
+        // The same parse as a full read. A header walk accepts files whose rows
+        // the reader rejects, so the count and the read would disagree.
+        let mut n = 0usize;
+        match crate::compression::open_text(path).map_err(load_error_from_box)? {
+            Ok(text) => {
+                let mut reader = crate::stream::ConFrameReader::new(text);
+                while let Some(frame) = reader.next() {
+                    frame.map_err(|err| reader.located(err))?;
+                    n += 1;
+                }
             }
-            None => break,
+            Err(source) => {
+                let mut iter = ConFrameIterator::from_bytes(source.as_slice());
+                while let Some(frame) = iter.next() {
+                    frame.map_err(|err| LoadError::Parse(iter.located(err)))?;
+                    n += 1;
+                }
+            }
         }
-    }
-    Ok(n)
+        Ok(n)
+    })
 }
 
 /// The frame `parse` finds in the lines at the start of a file, unless the
@@ -7274,7 +7297,7 @@ fn read_compressed_phased(
     num_threads: Option<usize>,
 ) -> Result<PhasedFrames, Box<dyn std::error::Error>> {
     let t_open = std::time::Instant::now();
-    let file = std::fs::read(path)?;
+    let file = crate::fsclass::read_file(path)?;
     let open_s = t_open.elapsed().as_secs_f64();
     compressed_bytes_phased(&file, open_s, num_threads)
 }
@@ -11006,7 +11029,7 @@ mod one_frame_of_a_long_file {
             include_bytes!("../resources/test/tiny_cuh2.convel"),
             include_bytes!("../resources/test/tiny_cuh2_vel_forces.con"),
             b"u\n{\"con_spec_version\":2,\"sections\":[\"velocities\"]}\n9 9 9\n90 90 90\n\n\n1\n1\n1.0\n\
-              H\nC\n0 0 0 0 0\n\nH\nV\n1 2 3 0 0\n",
+              H\nCoordinates of Component 1\n0 0 0 0 0\n\nH\nVelocities of Component 1\n1 2 3 0 0\n",
             b"u\n{\"con_spec_version\":2}\n9 9 9\n90 90 90\n\n\n0\n\n\n",
         ]
         .into_iter()
@@ -11067,6 +11090,103 @@ mod one_frame_of_a_long_file {
                 }
             }
             check(&text);
+        }
+    }
+
+    /// The frames of `bytes` before the first error, and that error.
+    fn frames_and_error(bytes: &[u8]) -> (Vec<types::ConFrame>, Option<String>) {
+        let mut iter = ConFrameIterator::from_bytes(bytes);
+        let mut frames = Vec::new();
+        while let Some(frame) = iter.next() {
+            match frame {
+                Ok(frame) => frames.push(frame),
+                Err(err) => {
+                    let err = LoadError::Parse(iter.located(err));
+                    return (frames, Some(format!("{err:?}")));
+                }
+            }
+        }
+        (frames, None)
+    }
+
+    /// Frames, and the class, message, line and index of the first error, do
+    /// not depend on where a read ends.
+    #[test]
+    fn a_text_parsed_as_it_is_read_is_the_one_of_the_whole_file() {
+        use crate::fsclass::{FsClass, forced};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frames.con");
+        let check = |bytes: &[u8]| {
+            let whole = frames_and_error(bytes);
+            for size in [29, 200] {
+                let mut reader = crate::stream::ConFrameReader::with_read_size(bytes, size);
+                let mut read = (Vec::new(), None);
+                while let Some(frame) = reader.next() {
+                    match frame {
+                        Ok(frame) => read.0.push(frame),
+                        Err(err) => read.1 = Some(format!("{:?}", reader.located(err))),
+                    }
+                }
+                assert!(
+                    read == whole,
+                    "{size} {} {:?} {:?}",
+                    bytes.escape_ascii(),
+                    read.1,
+                    whole.1
+                );
+            }
+            std::fs::write(&path, bytes).unwrap();
+            for class in [FsClass::Local, FsClass::Network] {
+                let count = forced(class, None, || count_frames(&path));
+                match whole.1.as_ref() {
+                    Some(err) => assert_eq!(&format!("{:?}", count.unwrap_err()), err),
+                    None => assert_eq!(count.unwrap(), whole.0.len()),
+                }
+            }
+        };
+        let persistent = |id: usize| {
+            format!(
+                "u\n{{\"con_spec_version\":2,\"ids_persistent\":true}}\n9 9 9\n90 90 90\n\n\n\
+                 1\n1\n1.0\nH\nCoordinates of Component 1\n0 0 0 0 {id}\n"
+            )
+        };
+        let moved = [1, 1, 2, 1].map(persistent).concat().into_bytes();
+        let (_, err) = frames_and_error(&moved);
+        assert!(err.as_ref().unwrap().contains("frame_index: 2"), "{err:?}");
+        for text in texts().chain([moved]) {
+            for at in (0..text.len()).step_by(text.len() / 17 + 1) {
+                check(&text[..at]);
+                for byte in [b'x', b'\n', b' ', 0xff] {
+                    let mut bad = text.clone();
+                    bad[at] = byte;
+                    check(&bad);
+                }
+            }
+            check(&text);
+        }
+    }
+
+    /// The new file has other frames than the old one, so a walk that went on
+    /// in it would give neither count.
+    #[test]
+    fn a_count_starts_again_when_the_file_is_replaced() {
+        use crate::fsclass::{FsClass, faulty, forced, replaced};
+        use std::io::ErrorKind::{StaleNetworkFileHandle, TimedOut};
+        let frame = include_bytes!("../resources/test/tiny_cuh2.con");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frames.con");
+        let count = |reads, kind| {
+            std::fs::write(&path, frame.repeat((3 << 20) / frame.len())).unwrap();
+            let fault = replaced(&path, &frame.repeat(5), reads, kind);
+            forced(FsClass::Network, None, || {
+                faulty(fault, || count_frames(&path))
+            })
+        };
+        // The probe, its bytes again, and the first two windows.
+        for reads in 0..4 {
+            assert_eq!(count(reads, StaleNetworkFileHandle).unwrap(), 5);
+            let err = count(reads, TimedOut).unwrap_err();
+            assert!(matches!(err, LoadError::Io(err) if err.kind() == TimedOut));
         }
     }
 

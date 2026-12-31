@@ -21,9 +21,9 @@
 //!   the scratch instead, which removes the second copy.
 //!   [`crate::writer::commit_shared_store`] publishes the file with one
 //!   rename. No spare is left behind.
-//!   Lustre, GPFS, BeeGFS, PanFS, OrangeFS, CephFS, WekaFS, GFS2, and
-//!   OCFS2 use `MPI_File_write_at_all` into that scratch. NFS, SMB, 9p,
-//!   DAOS, and a generic FUSE mount gather onto rank 0, and so does a
+//!   Lustre, GPFS, BeeGFS, PanFS, CephFS, WekaFS, GFS2, and OCFS2 use
+//!   `MPI_File_write_at_all` into that scratch. NFS, SMB, 9p, OrangeFS,
+//!   DAOS, and FUSE without a block device gather onto rank 0, and so does a
 //!   small file on any filesystem that other nodes share. On those
 //!   filesystems every rank syncs what it wrote before the rename.
 //!   `READCON_RANKED_WRITE`, read on rank 0, names the store:
@@ -268,10 +268,14 @@ fn write_store(
     let (held, tmp) = stage_store(comm, path, total, rewrite)?;
     let wrote = match plan.store_for(total, comm.size()) {
         RankedStore::Parallel => store_slice(&tmp, bytes, offset, plan).map_err(BoxErr::from),
-        RankedStore::Sequential => write_ranked_sequential(comm, &tmp, bytes, plan),
+        RankedStore::Sequential => write_ranked_sequential(comm, &tmp, held.as_ref(), bytes, plan),
         RankedStore::MpiIo => write_mpiio(comm, &tmp, bytes, offset, total, plan.piece),
     };
-    collective(comm, wrote, "write")?;
+    let wrote = collective(comm, wrote, "write");
+    if wrote.is_err() && held.is_none() && comm.rank() == 0 && !keep_spare {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    wrote?;
     let published = match held {
         Some(store) => crate::writer::commit_shared_store(store, path),
         None if comm.rank() == 0 => crate::writer::publish_rewrite(&tmp, path, keep_spare),
@@ -306,9 +310,13 @@ fn open_store(tmp: &Path) -> std::io::Result<std::fs::File> {
 /// A slice travels in pieces of `plan.piece` bytes, and a shorter piece ends
 /// it. The other ranks block until rank 0 has received their pieces, so
 /// rank 0 receives all of them even after a write has failed.
+///
+/// Rank 0 writes to the file it `held`, and the commit of that one syncs it.
+/// Another handle would be one more open, close, and sync at a server.
 fn write_ranked_sequential(
     comm: &Comm,
     tmp: &Path,
+    held: Option<&SharedStore>,
     bytes: &[u8],
     plan: RankedPlan,
 ) -> Result<(), BoxErr> {
@@ -322,7 +330,8 @@ fn write_ranked_sequential(
         return Ok(());
     }
     let mut at = bytes.len() as u64;
-    let mut stored = open_store(tmp).and_then(|file| {
+    let file = held.map_or_else(|| open_store(tmp), |store| store.file().try_clone());
+    let mut stored = file.and_then(|file| {
         file.write_all_at(bytes, 0)?;
         Ok(file)
     });
@@ -340,7 +349,7 @@ fn write_ranked_sequential(
         }
     }
     let file = stored?;
-    if plan.shared {
+    if plan.shared && held.is_none() {
         file.sync_data()?;
     }
     Ok(())
@@ -373,37 +382,25 @@ fn write_spelled(
     let (mut held, tmp) = stage_store(comm, path, total, false)?;
     trace(comm, "stage", staging);
     let formatting = std::time::Instant::now();
-    let mapped = (|| -> Result<Option<memmap2::MmapMut>, BoxErr> {
-        if local == 0 {
-            return Ok(None);
-        }
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&tmp)
-            .map_err(|err| err.to_string())?;
-        // SAFETY: the span stays inside the file rank 0 allocated.
-        let mut map = unsafe {
-            memmap2::MmapOptions::new()
-                .offset(offset)
-                .len(local)
-                .map_mut(&file)
-                .map_err(|err| err.to_string())?
-        };
-        crate::writer::advise_shared_store(&file, &map);
-        crate::writer::format_group_into(frames, &mut map, None, false, true)
-            .map_err(|err| err.to_string())?;
-        Ok(Some(map))
-    })();
+    let spelled = if local == 0 {
+        Ok(Spelled::Text(Vec::new()))
+    } else {
+        open_store(&tmp)
+            .map_err(BoxErr::from)
+            .and_then(|file| spell_frames(&file, frames, offset, local))
+    };
     trace(comm, "format-into-map", formatting);
-    let map = match collective(comm, mapped, "spell") {
-        Ok(map) => map,
+    let spelled = match collective(comm, spelled, "spell") {
+        Ok(spelled) => spelled,
         Err(err) => {
             drop(held);
             return Err(err);
         }
     };
-    let bytes: &[u8] = map.as_deref().unwrap_or(&[]);
+    let bytes = match &spelled {
+        Spelled::Map(map) => &map[..],
+        Spelled::Text(text) => &text[..],
+    };
     let indexing = std::time::Instant::now();
     let ready = local_ready(offset, bytes, total);
     trace(comm, "hash", indexing);
@@ -427,6 +424,36 @@ fn write_spelled(
     )?;
     trace(comm, "index", sidecar);
     Ok(total)
+}
+
+/// The bytes of this rank, in the file or beside it.
+enum Spelled {
+    Map(memmap2::MmapMut),
+    Text(Vec<u8>),
+}
+
+/// Store the `len` bytes that `frames` price to at `offset`.
+fn spell_frames(
+    file: &std::fs::File,
+    frames: &[&ConFrame],
+    offset: u64,
+    len: usize,
+) -> Result<Spelled, BoxErr> {
+    let spell = |out: &mut [u8]| {
+        crate::writer::format_group_into(frames, out, None, false, true)
+            .map_err(|err| BoxErr::from(err.to_string()))
+    };
+    // SAFETY: the span stays inside the file rank 0 allocated, and no other
+    // rank writes there.
+    if let Ok(mut map) = unsafe { crate::writer::map_span(file, offset, len as u64) } {
+        crate::writer::advise_shared_store(file, &map);
+        spell(&mut map)?;
+        return Ok(Spelled::Map(map));
+    }
+    let mut text = vec![0; len];
+    spell(&mut text)?;
+    file.write_all_at(&text, offset)?;
+    Ok(Spelled::Text(text))
 }
 
 /// Rank 0 makes the unpublished file of `total` bytes, either a fresh one
@@ -492,13 +519,13 @@ fn prepare_ranked_file(path: &Path, total: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Copy `body` into the file at `offset` through a shared mapping.
+/// Copy `body` into the file at `offset`, through a shared mapping if the
+/// system grants one.
 fn copy_mapped(file: &std::fs::File, body: &[u8], offset: u64) -> std::io::Result<()> {
-    let mut map = unsafe {
-        memmap2::MmapOptions::new()
-            .offset(offset)
-            .len(body.len())
-            .map_mut(file)?
+    // SAFETY: rank 0 allocated these bytes for this rank alone.
+    let map = unsafe { crate::writer::map_span(file, offset, body.len() as u64) };
+    let Ok(mut map) = map else {
+        return file.write_all_at(body, offset);
     };
     crate::writer::advise_shared_store(file, &map);
     map.copy_from_slice(body);
@@ -1238,6 +1265,27 @@ mod ranked_sink_tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// A handle without read access cannot be mapped for writing.
+    #[test]
+    fn a_refused_map_is_written_instead() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let mut builder = crate::types::ConFrameBuilder::new([10.0; 3], [90.0; 3]);
+        builder.add_atom("Cu", 0.1, 0.2, 0.3, [false; 3], 0, 63.546);
+        let frame = builder.build().unwrap();
+        let (text, _) = super::format_frames(&[&frame], None).unwrap();
+
+        let file = std::fs::File::create(&path).unwrap();
+        copy_mapped(&file, b"head", 0).unwrap();
+        let spelled = super::spell_frames(&file, &[&frame], 4, text.len()).unwrap();
+        assert!(matches!(spelled, super::Spelled::Text(bytes) if bytes == text));
+        assert_eq!(std::fs::read(&path).unwrap(), [b"head", &text[..]].concat());
+
+        let file = super::open_store(&path).unwrap();
+        let spelled = super::spell_frames(&file, &[&frame], 0, text.len()).unwrap();
+        assert!(matches!(spelled, super::Spelled::Map(bytes) if bytes[..] == text));
+    }
+
     /// Resident pages of `path`. `mincore` does not fault.
     fn resident_pages(path: &std::path::Path) -> usize {
         let file = std::fs::File::open(path).unwrap();
@@ -1347,6 +1395,21 @@ mod ranked_sink_tests {
         drop(file);
         let got = std::fs::read(path).unwrap();
         assert_eq!(got, expect, "stale bytes after a same-length rewrite");
+    }
+
+    /// The sync of a remote store finds a full disk, so nothing is reserved.
+    #[test]
+    fn a_remote_store_is_not_sized_before_it_is_written() {
+        use crate::fsclass::{FsClass, forced};
+        let dir = tempfile::tempdir().unwrap();
+        let len = |class| {
+            let path = dir.path().join("out.con");
+            let store = forced(class, None, || crate::writer::begin_shared_store(&path, 9));
+            store.unwrap().file().metadata().unwrap().len()
+        };
+        assert_eq!(len(FsClass::Network), 0);
+        assert_eq!(len(FsClass::Local), 9);
+        assert_eq!(len(FsClass::Parallel), 9);
     }
 
     /// The default store is the shared publisher. It leaves no `.rewrite` file.
@@ -1682,7 +1745,7 @@ mod wide_rank_sha {
                 // `/dev/full` refuses each write, and the other path the open.
                 for tmp in [Path::new("/dev/full"), &dir.join("absent")] {
                     let plan = plan(RankedStore::Sequential, false);
-                    let wrote = write_ranked_sequential(comm, tmp, &bytes, plan);
+                    let wrote = write_ranked_sequential(comm, tmp, None, &bytes, plan);
                     let err = collective(comm, wrote, "write").expect_err("a failed store");
                     assert!(err.to_string().starts_with("rank 0: write: "), "{err}");
                 }
@@ -1733,62 +1796,107 @@ mod wide_rank_sha {
         assert_eq!(share_counts(&[0, 0], &[len / 2, len / 2], 0), None);
     }
 
-    /// The function that fails: 1 is `MPI_File_sync`, 2 is `fdatasync`.
-    static FAIL_SYNC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    /// The function that fails: 1 is `fdatasync`, and the others are below.
+    static FAILS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    /// Calls of `fdatasync` so far.
+    static SYNCS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     /// This definition replaces the one of the C library.
     #[unsafe(no_mangle)]
     extern "C" fn fdatasync(fd: i32) -> i32 {
-        if FAIL_SYNC.load(std::sync::atomic::Ordering::SeqCst) == 2 {
+        SYNCS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if FAILS.load(std::sync::atomic::Ordering::SeqCst) == 1 {
             unsafe { *libc::__errno_location() = libc::EDQUOT };
             return -1;
         }
         unsafe { libc::syscall(libc::SYS_fdatasync, fd) as i32 }
     }
 
-    /// The MPI profiling interface: this definition replaces the library's.
-    #[unsafe(no_mangle)]
-    extern "C" fn MPI_File_sync(file: mpi::ffi::MPI_File) -> i32 {
-        unsafe extern "C" {
-            fn PMPI_File_sync(file: mpi::ffi::MPI_File) -> i32;
-        }
-        let rc = unsafe { PMPI_File_sync(file) };
-        if FAIL_SYNC.load(std::sync::atomic::Ordering::SeqCst) == 1 {
-            1
-        } else {
-            rc
-        }
+    /// The MPI profiling interface: a definition here replaces the library's.
+    macro_rules! fail_after {
+        ($number:literal, $name:ident, $real:ident, $($arg:ident: $kind:ty),*) => {
+            #[unsafe(no_mangle)]
+            extern "C" fn $name($($arg: $kind),*) -> i32 {
+                unsafe extern "C" {
+                    fn $real($($arg: $kind),*) -> i32;
+                }
+                let rc = unsafe { $real($($arg),*) };
+                if FAILS.load(std::sync::atomic::Ordering::SeqCst) == $number {
+                    1
+                } else {
+                    rc
+                }
+            }
+        };
+    }
+    use mpi::ffi::{MPI_Datatype, MPI_File, MPI_Offset, MPI_Status};
+    fail_after!(2, MPI_File_sync, PMPI_File_sync, file: MPI_File);
+    fail_after!(3, MPI_File_close, PMPI_File_close, file: *mut MPI_File);
+    fail_after!(4, MPI_File_set_size, PMPI_File_set_size, file: MPI_File, size: MPI_Offset);
+    fail_after!(5, MPI_File_write_at_all, PMPI_File_write_at_all, file: MPI_File,
+        at: MPI_Offset, bytes: *const std::ffi::c_void, count: i32, kind: MPI_Datatype,
+        status: *mut MPI_Status);
+
+    #[test]
+    fn a_failed_store_keeps_the_destination() {
+        on_ranks(2, "a_failed_store_keeps_the_destination", |comm, dir| {
+            let out = dir.join("out.con");
+            let rank = comm.rank();
+            let store = |byte: u8, by, rewrite| {
+                let plan = RankedPlan {
+                    forced: true,
+                    ..plan(by, true)
+                };
+                let offset = rank as u64 * 4;
+                write_store(comm, &out, &[byte; 4], offset, 8, plan, rewrite, false)
+            };
+            store(b'a', RankedStore::MpiIo, false).expect("write");
+            for (by, fails) in [
+                (RankedStore::Parallel, 1),
+                (RankedStore::MpiIo, 1),
+                (RankedStore::MpiIo, 2),
+                (RankedStore::MpiIo, 3),
+                (RankedStore::MpiIo, 4),
+                (RankedStore::MpiIo, 5),
+            ] {
+                let fails = if rank == 1 { fails } else { 0 };
+                FAILS.store(fails, std::sync::atomic::Ordering::SeqCst);
+                for rewrite in [false, true] {
+                    let err = store(b'b', by, rewrite).expect_err("a failed store");
+                    assert!(err.to_string().contains("rank 1: "), "{err}");
+                    assert_eq!(std::fs::read(&out).unwrap(), b"aaaaaaaa");
+                    assert!(rank != 0 || !dir.join("out.con.rewrite").exists());
+                }
+            }
+        });
     }
 
     #[test]
-    fn a_failed_writeback_keeps_the_destination() {
+    fn rank_zero_syncs_a_remote_store_once_before_the_rename() {
+        use crate::fsclass::{FsClass, forced};
+        use std::sync::atomic::Ordering::SeqCst;
         on_ranks(
             2,
-            "a_failed_writeback_keeps_the_destination",
+            "rank_zero_syncs_a_remote_store_once_before_the_rename",
             |comm, dir| {
                 let out = dir.join("out.con");
                 let rank = comm.rank();
-                let store = |byte: u8, by, rewrite| {
-                    let plan = RankedPlan {
-                        forced: true,
-                        ..plan(by, true)
+                let plan = plan(RankedStore::Sequential, true);
+                for rewrite in [false, true] {
+                    let store = |byte: u8| {
+                        let offset = rank as u64 * 4;
+                        forced(FsClass::Network, None, || {
+                            write_store(comm, &out, &[byte; 4], offset, 8, plan, rewrite, false)
+                        })
                     };
-                    let offset = rank as u64 * 4;
-                    write_store(comm, &out, &[byte; 4], offset, 8, plan, rewrite, false)
-                };
-                store(b'a', RankedStore::MpiIo, false).expect("write");
-                for (by, fails) in [
-                    (RankedStore::MpiIo, 1),
-                    (RankedStore::MpiIo, 2),
-                    (RankedStore::Parallel, 2),
-                ] {
-                    let fails = if rank == 1 { fails } else { 0 };
-                    FAIL_SYNC.store(fails, std::sync::atomic::Ordering::SeqCst);
-                    for rewrite in [false, true] {
-                        let err = store(b'b', by, rewrite).expect_err("a failed writeback");
-                        assert!(err.to_string().contains("rank 1: "), "{err}");
-                        assert_eq!(std::fs::read(&out).unwrap(), b"aaaaaaaa");
-                    }
+                    let before = SYNCS.load(SeqCst);
+                    store(b'a').expect("write");
+                    assert_eq!(SYNCS.load(SeqCst) - before, 1 - rank, "{rewrite}");
+                    FAILS.store(1, SeqCst);
+                    let err = store(b'b').expect_err("a failed sync");
+                    FAILS.store(0, SeqCst);
+                    assert!(err.to_string().contains("rank 0: "), "{err}");
+                    assert_eq!(std::fs::read(&out).unwrap(), b"aaaaaaaa");
                 }
             },
         );

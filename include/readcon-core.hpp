@@ -912,7 +912,8 @@ class ConFrameBuilder {
      *
      * Example:
      * `{"length":"angstrom","energy":"eV","mass":"amu","time":"(amu*angstrom^2/eV)^0.5"}`.
-     * Aliases are rewritten. The natural time spelling is kept byte for byte.
+     * Aliases are rewritten. The natural time unit gets the spelling that
+     * CON-units.5 pins for the major.
      * @throws readcon::Error when the JSON or a unit expression is invalid.
      */
     ConFrameBuilder &set_units(const std::string &units_json);
@@ -1182,7 +1183,7 @@ inline SelectionResult ConFrame::select(std::string_view selection) const {
 }
 
 /**
- * @brief Reads the first frame from a .con file using mmap.
+ * @brief Reads the first frame from a .con file.
  * @throws std::runtime_error on failure.
  */
 inline ConFrame read_first_frame(const std::filesystem::path &path) {
@@ -1282,7 +1283,7 @@ inline std::size_t chemfiles_nsteps(const std::filesystem::path &path) {
 }
 
 /**
- * @brief Reads all frames from a .con file using mmap.
+ * @brief Reads all frames from a .con file.
  * @throws std::runtime_error on failure.
  */
 inline std::vector<ConFrame>

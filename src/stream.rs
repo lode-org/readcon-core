@@ -1,8 +1,8 @@
 //! Frames parsed from a byte stream with about one frame in memory.
 
-use crate::error::ParseError;
-use crate::iterators::ConFrameIterator;
-use crate::types::ConFrame;
+use crate::error::{LocatedParseError, ParseError};
+use crate::iterators::{ConFrameIterator, LoadError};
+use crate::types::{ConFrame, PersistentIds, observe_persistent_ids};
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -64,6 +64,11 @@ pub struct ConFrameReader<R> {
     /// The next buffer is only the unread tail. A short blank-led tail at
     /// EOF is `IncompleteFrame` when this is set, and a bad cell otherwise.
     follows_legacy: bool,
+    /// Lines before `buf[start]`, and after an error the line it names.
+    line: u32,
+    /// Frames returned or skipped.
+    frame_index: u64,
+    persistent_ids: Option<PersistentIds>,
 }
 
 impl ConFrameReader<Box<dyn Read + Send>> {
@@ -93,26 +98,43 @@ impl<R: Read> ConFrameReader<R> {
             failed: None,
             done: false,
             follows_legacy: false,
+            line: 0,
+            frame_index: 0,
+            persistent_ids: None,
         }
+    }
+
+    /// `err`, which this reader has just returned, with its line and frame.
+    pub(crate) fn located(&self, err: StreamError) -> LoadError {
+        let err = match err.downcast::<ParseError>() {
+            Ok(err) => {
+                let located = LocatedParseError::new(*err, self.line, self.frame_index);
+                return LoadError::Parse(located);
+            }
+            Err(err) => err,
+        };
+        LoadError::Io(match err.downcast::<io::Error>() {
+            Ok(err) => *err,
+            Err(err) => io::Error::other(err),
+        })
     }
 
     /// Skip one frame without parsing its atoms, as
     /// [`ConFrameIterator::forward`] does.
     pub fn forward(&mut self) -> Option<Result<(), StreamError>> {
-        let follows = self.follows_legacy;
-        let after = std::cell::Cell::new(follows);
-        let result = self.step(|it| {
-            it.follows_legacy_frame = follows;
-            let result = it.forward().map(|r| r.map(|()| ((), it.byte_pos())));
-            if result.as_ref().is_some_and(|item| item.is_ok()) {
-                after.set(it.follows_legacy_frame);
-            }
-            result
-        });
-        if result.as_ref().is_some_and(|item| item.is_ok()) {
-            self.follows_legacy = after.get();
+        self.step(|it| it.forward())
+    }
+
+    /// An iterator over `text`, the lines after the last frame returned.
+    /// `whole` is set when no more bytes follow them.
+    fn resume<'a>(&self, text: &'a [u8], whole: bool) -> ConFrameIterator<'a> {
+        let mut it = ConFrameIterator::from_bytes(text);
+        if !whole {
+            it.mark_prefix();
         }
-        result
+        it.follows_legacy_frame = self.follows_legacy;
+        it.lines.resume_at_line(self.line);
+        it
     }
 
     /// Run `op` on a fresh iterator over the buffered whole lines.
@@ -126,7 +148,7 @@ impl<R: Read> ConFrameReader<R> {
     /// gives way to the source error.
     fn step<T>(
         &mut self,
-        mut op: impl FnMut(&mut ConFrameIterator<'_>) -> Option<Result<(T, usize), ParseError>>,
+        mut op: impl FnMut(&mut ConFrameIterator<'_>) -> Option<Result<T, ParseError>>,
     ) -> Option<Result<T, StreamError>> {
         let mut cut = false;
         while !self.done {
@@ -141,22 +163,20 @@ impl<R: Read> ConFrameReader<R> {
             // each longer buffer first, so a frame larger than one read is
             // not parsed in full once per read.
             if ended || !cut || {
-                let mut probe = ConFrameIterator::from_bytes(text);
-                if !ended {
-                    probe.mark_prefix();
-                }
+                let mut probe = self.resume(text, ended);
                 probe.forward();
                 settled(text, probe.byte_pos()) && !probe.needs_more()
             } {
-                let mut it = ConFrameIterator::from_bytes(text);
-                if !ended {
-                    it.mark_prefix();
-                }
+                let mut it = self.resume(text, ended);
                 let result = op(&mut it);
                 if ended || (settled(text, it.byte_pos()) && !it.needs_more()) {
                     match result {
-                        Some(Ok((value, used))) => {
+                        Some(Ok(value)) => {
+                            let (used, line) = it.lines.next_line_start();
+                            self.follows_legacy = it.follows_legacy_frame;
                             self.start += used;
+                            self.line = line;
+                            self.frame_index += 1;
                             return Some(Ok(value));
                         }
                         // A short legacy tail is `InvalidNumberFormat` on a
@@ -166,7 +186,7 @@ impl<R: Read> ConFrameReader<R> {
                         // stable. Keep every byte. A settled frame was
                         // returned above, so this read does not delay it.
                         Some(Err(err)) if !ended => {
-                            let mut complete = ConFrameIterator::from_bytes(text);
+                            let mut complete = self.resume(text, true);
                             let complete_result = op(&mut complete);
                             let stable = match complete_result {
                                 Some(Err(ref other)) => other.class_name() == err.class_name(),
@@ -174,12 +194,16 @@ impl<R: Read> ConFrameReader<R> {
                             };
                             if stable {
                                 self.done = true;
+                                self.line = it.error_line(&err);
                                 return Some(Err(err.into()));
                             }
                         }
                         other if self.failed.is_none() => {
                             self.done = true;
-                            return other.map(|r| r.map(|(value, _)| value).map_err(Into::into));
+                            if let Some(Err(err)) = &other {
+                                self.line = it.error_line(err);
+                            }
+                            return other.map(|r| r.map_err(Into::into));
                         }
                         _ => {}
                     }
@@ -209,7 +233,10 @@ impl<R: Read> ConFrameReader<R> {
             self.buf.resize(target, 0);
         }
         while self.end < target {
-            match self.src.read(&mut self.buf[self.end..target]) {
+            let read = self.src.read(&mut self.buf[self.end..target]);
+            #[cfg(test)]
+            let read = crate::fsclass::read_fault().and(read);
+            match read {
                 Ok(0) => {
                     self.eof = true;
                     return;
@@ -242,20 +269,23 @@ impl<R: Read> Iterator for ConFrameReader<R> {
     type Item = Result<ConFrame, StreamError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let follows = self.follows_legacy;
-        let after = std::cell::Cell::new(follows);
         let item = self.step(|it| {
-            it.follows_legacy_frame = follows;
-            let result = it.next_with_end();
-            if let Some(Ok((frame, _))) = result.as_ref() {
-                after.set(!frame.header.sections_declared);
-            }
-            result
+            Some(it.next()?.map(|frame| {
+                let line = it.lines.line_no();
+                // The look-ahead that decides whether the frame is settled.
+                it.lines.peek_line();
+                (frame, line)
+            }))
         })?;
-        if item.is_ok() {
-            self.follows_legacy = after.get();
-        }
-        Some(item)
+        Some(item.and_then(|(frame, line)| {
+            // CON-id.11 spans frames, and each step has its own iterator.
+            observe_persistent_ids(&mut self.persistent_ids, &frame).inspect_err(|_| {
+                self.done = true;
+                self.line = line;
+                self.frame_index -= 1;
+            })?;
+            Ok(frame)
+        }))
     }
 }
 

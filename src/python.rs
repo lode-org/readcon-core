@@ -2733,13 +2733,17 @@ impl PyConFrame {
         let frame = this.to_con_frame(py)?;
         let path_owned = path.to_owned();
         py.detach(move || {
-            let mut writer = ConFrameWriter::from_path(Path::new(&path_owned))
-                .map_err(|e| e.to_string())?
-                .canonical(canonical);
-            write_stamped_frame(&mut writer, &frame).map_err(|e| e.to_string())?;
-            writer.flush().map_err(|e| e.to_string())
+            crate::writer::publish_or_truncate(
+                Path::new(&path_owned),
+                crate::writer::WriteError::Io,
+                |file| {
+                    let mut writer = ConFrameWriter::new(file).canonical(canonical);
+                    write_stamped_frame(&mut writer, &frame)?;
+                    writer.flush().map_err(crate::writer::WriteError::Io)
+                },
+            )
         })
-        .map_err(PyIOError::new_err)
+        .map_err(|err| PyIOError::new_err(err.to_string()))
     }
 }
 
@@ -6055,14 +6059,10 @@ fn path_is_compressed(path: &Path) -> Result<bool, SlabFail> {
     crate::compression::path_is_compressed(path).map_err(|err| boxed_reader_fail(Box::new(err)))
 }
 
+/// Opens the path once, so the magic bytes are those of the file that is read.
 fn open_slab_reader(path: &Path) -> Result<Box<dyn std::io::Read>, SlabFail> {
-    if path_is_compressed(path)? {
-        let src = crate::compression::open_decoded(path).map_err(boxed_reader_fail)?;
-        Ok(Box::new(src))
-    } else {
-        let file = std::fs::File::open(path).map_err(|err| boxed_reader_fail(Box::new(err)))?;
-        Ok(Box::new(file))
-    }
+    let src = crate::compression::open_decoded(path).map_err(boxed_reader_fail)?;
+    Ok(src)
 }
 
 fn plain_budget(path: &Path) -> Option<u64> {
@@ -6191,7 +6191,7 @@ fn paint_plain_inplace(
     n_atoms: usize,
     sections: crate::column_read::SectionFlags,
 ) -> Result<ColumnSlabPack, SlabFail> {
-    let bytes = std::fs::read(path).map_err(|err| boxed_reader_fail(Box::new(err)))?;
+    let bytes = crate::fsclass::read_file(path).map_err(|err| boxed_reader_fail(Box::new(err)))?;
     let layout = crate::column_read::layout_bytes(&bytes).map_err(|_| {
         SlabFail::Message(format!(
             "column fill failed for {shown}: stock paint did not match the scan"
@@ -7085,19 +7085,15 @@ enum FrameSource {
     /// and the byte offset of the next frame start within it.
     Text(crate::compression::ForwardText, usize),
     /// Decoded and parsed as it is read, with `iter_con(path, stream=True)`.
-    Stream(std::sync::Mutex<crate::stream::ConFrameReader<Box<dyn std::io::Read + Send>>>),
+    Stream(std::sync::Mutex<PyStreamReader>),
 }
 
-fn stream_error(
-    py: Python<'_>,
-    _what: &str,
-    e: crate::stream::StreamError,
-    frame_index: u64,
-) -> PyErr {
-    if let Some(parse) = e.downcast_ref::<ParseError>() {
-        parse_err_in_frame(py, parse, parse.line(), frame_index)
-    } else {
-        PyIOError::new_err(format!("read error: {e}"))
+type PyStreamReader = crate::stream::ConFrameReader<Box<dyn std::io::Read + Send>>;
+
+fn stream_error(reader: &PyStreamReader, e: crate::stream::StreamError) -> PyErr {
+    match reader.located(e) {
+        crate::iterators::LoadError::Parse(located) => located_to_py(located),
+        e => PyIOError::new_err(format!("read error: {e}")),
     }
 }
 
@@ -7126,21 +7122,8 @@ impl PyConFrameIterator {
             FrameSource::Stream(reader) => {
                 let reader = reader.get_mut().unwrap_or_else(|e| e.into_inner());
                 return match py.detach(|| reader.next()) {
-                    Some(Ok(frame)) => {
-                        if let Err(error) =
-                            crate::types::observe_persistent_ids(&mut self.persistent_ids, &frame)
-                        {
-                            return Err(parse_err_in_frame(
-                                py,
-                                &error,
-                                error.line().max(1),
-                                self.frame_index,
-                            ));
-                        }
-                        self.frame_index = self.frame_index.saturating_add(1);
-                        Ok(Some(PyConFrame::from_owned(py, frame)?))
-                    }
-                    Some(Err(e)) => Err(stream_error(py, "parse", e, self.frame_index)),
+                    Some(Ok(frame)) => Ok(Some(PyConFrame::from_owned(py, frame)?)),
+                    Some(Err(e)) => Err(stream_error(reader, e)),
                     None => Ok(None),
                 };
             }
@@ -7198,11 +7181,8 @@ impl PyConFrameIterator {
             FrameSource::Stream(reader) => {
                 let reader = reader.get_mut().unwrap_or_else(|e| e.into_inner());
                 return match py.detach(|| reader.forward()) {
-                    Some(Ok(())) => {
-                        self.frame_index = self.frame_index.saturating_add(1);
-                        Ok(true)
-                    }
-                    Some(Err(e)) => Err(stream_error(py, "skip", e, self.frame_index)),
+                    Some(Ok(())) => Ok(true),
+                    Some(Err(e)) => Err(stream_error(reader, e)),
                     None => Ok(false),
                 };
             }
@@ -7872,6 +7852,23 @@ fn try_fused_owned(
     Ok(true)
 }
 
+fn write_bound(
+    sink: impl std::io::Write,
+    frames: &[Option<ConFrame>],
+    precision: Option<usize>,
+    canonical: bool,
+) -> Result<(), crate::writer::WriteError> {
+    let mut writer = match precision {
+        Some(precision) => ConFrameWriter::with_precision(sink, precision),
+        None => ConFrameWriter::new(sink),
+    }
+    .canonical(canonical);
+    for frame in frames {
+        writer.write_frame_bound(stored_frame(frame))?;
+    }
+    writer.flush().map_err(crate::writer::WriteError::Io)
+}
+
 fn write_owned_compressed(
     path: &Path,
     frames: &[Option<ConFrame>],
@@ -7921,32 +7918,23 @@ fn write_owned_compressed(
         }
         return Ok(());
     }
+    let io_err = crate::writer::WriteError::Io;
     if gzip {
-        let mut writer = match precision {
-            Some(precision) => ConFrameWriter::from_path_gzip_with_precision(path, precision)
-                .map_err(crate::writer::WriteError::Io)?,
-            None => ConFrameWriter::from_path_gzip(path).map_err(crate::writer::WriteError::Io)?,
-        }
-        .canonical(canonical);
-        for frame in frames {
-            writer.write_frame_bound(stored_frame(frame))?;
-        }
-        writer.flush().map_err(crate::writer::WriteError::Io)?;
-        return Ok(());
+        return crate::writer::publish_or_truncate(path, io_err, |file| {
+            let mut encoder = crate::compression::gzip_encoder(file);
+            write_bound(&mut encoder, frames, precision, canonical)?;
+            encoder.finish().map_err(io_err)?;
+            Ok(())
+        });
     }
     #[cfg(feature = "zstd")]
     {
-        let mut writer = match precision {
-            Some(precision) => ConFrameWriter::from_path_zstd_with_precision(path, precision)
-                .map_err(crate::writer::WriteError::Io)?,
-            None => ConFrameWriter::from_path_zstd(path).map_err(crate::writer::WriteError::Io)?,
-        }
-        .canonical(canonical);
-        for frame in frames {
-            writer.write_frame_bound(stored_frame(frame))?;
-        }
-        writer.flush().map_err(crate::writer::WriteError::Io)?;
-        Ok(())
+        crate::writer::publish_or_truncate(path, io_err, |file| {
+            let mut encoder = crate::compression::zstd_encoder(file).map_err(io_err)?;
+            write_bound(&mut encoder, frames, precision, canonical)?;
+            encoder.finish().map_err(io_err)?;
+            Ok(())
+        })
     }
     #[cfg(not(feature = "zstd"))]
     {
@@ -10489,7 +10477,7 @@ fn load_err_to_py(err: crate::iterators::LoadError) -> PyErr {
     match err {
         LoadError::Io(io) => PyIOError::new_err(io.to_string()),
         LoadError::Utf8(utf) => PyIOError::new_err(utf.to_string()),
-        LoadError::Parse(located) => located_to_py(located),
+        crate::iterators::LoadError::Parse(located) => located_to_py(located),
         LoadError::Empty => {
             Python::attach(|py| parse_err_to_py(py, &ParseError::IncompleteHeader, 1, 0))
         }
@@ -12397,80 +12385,14 @@ fn staged_extxyz_bytes(
 }
 
 fn write_bytes_parallel(path: &str, bytes: &[u8], workers: usize) -> std::io::Result<()> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let _ = OpenOptionsExt::mode(&mut opts, 0o644);
-    }
-    let file = opts.open(path)?;
-    file.set_len(bytes.len() as u64)?;
-    if workers < 2 || bytes.len() < (1 << 20) {
-        use std::io::Write;
-        let mut file = file;
-        return file.write_all(bytes);
-    }
-    let chunk = bytes.len().div_ceil(workers);
-    std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for worker in 0..workers {
-            let from = worker * chunk;
-            if from >= bytes.len() {
-                break;
-            }
-            let to = (from + chunk).min(bytes.len());
-            let cloned = file.try_clone()?;
-            handles.push(scope.spawn(move || pwrite_all(&cloned, &bytes[from..to], from as u64)));
+    let store = |file: &mut std::fs::File| {
+        if workers < 2 || bytes.len() < (1 << 20) || file.set_len(bytes.len() as u64).is_err() {
+            return std::io::Write::write_all(file, bytes);
         }
-        for handle in handles {
-            handle
-                .join()
-                .unwrap_or_else(|_| Err(std::io::Error::other("write")))?;
-        }
-        Ok(())
-    })
-}
-
-fn pwrite_all(file: &std::fs::File, buf: &[u8], mut offset: u64) -> std::io::Result<()> {
-    if buf.is_empty() {
-        return Ok(());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let fd = file.as_raw_fd();
-        let mut written = 0usize;
-        while written < buf.len() {
-            let n = unsafe {
-                libc::pwrite(
-                    fd,
-                    buf[written..].as_ptr() as *const libc::c_void,
-                    buf.len() - written,
-                    offset as libc::off_t,
-                )
-            };
-            if n < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err);
-            }
-            if n == 0 {
-                return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "pwrite"));
-            }
-            written += n as usize;
-            offset += n as u64;
-        }
-        Ok(())
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileExt;
-        file.seek_write(buf, offset)?;
-        Ok(())
-    }
+        let chunks: Vec<&[u8]> = bytes.chunks(bytes.len().div_ceil(workers)).collect();
+        crate::writer::pwrite_borrowed(file, &chunks)
+    };
+    crate::writer::publish_or_truncate(Path::new(path), |err| err, store)
 }
 
 /// Read a PDB file into positions, masses and the cell.
@@ -12913,6 +12835,27 @@ fn atomic_numbers_from_runs(runs: &[SymbolRun<'_>]) -> Vec<u64> {
         data.extend(std::iter::repeat_n(atomic, run.count));
     }
     data
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod slab_reader_tests {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+
+    /// A pipe gives each byte once, so a second open would lose the magic.
+    #[test]
+    fn a_slab_reader_opens_its_file_once() {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"one frame").unwrap();
+        drop(writer);
+        let path = format!("/proc/self/fd/{}", reader.as_raw_fd());
+        let Ok(mut src) = super::open_slab_reader(path.as_ref()) else {
+            panic!("the pipe did not open");
+        };
+        let mut text = Vec::new();
+        src.read_to_end(&mut text).unwrap();
+        assert_eq!(text, b"one frame");
+    }
 }
 
 #[cfg(test)]

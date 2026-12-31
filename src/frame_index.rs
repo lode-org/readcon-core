@@ -1297,7 +1297,7 @@ mod tests {
         let idx = FrameIndex::scan(&text).unwrap();
         std::fs::create_dir(sidecar_path(&path)).unwrap();
         write_sidecar(&path, &idx).unwrap_err();
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert_eq!(crate::fsclass::count_names(dir.path()), 2);
         std::fs::remove_dir(sidecar_path(&path)).unwrap();
         write_sidecar(&path, &idx).unwrap();
         assert_eq!(read_sidecar(&path).unwrap(), Some(idx));
