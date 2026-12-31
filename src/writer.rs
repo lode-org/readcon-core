@@ -3927,7 +3927,8 @@ fn write_slices_at(file: &File, slices: &[&[u8]]) -> io::Result<()> {
 /// name onto it. A failure leaves no name behind.
 ///
 /// The two steps run in a child process, which a kill of this process does
-/// not stop, so the scratch name does not outlive the publish.
+/// not stop, so the scratch name does not outlive the publish. They share
+/// memory, so an out-of-memory kill or, before Linux 5.16, a core dump can.
 #[cfg(target_os = "linux")]
 fn link_unnamed(file: &File, scratch: &Path, dest: Option<&Path>) -> io::Result<()> {
     use std::ffi::CString;
@@ -3972,17 +3973,77 @@ fn link_unnamed(_: &File, _: &Path, _: Option<&Path>) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-/// The errno, or 0, that `run` returns in a forked child.
+/// Whether a child may use the memory of this process.
+///
+/// ASan and MSan do not know the stack of such a child. glibc before 2.24
+/// clears the thread id that the child shares with its caller.
 #[cfg(target_os = "linux")]
-fn in_child(run: impl FnOnce() -> i32) -> io::Result<i32> {
-    let pid = unsafe { libc::fork() };
-    if pid == 0 {
+fn child_may_share_memory() -> bool {
+    #[cfg(target_env = "gnu")]
+    {
+        // SAFETY: glibc returns a constant string.
+        let version = unsafe { std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()) };
+        let minor = version.to_str().ok().and_then(|text| {
+            let minor = text.strip_prefix("2.")?.split('.').next()?;
+            minor.parse::<u32>().ok()
+        });
+        if minor.is_none_or(|minor| minor < 24) {
+            return false;
+        }
+    }
+    !cfg!(any(asan_run, msan_run))
+}
+
+/// Start a child that exits with what `run` returns. `run` may only make
+/// system calls.
+///
+/// `fork` copies the page tables, which takes longer than the rest of a small
+/// write. This child uses the memory of its parent, as in `posix_spawn`, and
+/// is forked only where that is refused.
+#[cfg(target_os = "linux")]
+fn start_child<F: Fn() -> i32>(run: &F) -> io::Result<libc::pid_t> {
+    extern "C" fn enter<F: Fn() -> i32>(run: *mut libc::c_void) -> libc::c_int {
         // Every Linux errno fits the 8 bits of an exit status.
-        unsafe { libc::_exit(run()) };
+        // SAFETY: `run` is the argument of `start_child`, which waits.
+        unsafe { libc::_exit((*run.cast::<F>())()) }
     }
-    if pid < 0 {
-        return Err(io::Error::last_os_error());
+    let mut stack = Vec::<u128>::with_capacity(4096);
+    // SAFETY: `CLONE_VFORK` stops this thread until the child has exited, so
+    // `run`, the stack and errno have one user at a time. The stack grows
+    // down on every Linux target of Rust. No signal handler can run on it,
+    // since all signals are blocked. A kill of this process leaves the
+    // memory mapped until the child exits.
+    unsafe {
+        let mut all = std::mem::zeroed::<libc::sigset_t>();
+        let mut old = std::mem::zeroed::<libc::sigset_t>();
+        libc::sigfillset(&mut all);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut old);
+        let mut pid = -1;
+        if child_may_share_memory() {
+            let top = stack.as_mut_ptr().add(stack.capacity());
+            let flags = libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD;
+            let arg = std::ptr::from_ref(run).cast_mut().cast();
+            pid = libc::clone(enter::<F>, top.cast(), flags, arg);
+        }
+        if pid < 0 {
+            pid = libc::fork();
+            if pid == 0 {
+                libc::_exit(run());
+            }
+        }
+        let started = match pid {
+            0.. => Ok(pid),
+            _ => Err(io::Error::last_os_error()),
+        };
+        libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+        started
     }
+}
+
+/// The errno, or 0, that `run` returns in a child process.
+#[cfg(target_os = "linux")]
+fn in_child(run: impl Fn() -> i32) -> io::Result<i32> {
+    let pid = start_child(&run)?;
     let mut status = 0;
     while unsafe { libc::waitpid(pid, &mut status, 0) } < 0 {
         let err = io::Error::last_os_error();
@@ -6853,6 +6914,118 @@ mod publish_tests {
             assert_eq!(std::fs::read(&path).unwrap(), text);
         }
         assert!(scratches(dir.path()).is_empty());
+    }
+
+    #[cfg(all(target_os = "linux", not(any(miri, tsan_run))))]
+    fn blocked_signals() -> [bool; 2] {
+        unsafe {
+            let mut set = std::mem::zeroed::<libc::sigset_t>();
+            libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &mut set);
+            [libc::SIGINT, libc::SIGCHLD].map(|signal| libc::sigismember(&set, signal) == 1)
+        }
+    }
+
+    /// What `in_child` returns, and whether its child wrote to this memory.
+    #[cfg(all(target_os = "linux", not(any(miri, tsan_run))))]
+    fn run_in_child() -> (i32, bool) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let parent = std::process::id();
+        let shared = AtomicU32::new(parent);
+        let before = blocked_signals();
+        let code = in_child(|| {
+            shared.store(unsafe { libc::getpid() } as u32, Ordering::Relaxed);
+            if blocked_signals() == [true; 2] {
+                libc::ENOSPC
+            } else {
+                0
+            }
+        });
+        assert_eq!(blocked_signals(), before);
+        (code.unwrap(), shared.into_inner() != parent)
+    }
+
+    #[cfg(all(target_os = "linux", not(any(miri, tsan_run))))]
+    #[test]
+    fn a_child_uses_the_memory_of_its_parent() {
+        assert_eq!(run_in_child(), (libc::ENOSPC, child_may_share_memory()));
+    }
+
+    /// Some sandboxes refuse a `clone` that shares memory.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        not(any(miri, tsan_run))
+    ))]
+    #[test]
+    fn a_child_is_forked_where_clone_is_refused() {
+        let step = |code: u32, k: u32, jt, jf| libc::sock_filter {
+            code: code as u16,
+            jt,
+            jf,
+            k,
+        };
+        // The filter ends with the thread that installs it.
+        let thread = std::thread::spawn(move || {
+            let (load, ret) = (libc::BPF_LD | libc::BPF_ABS, libc::BPF_RET);
+            // `seccomp_data` starts with the call and has its first argument at 16.
+            let mut filter = [
+                step(load, 0, 0, 0),
+                step(libc::BPF_JMP | libc::BPF_JEQ, libc::SYS_clone as u32, 0, 3),
+                step(load, 16, 0, 0),
+                step(libc::BPF_JMP | libc::BPF_JSET, libc::CLONE_VM as u32, 0, 1),
+                step(ret, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32, 0, 0),
+                step(ret, libc::SECCOMP_RET_ALLOW, 0, 0),
+            ];
+            let program = libc::sock_fprog {
+                len: filter.len() as u16,
+                filter: filter.as_mut_ptr(),
+            };
+            let (own, mode) = (libc::PR_SET_NO_NEW_PRIVS, libc::SECCOMP_MODE_FILTER);
+            let refused = unsafe {
+                libc::prctl(own, 1, 0, 0, 0) == 0
+                    && libc::prctl(libc::PR_SET_SECCOMP, mode, &program) == 0
+            };
+            refused.then(run_in_child)
+        });
+        if let Some(ran) = thread.join().unwrap() {
+            assert_eq!(ran, (libc::ENOSPC, false));
+        }
+    }
+
+    /// The parent is killed while its child waits. The child then goes on and
+    /// reads the parent's memory.
+    #[cfg(all(target_os = "linux", not(any(miri, tsan_run))))]
+    #[test]
+    fn a_child_outlives_a_killed_parent() {
+        use std::os::fd::AsRawFd;
+        let (mut started, tell_started) = std::io::pipe().unwrap();
+        let (wait, mut go_on) = std::io::pipe().unwrap();
+        let (mut finished, tell_finished) = std::io::pipe().unwrap();
+        let text = vec![b'x'; 8192];
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            let text = text.clone();
+            let _ = in_child(|| unsafe {
+                let mut byte = 0u8;
+                libc::write(tell_started.as_raw_fd(), text.as_ptr().cast(), 1);
+                libc::read(wait.as_raw_fd(), (&raw mut byte).cast(), 1);
+                libc::write(tell_finished.as_raw_fd(), text.as_ptr().cast(), text.len());
+                0
+            });
+            unsafe { libc::_exit(0) };
+        }
+        let mut seen = vec![0u8; text.len()];
+        started.read_exact(&mut seen[..1]).unwrap();
+        let mut status = 0;
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, &mut status, 0);
+        }
+        assert!(libc::WIFSIGNALED(status));
+        go_on.write_all(b"g").unwrap();
+        finished.read_exact(&mut seen).unwrap();
+        assert_eq!(seen, text);
     }
 
     /// `write` stores one byte, then is interrupted, then stores the rest.

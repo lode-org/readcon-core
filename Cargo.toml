@@ -53,10 +53,11 @@ include = [
 ]
 
 [lints.rust]
-# `asan_run` and `tsan_run` are passed by hand with `-Zsanitizer=address`
-# and `-Zsanitizer=thread`.
+# `asan_run`, `msan_run` and `tsan_run` are passed by hand with
+# `-Zsanitizer=address`, `-Zsanitizer=memory` and `-Zsanitizer=thread`.
 unexpected_cfgs = { level = "warn", check-cfg = [
   "cfg(asan_run)",
+  "cfg(msan_run)",
   "cfg(tsan_run)",
   "cfg(loom)",
 ] }
