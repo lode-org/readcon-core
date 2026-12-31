@@ -3743,6 +3743,10 @@ pub(crate) fn commit_shared_store(store: SharedStore, dest: &Path) -> io::Result
 
 #[cfg(feature = "mpi")]
 impl SharedStore {
+    pub(crate) fn file(&self) -> &File {
+        &self.staged.file
+    }
+
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }

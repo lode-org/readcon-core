@@ -268,7 +268,7 @@ fn write_store(
     let (held, tmp) = stage_store(comm, path, total, rewrite)?;
     let wrote = match plan.store_for(total, comm.size()) {
         RankedStore::Parallel => store_slice(&tmp, bytes, offset, plan).map_err(BoxErr::from),
-        RankedStore::Sequential => write_ranked_sequential(comm, &tmp, bytes, plan),
+        RankedStore::Sequential => write_ranked_sequential(comm, &tmp, held.as_ref(), bytes, plan),
         RankedStore::MpiIo => write_mpiio(comm, &tmp, bytes, offset, total, plan.piece),
     };
     let wrote = collective(comm, wrote, "write");
@@ -310,9 +310,13 @@ fn open_store(tmp: &Path) -> std::io::Result<std::fs::File> {
 /// A slice travels in pieces of `plan.piece` bytes, and a shorter piece ends
 /// it. The other ranks block until rank 0 has received their pieces, so
 /// rank 0 receives all of them even after a write has failed.
+///
+/// Rank 0 writes to the file it `held`, and the commit of that one syncs it.
+/// Another handle would be one more open, close, and sync at a server.
 fn write_ranked_sequential(
     comm: &Comm,
     tmp: &Path,
+    held: Option<&SharedStore>,
     bytes: &[u8],
     plan: RankedPlan,
 ) -> Result<(), BoxErr> {
@@ -326,7 +330,8 @@ fn write_ranked_sequential(
         return Ok(());
     }
     let mut at = bytes.len() as u64;
-    let mut stored = open_store(tmp).and_then(|file| {
+    let file = held.map_or_else(|| open_store(tmp), |store| store.file().try_clone());
+    let mut stored = file.and_then(|file| {
         file.write_all_at(bytes, 0)?;
         Ok(file)
     });
@@ -344,7 +349,7 @@ fn write_ranked_sequential(
         }
     }
     let file = stored?;
-    if plan.shared {
+    if plan.shared && held.is_none() {
         file.sync_data()?;
     }
     Ok(())
@@ -1725,7 +1730,7 @@ mod wide_rank_sha {
                 // `/dev/full` refuses each write, and the other path the open.
                 for tmp in [Path::new("/dev/full"), &dir.join("absent")] {
                     let plan = plan(RankedStore::Sequential, false);
-                    let wrote = write_ranked_sequential(comm, tmp, &bytes, plan);
+                    let wrote = write_ranked_sequential(comm, tmp, None, &bytes, plan);
                     let err = collective(comm, wrote, "write").expect_err("a failed store");
                     assert!(err.to_string().starts_with("rank 0: write: "), "{err}");
                 }
@@ -1778,10 +1783,13 @@ mod wide_rank_sha {
 
     /// The function that fails: 1 is `fdatasync`, and the others are below.
     static FAILS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    /// Calls of `fdatasync` so far.
+    static SYNCS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     /// This definition replaces the one of the C library.
     #[unsafe(no_mangle)]
     extern "C" fn fdatasync(fd: i32) -> i32 {
+        SYNCS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if FAILS.load(std::sync::atomic::Ordering::SeqCst) == 1 {
             unsafe { *libc::__errno_location() = libc::EDQUOT };
             return -1;
@@ -1846,6 +1854,37 @@ mod wide_rank_sha {
                 }
             }
         });
+    }
+
+    #[test]
+    fn rank_zero_syncs_a_remote_store_once_before_the_rename() {
+        use crate::fsclass::{FsClass, forced};
+        use std::sync::atomic::Ordering::SeqCst;
+        on_ranks(
+            2,
+            "rank_zero_syncs_a_remote_store_once_before_the_rename",
+            |comm, dir| {
+                let out = dir.join("out.con");
+                let rank = comm.rank();
+                let plan = plan(RankedStore::Sequential, true);
+                for rewrite in [false, true] {
+                    let store = |byte: u8| {
+                        let offset = rank as u64 * 4;
+                        forced(FsClass::Network, None, || {
+                            write_store(comm, &out, &[byte; 4], offset, 8, plan, rewrite, false)
+                        })
+                    };
+                    let before = SYNCS.load(SeqCst);
+                    store(b'a').expect("write");
+                    assert_eq!(SYNCS.load(SeqCst) - before, 1 - rank, "{rewrite}");
+                    FAILS.store(1, SeqCst);
+                    let err = store(b'b').expect_err("a failed sync");
+                    FAILS.store(0, SeqCst);
+                    assert!(err.to_string().contains("rank 0: "), "{err}");
+                    assert_eq!(std::fs::read(&out).unwrap(), b"aaaaaaaa");
+                }
+            },
+        );
     }
 
     #[test]
