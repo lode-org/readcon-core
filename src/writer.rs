@@ -3564,9 +3564,12 @@ pub(crate) fn scratch_name(dir: &Path) -> std::path::PathBuf {
 }
 
 /// Create `path`, or fail and leave alone the file that has that name.
-fn create_scratch(path: &Path) -> io::Result<File> {
+///
+/// A client that may read the file reads each page that a write covers only
+/// in part, so `read` is for a file that will be mapped.
+fn create_scratch(path: &Path, read: bool) -> io::Result<File> {
     let mut open = OpenOptions::new();
-    open.read(true).write(true).create_new(true).open(path)
+    open.read(read).write(true).create_new(true).open(path)
 }
 
 /// Give `file` the group and permission bits of the file at `dest` that it
@@ -3629,16 +3632,24 @@ impl Unpublished {
                 });
             }
         }
-        Self::named(dest)
+        Self::named(dest, !remote)
     }
 
-    fn named(dest: &Path) -> io::Result<Self> {
+    fn named(dest: &Path, read: bool) -> io::Result<Self> {
         let scratch = scratch_name(&destination_dir(dest));
-        let file = create_scratch(&scratch)?;
+        let mut file = create_scratch(&scratch, read)?;
         keep_mode(&file, dest);
+        let class = FsClass::of_file(&file);
+        // Only now the first file on a server is known to be remote.
+        if read
+            && class == FsClass::Network
+            && let Ok(again) = OpenOptions::new().write(true).open(&scratch)
+        {
+            file = again;
+        }
         Ok(Self {
-            class: FsClass::of_file(&file),
             file,
+            class,
             scratch: Some(scratch),
         })
     }
@@ -3698,7 +3709,7 @@ fn retry_busy(
 /// Replace `dest` with `bytes` by way of a named scratch, so without the
 /// child process that publishes an unnamed one.
 pub(crate) fn publish_bytes(dest: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut staged = Unpublished::named(dest)?;
+    let mut staged = Unpublished::named(dest, false)?;
     staged.file.write_all(bytes)?;
     staged.commit(dest)
 }
@@ -3936,7 +3947,7 @@ pub fn publish_ranked_slices(
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
     }
     let _ = std::fs::create_dir_all(destination_dir(path));
-    let staged = Unpublished::named(path)?;
+    let staged = Unpublished::named(path, false)?;
     allocate_len(&staged.file, total)?;
     write_slices_at(&staged.file, slices)?;
     staged.commit(path)
@@ -7023,7 +7034,7 @@ mod publish_tests {
         let dir = tempfile::tempdir().unwrap();
         let taken = dir.path().join("taken");
         std::fs::write(&taken, b"keep").unwrap();
-        let err = create_scratch(&taken).unwrap_err();
+        let err = create_scratch(&taken, true).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         #[cfg(target_os = "linux")]
         if let Some(file) = open_unnamed(dir.path()) {
@@ -7430,6 +7441,24 @@ mod publish_tests {
             [FsClass::Local, FsClass::Parallel].map(named),
             [open_unnamed(dir.path()).is_none(); 2]
         );
+    }
+
+    /// A client reads a page that a write covers in part only for a file
+    /// that is open for reading too.
+    #[test]
+    fn a_remote_store_is_open_for_writing_only() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.con");
+        let reads = |class| {
+            let staged = forced(class, None, || Unpublished::create(&path)).unwrap();
+            (&staged.file).read(&mut [0]).is_ok()
+        };
+        assert!(!reads(FsClass::Network));
+        assert!(reads(FsClass::Local));
+        // Nothing is known of the filesystem of the first file.
+        let first = forced(FsClass::Network, None, || Unpublished::named(&path, true));
+        assert!((&first.unwrap().file).read(&mut [0]).is_err());
     }
 
     #[cfg(unix)]
