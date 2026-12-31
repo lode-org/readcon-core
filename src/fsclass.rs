@@ -230,7 +230,18 @@ pub(crate) fn settle(file: &File) -> io::Result<()> {
     if FsClass::of_file(file).maps() {
         return Ok(());
     }
-    file.sync_data()
+    match file.sync_data() {
+        // A pipe or a terminal cannot be synced, and nothing is stored there.
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+            ) && !file.metadata()?.is_file() =>
+        {
+            Ok(())
+        }
+        done => done,
+    }
 }
 
 /// Run `read`, which opens a path, again when its error is `stale`.
@@ -610,15 +621,27 @@ mod tests {
         });
     }
 
-    #[cfg(unix)]
+    #[cfg(all(target_os = "linux", not(miri)))]
     #[test]
     fn only_a_remote_file_is_synced() {
-        // A pipe cannot be synced, so the error shows the call.
+        use std::os::unix::fs::OpenOptionsExt;
+        // This descriptor cannot be synced, so the error shows the call.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open(".")
+            .unwrap();
+        forced(FsClass::Local, None, || settle(&file)).unwrap();
+        forced(FsClass::Network, None, || settle(&file)).unwrap_err();
+        forced(FsClass::Parallel, None, || settle(&file)).unwrap_err();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_is_written_without_a_sync() {
         let (_reader, writer) = io::pipe().unwrap();
         let pipe = File::from(std::os::fd::OwnedFd::from(writer));
-        forced(FsClass::Local, None, || settle(&pipe)).unwrap();
-        forced(FsClass::Network, None, || settle(&pipe)).unwrap_err();
-        forced(FsClass::Parallel, None, || settle(&pipe)).unwrap_err();
+        forced(FsClass::Network, None, || settle(&pipe)).unwrap();
     }
 
     #[test]
