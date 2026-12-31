@@ -354,7 +354,6 @@ fn classify(
         | 0x2FC1_2FC1   // ZFS
         | 0xCA45_1A4E   // bcachefs
         | 0x8584_58F6   // ramfs
-        | 0x0000_F15F   // eCryptfs
         | 0x2405_1905   // UBIFS
         | 0xE0F5_E1E2   // EROFS, also in an image file
             => (FsClass::Local, false),
@@ -509,6 +508,9 @@ mod tests {
             ("vmhgfs", 0xBACB_ACBC),
             ("fuse", 0x6573_5546),
             ("daos", 0xDA05_AD10),
+            // Its directory can be on NFS, and it keeps old pages of a file
+            // that another node writes.
+            ("ecryptfs", 0xF15F),
             ("not yet invented", 0x1234_5678),
         ];
         for (name, magic) in remote {

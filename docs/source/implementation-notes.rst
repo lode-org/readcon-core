@@ -61,7 +61,7 @@ On Linux and Android ``fstatfs`` names it.
 That is a request to the server of a network filesystem, so the device of the
 last one is remembered and its files are not asked about again.
 
-- Local: btrfs, ZFS, bcachefs, overlay, EROFS, ramfs, eCryptfs, and UBIFS,
+- Local: btrfs, ZFS, bcachefs, overlay, EROFS, ramfs, and UBIFS,
   and on a block device ext2 to ext4, XFS, F2FS, FAT, exFAT, NTFS, HFS+,
   SquashFS, ISO 9660, UDF, JFS, ReiserFS, NILFS2, and FUSE.
   Large plain files are mapped, and each rank writes its own range.
@@ -139,7 +139,10 @@ overlay, and in a container these can be missing or name another directory.
 Linux does not allow a layer to change under a mounted overlay, so a map of
 such a file is safe as long as nobody else writes to the layers.
 A late write error of a network upper layer is not reported.
-eCryptfs is treated in the same way.
+eCryptfs does not name the filesystem under it either, and it counts as a
+network filesystem.
+When two nodes write one file on NFS through it, a node reads zeros in the
+part that the other one wrote, without an error, so rank 0 writes there.
 
 Velocity time-unit override
 ---------------------------
