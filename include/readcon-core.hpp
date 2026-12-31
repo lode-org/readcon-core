@@ -912,7 +912,8 @@ class ConFrameBuilder {
      *
      * Example:
      * `{"length":"angstrom","energy":"eV","mass":"amu","time":"(amu*angstrom^2/eV)^0.5"}`.
-     * Aliases are rewritten. The natural time spelling is kept byte for byte.
+     * Aliases are rewritten. The natural time unit gets the spelling that
+     * CON-units.5 pins for the major.
      * @throws readcon::Error when the JSON or a unit expression is invalid.
      */
     ConFrameBuilder &set_units(const std::string &units_json);
