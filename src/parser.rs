@@ -322,11 +322,10 @@ pub(crate) fn parallel_coord_rows(
     let all_plain = std::sync::atomic::AtomicBool::new(true);
     let fill_chunk = |index: usize| -> Result<(), ParseError> {
         let (start, nrows) = chunks[index];
-        let mut row = row0[index];
         let mut pos = start;
         let mut shares = symbol.map(|symbol| symbol_shares(symbol, nrows));
         let mut off_plain = false;
-        for _ in 0..nrows {
+        for row in (row0[index]..).take(nrows) {
             let ((xyz, fixed, atom_id), next) =
                 parse_coord_row_at(bytes, pos, spec_version, start_id + row as u64)?;
             off_plain |= fixed != [false, false, false] || atom_id != start_id + row as u64;
@@ -348,7 +347,6 @@ pub(crate) fn parallel_coord_rows(
                 }
             }
             pos = next;
-            row += 1;
         }
         if off_plain {
             all_plain.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -754,12 +752,12 @@ fn newline_index_exact(cuts: &[usize], bytes: &[u8], base: usize) -> Vec<usize> 
         use rayon::prelude::*;
         (0..nchunks).into_par_iter().for_each(|index| {
             let from = cuts[index];
-            let mut at = slots[index];
-            for rel in memchr::memchr_iter(b'\n', &bytes[from..cuts[index + 1]]) {
+            for (at, rel) in
+                (slots[index]..).zip(memchr::memchr_iter(b'\n', &bytes[from..cuts[index + 1]]))
+            {
                 unsafe {
                     *((ptr as *mut usize).add(at)) = base + from + rel;
                 }
-                at += 1;
             }
         });
     };

@@ -1424,11 +1424,7 @@ fn fill_stream_frames(
                     ids: local_ids.clone(),
                 }
             };
-            let frames = if n_atoms == 0 {
-                0
-            } else {
-                local_ids.len() / n_atoms
-            };
+            let frames = local_ids.len().checked_div(n_atoms).unwrap_or(0);
             emit_species(batches, worker as u16, frames, &chunk);
         }
     }
