@@ -81,10 +81,10 @@ Its server can take a page back or refuse to store one, and a mapped
 access reports that as =SIGBUS= where =read= and =write= return an error.
 Such a client can also report a full quota after =write= returned, so the
 data is synced before the rename that publishes it.
-Gzip, zstd, and extxyz files, and the files of a writer that stays open
-between frames, are written in place and not renamed.
-A writer that stays open does not sync every frame, so an error that
-arrives later is not always reported there.
+The file of a writer that stays open between frames is written in place and
+not renamed.
+Such a writer does not sync every frame, so an error that arrives later is
+not always reported there.
 A whole-file read that fails with =ESTALE=, because another client
 replaced the file, is started again up to two times.
 A CON-bin read and a ranked read in shared mode do the same, and there all

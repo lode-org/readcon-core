@@ -3432,7 +3432,9 @@ pub fn binding_rewrite_frame(frame: &ConFrame) -> Result<ConFrame, crate::error:
 impl ConFrameWriter<File> {
     /// Creates a new `ConFrameWriter` that writes to a file at the given path.
     ///
-    /// This is a convenience function that creates the file and wraps it.
+    /// The file is truncated now and grows with each frame, so other programs
+    /// can follow it, and a writer that is dropped early leaves the frames
+    /// written so far. [`write_frame_refs_to_path`] replaces a file in one step.
     pub fn from_path<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let file = File::create(path)?;
         Ok(Self::new(file))
@@ -4168,6 +4170,55 @@ pub(crate) fn publish_new<E>(
     let mut staged = Unpublished::create(dest).map_err(&map_io)?;
     write(&mut staged.file)?;
     staged.commit(dest).map_err(map_io)
+}
+
+/// [`publish_new`] for a file that was always written in place.
+///
+/// It still is where a rename does not do: `dest` is a link, a device or a
+/// pipe, has other names, another owner or no write permission, or its
+/// directory takes no new file. A failed write then leaves part of the text.
+pub(crate) fn publish_or_truncate<E>(
+    dest: &Path,
+    map_io: impl Fn(io::Error) -> E,
+    write: impl Fn(&mut File) -> Result<(), E>,
+) -> Result<(), E> {
+    if can_replace(dest) {
+        match Unpublished::create(dest) {
+            Ok(mut staged) => {
+                write(&mut staged.file)?;
+                match staged.commit(dest) {
+                    // A file can be a mount point of its own.
+                    Err(err) if err.kind() == io::ErrorKind::ResourceBusy => {}
+                    done => return done.map_err(map_io),
+                }
+            }
+            Err(err) => match err.kind() {
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {}
+                _ => return Err(map_io(err)),
+            },
+        }
+    }
+    let mut file = File::create(dest).map_err(&map_io)?;
+    write(&mut file)?;
+    crate::fsclass::settle(&file).map_err(map_io)
+}
+
+/// Whether a new file at `dest` can stand for the one that is there, if any.
+fn can_replace(dest: &Path) -> bool {
+    let old = match std::fs::symlink_metadata(dest) {
+        Ok(old) => old,
+        Err(err) => return err.kind() == io::ErrorKind::NotFound,
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: the call has no conditions and cannot fail.
+        if old.nlink() != 1 || old.uid() != unsafe { libc::geteuid() } {
+            return false;
+        }
+    }
+    // The open asks for the permission. It would block on a pipe.
+    old.is_file() && OpenOptions::new().write(true).open(dest).is_ok()
 }
 
 fn mass_runs(masses: &[f64]) -> (Vec<usize>, Vec<f64>) {
@@ -6348,7 +6399,7 @@ fn formatted_parts(
     }
 }
 
-fn pwrite_borrowed(file: &File, parts: &[&[u8]]) -> io::Result<()> {
+pub(crate) fn pwrite_borrowed(file: &File, parts: &[&[u8]]) -> io::Result<()> {
     let mut offset = 0u64;
     let mut offsets = Vec::with_capacity(parts.len());
     for part in parts {
@@ -7210,6 +7261,94 @@ mod publish_tests {
         assert_eq!(full.kind(), io::ErrorKind::WriteZero);
     }
 
+    fn store(dest: &Path) -> io::Result<()> {
+        publish_or_truncate(dest, |err| err, |file| file.write_all(b"new"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_with_one_name_is_replaced() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        store(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        std::fs::write(&path, b"previous").unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o640)).unwrap();
+        let mut reader = File::open(&path).unwrap();
+        store(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o640);
+        let mut seen = Vec::new();
+        reader.read_to_end(&mut seen).unwrap();
+        assert_eq!(seen, b"previous");
+        assert_eq!(scratches(dir.path()), Vec::<PathBuf>::new());
+    }
+
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn a_file_that_a_rename_would_change_is_written_in_place() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let old = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"previous").unwrap();
+            path
+        };
+        let number = |path: &Path| std::fs::metadata(path).unwrap().ino();
+
+        let (target, missing) = (old("target"), dir.path().join("missing"));
+        let link = dir.path().join("link");
+        for target in [&target, &missing] {
+            symlink(target, &link).unwrap();
+            store(&link).unwrap();
+            assert!(link.is_symlink());
+            assert_eq!(std::fs::read(target).unwrap(), b"new");
+            std::fs::remove_file(&link).unwrap();
+        }
+
+        let (path, other) = (old("name"), dir.path().join("other"));
+        std::fs::hard_link(&path, &other).unwrap();
+        store(&path).unwrap();
+        assert_eq!(std::fs::read(&other).unwrap(), b"new");
+        assert_eq!(number(&path), number(&other));
+
+        let full = store(Path::new("/dev/full")).unwrap_err();
+        assert_eq!(full.raw_os_error(), Some(libc::ENOSPC));
+
+        let pipe = dir.path().join("pipe");
+        let name = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let reader = std::thread::spawn({
+            let pipe = pipe.clone();
+            move || std::fs::read(pipe).unwrap()
+        });
+        store(&pipe).unwrap();
+        assert_eq!(reader.join().unwrap(), b"new");
+
+        // Permissions do not stop root.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
+        };
+        let shut = dir.path().join("shut");
+        std::fs::create_dir(&shut).unwrap();
+        let (path, fixed) = (old("shut/out"), old("fixed"));
+        let before = number(&path);
+        mode(&shut, 0o500);
+        mode(&fixed, 0o400);
+        let (written, refused) = (store(&path), store(&fixed));
+        mode(&shut, 0o700);
+        written.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(number(&path), before);
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&fixed).unwrap(), b"previous");
+        assert_eq!(scratches(dir.path()), Vec::<PathBuf>::new());
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_failed_publish_returns_its_errno() {
@@ -7469,6 +7608,8 @@ mod network_files {
         use crate::extxyz_scan::{extxyz_path_with_threads, tables_from_extxyz_bytes};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out");
+        let source = dir.path().join("in.con");
+        std::fs::write(&source, write_frames_to_vec(&[frame(2)]).unwrap()).unwrap();
         let frames = |count: usize, atoms: usize| {
             let frame = format!(
                 "{atoms}\nLattice=\"9 0 0 0 9 0 0 0 9\" Properties=species:S:1:pos:R:3 pbc=\"T T T\"\n{}",
@@ -7491,11 +7632,8 @@ mod network_files {
             ("zstd", &|| {
                 crate::compression::write_zstd_members_n(&path, b"text", 1).is_ok()
             }),
-            ("frame rows", &|| {
-                ConFrameWriter::new(Vec::<u8>::new())
-                    .mapped_file(File::create(&path).unwrap())
-                    .write_frame(&frame(2))
-                    .is_ok()
+            ("conversion", &|| {
+                crate::convert::convert_path_to_con(&source, &path).is_ok()
             }),
             ("extxyz tables", &|| {
                 crate::extxyz_scan::write_extxyz_path(&path, &frames(1, 2)).is_ok()
@@ -7506,8 +7644,24 @@ mod network_files {
         ];
         for (label, write) in writers {
             assert!(forced(FsClass::Network, None, write), "{label}");
+            let old = std::fs::read(&path).unwrap();
+            assert!(!old.is_empty(), "{label}");
+            std::fs::write(&path, b"old").unwrap();
             assert!(!forced(FsClass::Network, Some(libc::EIO), write), "{label}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"old", "{label}");
+            assert_eq!(scratches(dir.path()), Vec::<std::path::PathBuf>::new());
+            assert!(forced(FsClass::Network, None, write), "{label}");
+            assert!(std::fs::read(&path).unwrap() == old, "{label}");
         }
+        // These rows go to a file that the caller has opened.
+        let rows = || {
+            ConFrameWriter::new(Vec::<u8>::new())
+                .mapped_file(File::create(&path).unwrap())
+                .write_frame(&frame(2))
+                .is_ok()
+        };
+        assert!(forced(FsClass::Network, None, rows));
+        assert!(!forced(FsClass::Network, Some(libc::EIO), rows));
     }
 }
 

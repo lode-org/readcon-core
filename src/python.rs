@@ -2733,13 +2733,17 @@ impl PyConFrame {
         let frame = this.to_con_frame(py)?;
         let path_owned = path.to_owned();
         py.detach(move || {
-            let mut writer = ConFrameWriter::from_path(Path::new(&path_owned))
-                .map_err(|e| e.to_string())?
-                .canonical(canonical);
-            write_stamped_frame(&mut writer, &frame).map_err(|e| e.to_string())?;
-            writer.flush().map_err(|e| e.to_string())
+            crate::writer::publish_or_truncate(
+                Path::new(&path_owned),
+                crate::writer::WriteError::Io,
+                |file| {
+                    let mut writer = ConFrameWriter::new(file).canonical(canonical);
+                    write_stamped_frame(&mut writer, &frame)?;
+                    writer.flush().map_err(crate::writer::WriteError::Io)
+                },
+            )
         })
-        .map_err(PyIOError::new_err)
+        .map_err(|err| PyIOError::new_err(err.to_string()))
     }
 }
 
@@ -7852,6 +7856,23 @@ fn try_fused_owned(
     Ok(true)
 }
 
+fn write_bound(
+    sink: impl std::io::Write,
+    frames: &[Option<ConFrame>],
+    precision: Option<usize>,
+    canonical: bool,
+) -> Result<(), crate::writer::WriteError> {
+    let mut writer = match precision {
+        Some(precision) => ConFrameWriter::with_precision(sink, precision),
+        None => ConFrameWriter::new(sink),
+    }
+    .canonical(canonical);
+    for frame in frames {
+        writer.write_frame_bound(stored_frame(frame))?;
+    }
+    writer.flush().map_err(crate::writer::WriteError::Io)
+}
+
 fn write_owned_compressed(
     path: &Path,
     frames: &[Option<ConFrame>],
@@ -7901,32 +7922,23 @@ fn write_owned_compressed(
         }
         return Ok(());
     }
+    let io_err = crate::writer::WriteError::Io;
     if gzip {
-        let mut writer = match precision {
-            Some(precision) => ConFrameWriter::from_path_gzip_with_precision(path, precision)
-                .map_err(crate::writer::WriteError::Io)?,
-            None => ConFrameWriter::from_path_gzip(path).map_err(crate::writer::WriteError::Io)?,
-        }
-        .canonical(canonical);
-        for frame in frames {
-            writer.write_frame_bound(stored_frame(frame))?;
-        }
-        writer.flush().map_err(crate::writer::WriteError::Io)?;
-        return Ok(());
+        return crate::writer::publish_or_truncate(path, io_err, |file| {
+            let mut encoder = crate::compression::gzip_encoder(file);
+            write_bound(&mut encoder, frames, precision, canonical)?;
+            encoder.finish().map_err(io_err)?;
+            Ok(())
+        });
     }
     #[cfg(feature = "zstd")]
     {
-        let mut writer = match precision {
-            Some(precision) => ConFrameWriter::from_path_zstd_with_precision(path, precision)
-                .map_err(crate::writer::WriteError::Io)?,
-            None => ConFrameWriter::from_path_zstd(path).map_err(crate::writer::WriteError::Io)?,
-        }
-        .canonical(canonical);
-        for frame in frames {
-            writer.write_frame_bound(stored_frame(frame))?;
-        }
-        writer.flush().map_err(crate::writer::WriteError::Io)?;
-        Ok(())
+        crate::writer::publish_or_truncate(path, io_err, |file| {
+            let mut encoder = crate::compression::zstd_encoder(file).map_err(io_err)?;
+            write_bound(&mut encoder, frames, precision, canonical)?;
+            encoder.finish().map_err(io_err)?;
+            Ok(())
+        })
     }
     #[cfg(not(feature = "zstd"))]
     {
@@ -12377,80 +12389,14 @@ fn staged_extxyz_bytes(
 }
 
 fn write_bytes_parallel(path: &str, bytes: &[u8], workers: usize) -> std::io::Result<()> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let _ = OpenOptionsExt::mode(&mut opts, 0o644);
-    }
-    let file = opts.open(path)?;
-    file.set_len(bytes.len() as u64)?;
-    if workers < 2 || bytes.len() < (1 << 20) {
-        use std::io::Write;
-        let mut file = file;
-        return file.write_all(bytes);
-    }
-    let chunk = bytes.len().div_ceil(workers);
-    std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for worker in 0..workers {
-            let from = worker * chunk;
-            if from >= bytes.len() {
-                break;
-            }
-            let to = (from + chunk).min(bytes.len());
-            let cloned = file.try_clone()?;
-            handles.push(scope.spawn(move || pwrite_all(&cloned, &bytes[from..to], from as u64)));
+    let store = |file: &mut std::fs::File| {
+        if workers < 2 || bytes.len() < (1 << 20) || file.set_len(bytes.len() as u64).is_err() {
+            return std::io::Write::write_all(file, bytes);
         }
-        for handle in handles {
-            handle
-                .join()
-                .unwrap_or_else(|_| Err(std::io::Error::other("write")))?;
-        }
-        Ok(())
-    })
-}
-
-fn pwrite_all(file: &std::fs::File, buf: &[u8], mut offset: u64) -> std::io::Result<()> {
-    if buf.is_empty() {
-        return Ok(());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let fd = file.as_raw_fd();
-        let mut written = 0usize;
-        while written < buf.len() {
-            let n = unsafe {
-                libc::pwrite(
-                    fd,
-                    buf[written..].as_ptr() as *const libc::c_void,
-                    buf.len() - written,
-                    offset as libc::off_t,
-                )
-            };
-            if n < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err);
-            }
-            if n == 0 {
-                return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "pwrite"));
-            }
-            written += n as usize;
-            offset += n as u64;
-        }
-        Ok(())
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileExt;
-        file.seek_write(buf, offset)?;
-        Ok(())
-    }
+        let chunks: Vec<&[u8]> = bytes.chunks(bytes.len().div_ceil(workers)).collect();
+        crate::writer::pwrite_borrowed(file, &chunks)
+    };
+    crate::writer::publish_or_truncate(Path::new(path), |err| err, store)
 }
 
 /// Read a PDB file into positions, masses and the cell.

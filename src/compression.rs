@@ -658,12 +658,14 @@ fn release(map: &memmap2::Mmap, start: usize, end: usize) -> io::Result<()> {
 }
 
 /// Creates a gzip-compressed writer wrapping a file at the given path.
+///
+/// The file is truncated now and grows while the writer is used.
 pub fn gzip_writer(path: &Path) -> io::Result<flate2::write::GzEncoder<std::fs::File>> {
-    let file = std::fs::File::create(path)?;
-    Ok(flate2::write::GzEncoder::new(
-        file,
-        flate2::Compression::new(GZIP_LEVEL),
-    ))
+    Ok(gzip_encoder(std::fs::File::create(path)?))
+}
+
+pub(crate) fn gzip_encoder<W: Write>(sink: W) -> flate2::write::GzEncoder<W> {
+    flate2::write::GzEncoder::new(sink, flate2::Compression::new(GZIP_LEVEL))
 }
 
 /// How many independent compression members a payload of `nbytes` uses.
@@ -852,7 +854,7 @@ unsafe fn count_newlines_avx2(data: &[u8]) -> usize {
 }
 
 fn gzip_member(data: &[u8]) -> io::Result<Vec<u8>> {
-    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(GZIP_LEVEL));
+    let mut enc = gzip_encoder(Vec::new());
     enc.write_all(data)?;
     enc.finish()
 }
@@ -992,25 +994,17 @@ fn write_fused_frame(
             None => return Err(io::Error::other("compress")),
         }
     }
-    if gzip {
-        if encoded.len() > 1 {
+    let count = encoded.len();
+    if count > 1 {
+        if gzip {
             stamp_gzip_index(&mut encoded, &plain_lens, Some(&rows));
-        }
-        write_members(path, &encoded)?;
-    } else {
-        #[cfg(feature = "zstd")]
-        {
-            let mut file = std::fs::File::create(path)?;
-            if encoded.len() > 1 {
-                file.write_all(&zstd_index_frame(&encoded, &plain_lens, Some(&rows)))?;
-            }
-            for part in &encoded {
-                file.write_all(part)?;
-            }
-            crate::fsclass::settle(&file)?;
+        } else {
+            #[cfg(feature = "zstd")]
+            encoded.insert(0, zstd_index_frame(&encoded, &plain_lens, Some(&rows)));
         }
     }
-    Ok(encoded.len())
+    write_members(path, &encoded)?;
+    Ok(count)
 }
 
 pub fn write_gzip_members_limited(
@@ -1562,14 +1556,16 @@ where
 }
 
 fn write_members(path: &Path, members: &[Vec<u8>]) -> io::Result<()> {
-    let mut file = std::fs::File::create(path)?;
-    for member in members {
-        file.write_all(member)?;
-    }
-    crate::fsclass::settle(&file)
+    crate::writer::publish_or_truncate(
+        path,
+        |err| err,
+        |file| members.iter().try_for_each(|member| file.write_all(member)),
+    )
 }
 
 /// Creates a zstd-compressed writer wrapping a file at the given path.
+///
+/// The file is truncated now and grows while the writer is used.
 ///
 /// Returns a finished writer ready for streaming line writes; the caller
 /// is responsible for dropping the writer to flush the final frame.
@@ -1578,10 +1574,14 @@ fn write_members(path: &Path, members: &[Vec<u8>]) -> io::Result<()> {
 pub fn zstd_writer(
     path: &Path,
 ) -> io::Result<zstd::stream::write::AutoFinishEncoder<'static, std::fs::File>> {
-    let file = std::fs::File::create(path)?;
-    // Level 3 is the zstd CLI default; balances ratio against speed.
-    let encoder = zstd::stream::write::Encoder::new(file, ZSTD_LEVEL)?;
-    Ok(encoder.auto_finish())
+    Ok(zstd_encoder(std::fs::File::create(path)?)?.auto_finish())
+}
+
+#[cfg(feature = "zstd")]
+pub(crate) fn zstd_encoder<W: Write>(
+    sink: W,
+) -> io::Result<zstd::stream::write::Encoder<'static, W>> {
+    zstd::stream::write::Encoder::new(sink, ZSTD_LEVEL)
 }
 
 /// Writes `data` as concatenated zstd frames at [`ZSTD_LEVEL`].
@@ -1615,7 +1615,7 @@ pub fn write_zstd_members_limited(
     let t1 = std::time::Instant::now();
     // One frame keeps the `bulk::compress` bytes. Several frames reuse a
     // context; the plaintext is what callers compare.
-    let encoded = if parts.len() < 2 {
+    let mut encoded = if parts.len() < 2 {
         encode_parts(&parts, 1, |part| {
             zstd::bulk::compress(part, ZSTD_LEVEL).map_err(|err| io::Error::other(err.to_string()))
         })?
@@ -1625,17 +1625,13 @@ pub fn write_zstd_members_limited(
     let t_encode = t1.elapsed().as_secs_f64();
     let t2 = std::time::Instant::now();
     let count = encoded.len();
-    let mut file = std::fs::File::create(path)?;
     if count > 1 {
         let rows = coord_member_rows(data, &parts);
-        file.write_all(&zstd_index_frame(&encoded, &plain, rows.as_deref()))?;
+        encoded.insert(0, zstd_index_frame(&encoded, &plain, rows.as_deref()));
     }
     let t_index = t2.elapsed().as_secs_f64();
     let t3 = std::time::Instant::now();
-    for frame in &encoded {
-        file.write_all(frame)?;
-    }
-    crate::fsclass::settle(&file)?;
+    write_members(path, &encoded)?;
     if trace {
         eprintln!(
             "zstd-write split={t_split:.4} encode={t_encode:.4} index={t_index:.4} io={:.4} members={count} threads={threads}",

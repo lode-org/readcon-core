@@ -2764,7 +2764,7 @@ pub fn extxyz_path_with_threads(
     }
     if !(workers >= 2 && n_frames == 1 && n_atoms >= 4096) {
         let bytes = extxyz_bytes_with_threads(n_frames, n_atoms, cell, columns, workers)?;
-        return store(path, &bytes).map_err(|err| err.to_string().into());
+        return store(path, &bytes);
     }
     if cell.len() < 6 {
         return Err("cell".into());
@@ -2793,58 +2793,59 @@ pub fn extxyz_path_with_threads(
     let groups = workers.saturating_mul(4).max(workers);
     let chunk = n_atoms.div_ceil(groups).max(1);
     let nparts = n_atoms.div_ceil(chunk);
-    let mut file = std::fs::File::create(path).map_err(|err| err.to_string())?;
-    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<u8>)>(2);
-    let format_threads = workers.saturating_sub(1).max(1);
-    let next_job = std::sync::atomic::AtomicUsize::new(0);
-    let jobs = &next_job;
-    std::thread::scope(|scope| {
-        for _ in 0..format_threads {
-            let tx = tx.clone();
-            scope.spawn(move || {
-                loop {
-                    let index = jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if index >= nparts {
-                        break;
-                    }
-                    let from = index * chunk;
-                    if from >= n_atoms {
-                        break;
-                    }
-                    let to = (from + chunk).min(n_atoms);
-                    let mut part = Vec::with_capacity((to - from).saturating_mul(64));
-                    for atom in from..to {
-                        for (slot, column) in columns.iter().enumerate() {
-                            if slot > 0 {
-                                part.push(b' ');
-                            }
-                            column.write_fields(atom * column.column_width(), &mut part);
+    replace_file(path, |file| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<u8>)>(2);
+        let format_threads = workers.saturating_sub(1).max(1);
+        let next_job = std::sync::atomic::AtomicUsize::new(0);
+        let jobs = &next_job;
+        std::thread::scope(|scope| {
+            for _ in 0..format_threads {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    loop {
+                        let index = jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if index >= nparts {
+                            break;
                         }
-                        part.push(b'\n');
+                        let from = index * chunk;
+                        if from >= n_atoms {
+                            break;
+                        }
+                        let to = (from + chunk).min(n_atoms);
+                        let mut part = Vec::with_capacity((to - from).saturating_mul(64));
+                        for atom in from..to {
+                            for (slot, column) in columns.iter().enumerate() {
+                                if slot > 0 {
+                                    part.push(b' ');
+                                }
+                                column.write_fields(atom * column.column_width(), &mut part);
+                            }
+                            part.push(b'\n');
+                        }
+                        if tx.send((index, part)).is_err() {
+                            break;
+                        }
                     }
-                    if tx.send((index, part)).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        drop(tx);
-        // Dropped on an early return, which ends a formatter blocked in `send`.
-        let rx = rx;
-        use std::io::Write;
-        file.write_all(header.as_bytes())
-            .map_err(|err| err.to_string())?;
-        let mut next = 0usize;
-        let mut pending = std::collections::BTreeMap::<usize, Vec<u8>>::new();
-        while next < nparts {
-            let (index, part) = rx.recv().map_err(|_| "write".to_string())?;
-            pending.insert(index, part);
-            while let Some(part) = pending.remove(&next) {
-                file.write_all(&part).map_err(|err| err.to_string())?;
-                next += 1;
+                });
             }
-        }
-        Ok(crate::fsclass::settle(&file).map_err(|err| err.to_string())?)
+            drop(tx);
+            // Dropped on an early return, which ends a formatter blocked in `send`.
+            let rx = rx;
+            use std::io::Write;
+            file.write_all(header.as_bytes())
+                .map_err(|err| err.to_string())?;
+            let mut next = 0usize;
+            let mut pending = std::collections::BTreeMap::<usize, Vec<u8>>::new();
+            while next < nparts {
+                let (index, part) = rx.recv().map_err(|_| "write".to_string())?;
+                pending.insert(index, part);
+                while let Some(part) = pending.remove(&next) {
+                    file.write_all(&part).map_err(|err| err.to_string())?;
+                    next += 1;
+                }
+            }
+            Ok(())
+        })
     })
 }
 
@@ -2915,46 +2916,47 @@ fn write_frame_batches(
     let groups = workers.saturating_mul(4).max(workers);
     let chunk = n_frames.div_ceil(groups).max(1);
     let nparts = n_frames.div_ceil(chunk);
-    let mut file = std::fs::File::create(path).map_err(|err| err.to_string())?;
-    let (tx, rx) = std::sync::mpsc::channel::<Result<(usize, Vec<u8>), ConvertError>>();
-    let format_threads = workers.saturating_sub(1).max(1);
-    let next_job = std::sync::atomic::AtomicUsize::new(0);
-    let jobs = &next_job;
-    let props = properties.as_str();
-    std::thread::scope(|scope| {
-        for _ in 0..format_threads {
-            let tx = tx.clone();
-            scope.spawn(move || {
-                loop {
-                    let index = jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if index >= nparts {
-                        break;
+    replace_file(path, |file| {
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(usize, Vec<u8>), ConvertError>>();
+        let format_threads = workers.saturating_sub(1).max(1);
+        let next_job = std::sync::atomic::AtomicUsize::new(0);
+        let jobs = &next_job;
+        let props = properties.as_str();
+        std::thread::scope(|scope| {
+            for _ in 0..format_threads {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    loop {
+                        let index = jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if index >= nparts {
+                            break;
+                        }
+                        let from = index * chunk;
+                        if from >= n_frames {
+                            break;
+                        }
+                        let to = (from + chunk).min(n_frames);
+                        let part = format_extxyz_range(from, to, n_atoms, cell, columns, props);
+                        if tx.send(part.map(|buf| (index, buf))).is_err() {
+                            break;
+                        }
                     }
-                    let from = index * chunk;
-                    if from >= n_frames {
-                        break;
-                    }
-                    let to = (from + chunk).min(n_frames);
-                    let part = format_extxyz_range(from, to, n_atoms, cell, columns, props);
-                    if tx.send(part.map(|buf| (index, buf))).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        drop(tx);
-        use std::io::Write;
-        let mut next = 0usize;
-        let mut pending = std::collections::BTreeMap::<usize, Vec<u8>>::new();
-        while next < nparts {
-            let (index, part) = rx.recv().map_err(|_| "write".to_string())??;
-            pending.insert(index, part);
-            while let Some(part) = pending.remove(&next) {
-                file.write_all(&part).map_err(|err| err.to_string())?;
-                next += 1;
+                });
             }
-        }
-        Ok(crate::fsclass::settle(&file).map_err(|err| err.to_string())?)
+            drop(tx);
+            use std::io::Write;
+            let mut next = 0usize;
+            let mut pending = std::collections::BTreeMap::<usize, Vec<u8>>::new();
+            while next < nparts {
+                let (index, part) = rx.recv().map_err(|_| "write".to_string())??;
+                pending.insert(index, part);
+                while let Some(part) = pending.remove(&next) {
+                    file.write_all(&part).map_err(|err| err.to_string())?;
+                    next += 1;
+                }
+            }
+            Ok(())
+        })
     })
 }
 
@@ -3025,11 +3027,18 @@ pub fn tables_to_extxyz_bytes(tables: &XyzTables) -> Result<Vec<u8>, ConvertErro
     extxyz_bytes(tables.n_frames, tables.n_atoms, &tables.cell, &columns)
 }
 
-fn store(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn replace_file(
+    path: &Path,
+    write: impl Fn(&mut fs::File) -> Result<(), ConvertError>,
+) -> Result<(), ConvertError> {
+    crate::writer::publish_or_truncate(path, |err| err.to_string().into(), write)
+}
+
+fn store(path: &Path, bytes: &[u8]) -> Result<(), ConvertError> {
     use std::io::Write;
-    let mut file = fs::File::create(path)?;
-    file.write_all(bytes)?;
-    crate::fsclass::settle(&file)
+    replace_file(path, |file| {
+        Ok(file.write_all(bytes).map_err(|err| err.to_string())?)
+    })
 }
 
 pub fn write_extxyz_path(path: &Path, tables: &XyzTables) -> Result<(), ConvertError> {

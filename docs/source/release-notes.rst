@@ -200,10 +200,19 @@ the same publish. The new inode is a second copy until the rename.
 A new file takes its mode from the umask, and a replaced file keeps its
 group and its read, write, and execute bits.
 
-Gzip, zstd, and extxyz files are written in place, and so is a file from
-a writer that stays open between frames (``ConFrameWriter::from_path`` and
-the C writer handle). A failed write there leaves a partial file under the
-published name.
+Gzip, zstd, and extxyz files, a converted file, and ``ConFrame.write_con`` in
+Python use the same publish.
+They are still written in place where a rename would change more than the
+bytes or is not allowed: the path is a symbolic link, a pipe, or a device,
+its directory takes no new file, or, on Unix, the file has several hard links
+or another owner.
+
+A writer that stays open between frames (``ConFrameWriter::from_path``, its
+gzip and zstd forms, and the C writer handle) also writes in place, because
+other programs can follow the file while it grows and no last call says that
+it is complete.
+A failed write in place leaves a partial file under the published name, and
+a writer that is dropped early leaves the frames written so far.
 
 Rewrite
 -------
