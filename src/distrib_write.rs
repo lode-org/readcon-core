@@ -1772,65 +1772,75 @@ mod wide_rank_sha {
         assert_eq!(share_counts(&[0, 0], &[len / 2, len / 2], 0), None);
     }
 
-    /// The function that fails: 1 is `MPI_File_sync`, 2 is `fdatasync`.
-    static FAIL_SYNC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    /// The function that fails: 1 is `fdatasync`, and the others are below.
+    static FAILS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
     /// This definition replaces the one of the C library.
     #[unsafe(no_mangle)]
     extern "C" fn fdatasync(fd: i32) -> i32 {
-        if FAIL_SYNC.load(std::sync::atomic::Ordering::SeqCst) == 2 {
+        if FAILS.load(std::sync::atomic::Ordering::SeqCst) == 1 {
             unsafe { *libc::__errno_location() = libc::EDQUOT };
             return -1;
         }
         unsafe { libc::syscall(libc::SYS_fdatasync, fd) as i32 }
     }
 
-    /// The MPI profiling interface: this definition replaces the library's.
-    #[unsafe(no_mangle)]
-    extern "C" fn MPI_File_sync(file: mpi::ffi::MPI_File) -> i32 {
-        unsafe extern "C" {
-            fn PMPI_File_sync(file: mpi::ffi::MPI_File) -> i32;
-        }
-        let rc = unsafe { PMPI_File_sync(file) };
-        if FAIL_SYNC.load(std::sync::atomic::Ordering::SeqCst) == 1 {
-            1
-        } else {
-            rc
-        }
+    /// The MPI profiling interface: a definition here replaces the library's.
+    macro_rules! fail_after {
+        ($number:literal, $name:ident, $real:ident, $($arg:ident: $kind:ty),*) => {
+            #[unsafe(no_mangle)]
+            extern "C" fn $name($($arg: $kind),*) -> i32 {
+                unsafe extern "C" {
+                    fn $real($($arg: $kind),*) -> i32;
+                }
+                let rc = unsafe { $real($($arg),*) };
+                if FAILS.load(std::sync::atomic::Ordering::SeqCst) == $number {
+                    1
+                } else {
+                    rc
+                }
+            }
+        };
     }
+    use mpi::ffi::{MPI_Datatype, MPI_File, MPI_Offset, MPI_Status};
+    fail_after!(2, MPI_File_sync, PMPI_File_sync, file: MPI_File);
+    fail_after!(3, MPI_File_close, PMPI_File_close, file: *mut MPI_File);
+    fail_after!(4, MPI_File_set_size, PMPI_File_set_size, file: MPI_File, size: MPI_Offset);
+    fail_after!(5, MPI_File_write_at_all, PMPI_File_write_at_all, file: MPI_File,
+        at: MPI_Offset, bytes: *const std::ffi::c_void, count: i32, kind: MPI_Datatype,
+        status: *mut MPI_Status);
 
     #[test]
-    fn a_failed_writeback_keeps_the_destination() {
-        on_ranks(
-            2,
-            "a_failed_writeback_keeps_the_destination",
-            |comm, dir| {
-                let out = dir.join("out.con");
-                let rank = comm.rank();
-                let store = |byte: u8, by, rewrite| {
-                    let plan = RankedPlan {
-                        forced: true,
-                        ..plan(by, true)
-                    };
-                    let offset = rank as u64 * 4;
-                    write_store(comm, &out, &[byte; 4], offset, 8, plan, rewrite, false)
+    fn a_failed_store_keeps_the_destination() {
+        on_ranks(2, "a_failed_store_keeps_the_destination", |comm, dir| {
+            let out = dir.join("out.con");
+            let rank = comm.rank();
+            let store = |byte: u8, by, rewrite| {
+                let plan = RankedPlan {
+                    forced: true,
+                    ..plan(by, true)
                 };
-                store(b'a', RankedStore::MpiIo, false).expect("write");
-                for (by, fails) in [
-                    (RankedStore::MpiIo, 1),
-                    (RankedStore::MpiIo, 2),
-                    (RankedStore::Parallel, 2),
-                ] {
-                    let fails = if rank == 1 { fails } else { 0 };
-                    FAIL_SYNC.store(fails, std::sync::atomic::Ordering::SeqCst);
-                    for rewrite in [false, true] {
-                        let err = store(b'b', by, rewrite).expect_err("a failed writeback");
-                        assert!(err.to_string().contains("rank 1: "), "{err}");
-                        assert_eq!(std::fs::read(&out).unwrap(), b"aaaaaaaa");
-                    }
+                let offset = rank as u64 * 4;
+                write_store(comm, &out, &[byte; 4], offset, 8, plan, rewrite, false)
+            };
+            store(b'a', RankedStore::MpiIo, false).expect("write");
+            for (by, fails) in [
+                (RankedStore::Parallel, 1),
+                (RankedStore::MpiIo, 1),
+                (RankedStore::MpiIo, 2),
+                (RankedStore::MpiIo, 3),
+                (RankedStore::MpiIo, 4),
+                (RankedStore::MpiIo, 5),
+            ] {
+                let fails = if rank == 1 { fails } else { 0 };
+                FAILS.store(fails, std::sync::atomic::Ordering::SeqCst);
+                for rewrite in [false, true] {
+                    let err = store(b'b', by, rewrite).expect_err("a failed store");
+                    assert!(err.to_string().contains("rank 1: "), "{err}");
+                    assert_eq!(std::fs::read(&out).unwrap(), b"aaaaaaaa");
                 }
-            },
-        );
+            }
+        });
     }
 
     #[test]
