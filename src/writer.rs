@@ -4000,6 +4000,10 @@ fn child_may_share_memory() -> bool {
 /// `fork` copies the page tables, which takes longer than the rest of a small
 /// write. This child uses the memory of its parent, as in `posix_spawn`, and
 /// is forked only where that is refused.
+///
+/// The child that shares memory sends no `SIGCHLD` when it exits. So a handler
+/// or a thread that waits for any child does not collect it, nor does the
+/// kernel where that signal is ignored. Only a wait with `__WALL` finds it.
 #[cfg(target_os = "linux")]
 fn start_child<F: Fn() -> i32>(run: &F) -> io::Result<libc::pid_t> {
     extern "C" fn enter<F: Fn() -> i32>(run: *mut libc::c_void) -> libc::c_int {
@@ -4021,7 +4025,7 @@ fn start_child<F: Fn() -> i32>(run: &F) -> io::Result<libc::pid_t> {
         let mut pid = -1;
         if child_may_share_memory() {
             let top = stack.as_mut_ptr().add(stack.capacity());
-            let flags = libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD;
+            let flags = libc::CLONE_VM | libc::CLONE_VFORK;
             let arg = std::ptr::from_ref(run).cast_mut().cast();
             pid = libc::clone(enter::<F>, top.cast(), flags, arg);
         }
@@ -4045,7 +4049,7 @@ fn start_child<F: Fn() -> i32>(run: &F) -> io::Result<libc::pid_t> {
 fn in_child(run: impl Fn() -> i32) -> io::Result<i32> {
     let pid = start_child(&run)?;
     let mut status = 0;
-    while unsafe { libc::waitpid(pid, &mut status, 0) } < 0 {
+    while unsafe { libc::waitpid(pid, &mut status, libc::__WALL) } < 0 {
         let err = io::Error::last_os_error();
         if err.kind() != io::ErrorKind::Interrupted {
             return Err(err);
@@ -7036,6 +7040,44 @@ mod publish_tests {
         go_on.write_all(b"g").unwrap();
         finished.read_exact(&mut seen).unwrap();
         assert_eq!(seen, text);
+    }
+
+    /// A wait for any child, as in the `SIGCHLD` handler of an event loop,
+    /// does not collect the child, nor does the kernel where the signal is
+    /// ignored. A forked child has no such protection. Each case runs in a
+    /// process of its own, so the other tests keep their children.
+    #[cfg(all(target_os = "linux", not(any(miri, tsan_run))))]
+    #[test]
+    fn a_child_is_left_for_its_own_parent_to_collect() {
+        if !run_in_child().1 {
+            return;
+        }
+        for (handler, flags) in [
+            (libc::SIG_DFL, 0),
+            (libc::SIG_IGN, 0),
+            (libc::SIG_DFL, libc::SA_NOCLDWAIT),
+        ] {
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0);
+            let mut status = 0;
+            unsafe {
+                if pid == 0 {
+                    let mut action = std::mem::zeroed::<libc::sigaction>();
+                    action.sa_sigaction = handler;
+                    action.sa_flags = flags;
+                    let set = libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut());
+                    let mut info = std::mem::zeroed();
+                    let taken = start_child(&|| 0).is_err()
+                        || libc::waitid(libc::P_ALL, 0, &mut info, libc::WEXITED) == 0;
+                    let code = in_child(|| libc::ENOSPC).ok();
+                    let failed = set != 0 || taken || code != Some(libc::ENOSPC);
+                    libc::_exit(i32::from(failed));
+                }
+                assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            }
+            assert!(libc::WIFEXITED(status));
+            assert_eq!(libc::WEXITSTATUS(status), 0, "{handler} {flags}");
+        }
     }
 
     /// `write` stores one byte, then is interrupted, then stores the rest.
