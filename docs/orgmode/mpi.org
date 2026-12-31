@@ -54,6 +54,13 @@ Within a rank the parse runs on rayon (=n_threads=, 0 for the global pool).
 Equal frames still tile when the file ends in whitespace.
 A =shared= read maps a file on a local filesystem and uses =pread= on any
 other.
+The ranks compare the inode number of the file that each of them opened.
+When it differs, because the file was replaced, all ranks open it again.
+A client can name the old file for longer than that, and sshfs, or SMB with
+=noserverino=, numbers files on each node in its own way.
+Rank 0 then reads for all ranks, as in =scatter=.
+Such numbers can also be equal by chance, and that replacement is not noticed.
+Copies on the local disk of each node are read in place.
 On a filesystem that other nodes share, =auto= is =scatter= for a file with
 less than 1 MiB per rank and less than 64 MiB in all, so only rank 0 opens it.
 One frame is split by atom lines, so a million-atom frame uses every rank.

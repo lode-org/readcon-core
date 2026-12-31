@@ -148,6 +148,8 @@ impl MagicProbe {
 /// may return fewer than were asked for, so only four bytes or a `read` of
 /// 0 end the probe. The bytes stay in front of the rest of the handle.
 pub(crate) fn probe_magic(file: &mut std::fs::File) -> io::Result<MagicProbe> {
+    #[cfg(test)]
+    crate::fsclass::read_fault()?;
     let mut probe = MagicProbe {
         buf: [0; 4],
         n: 0,
@@ -179,10 +181,19 @@ pub(crate) fn handle_is_seekable(file: &mut std::fs::File) -> bool {
     file.stream_position().is_ok()
 }
 
+/// The file at `path` and its first bytes, which the handle is then past.
+pub(crate) fn open_probed(path: &Path) -> io::Result<(std::fs::File, MagicProbe)> {
+    crate::fsclass::retry_stale(crate::fsclass::is_stale, || {
+        let mut file = std::fs::File::open(path)?;
+        let magic = probe_magic(&mut file)?;
+        Ok((file, magic))
+    })
+}
+
 /// Whether the file at `path` starts with a gzip or zstd magic.
 pub(crate) fn path_is_compressed(path: &Path) -> io::Result<bool> {
-    let probe = probe_magic(&mut std::fs::File::open(path)?)?;
-    Ok(detect_compression(probe.bytes()) != Compression::None)
+    let (_, magic) = open_probed(path)?;
+    Ok(detect_compression(magic.bytes()) != Compression::None)
 }
 
 /// Load `path` for a parse. See [`ByteSource`].
@@ -296,6 +307,8 @@ pub(crate) fn read_raw(path: &Path, map: bool) -> io::Result<(ByteSource, std::f
         {
             return Ok((ByteSource::Map(map), metadata));
         }
+        #[cfg(test)]
+        crate::fsclass::read_fault()?;
         let mut bytes = Vec::with_capacity(sized(metadata.len()));
         file.read_to_end(&mut bytes)?;
         Ok((ByteSource::Buf(bytes), metadata))
@@ -469,12 +482,12 @@ fn zstd_unsupported() -> io::Error {
 /// and every gzip member is read in order.
 /// The only memory used is the decoder's own buffers, so it does not grow
 /// with the file.
+/// A read that fails in the middle is an error of that stream, also when the
+/// file was replaced, since the new file does not continue the old one.
 pub fn open_decoded(path: &Path) -> Result<Box<dyn Read + Send>, Box<dyn std::error::Error>> {
-    let mut file = std::fs::File::open(path)?;
-    let mut magic = Vec::with_capacity(4);
-    (&mut file).take(4).read_to_end(&mut magic)?;
-    let compression = detect_compression(&magic);
-    let stream = io::Cursor::new(magic).chain(file);
+    let (file, magic) = open_probed(path)?;
+    let compression = detect_compression(magic.bytes());
+    let stream = io::Cursor::new(magic.bytes().to_vec()).chain(file);
     Ok(match compression {
         Compression::Gzip => Box::new(flate2::read::MultiGzDecoder::new(stream)),
         #[cfg(feature = "zstd")]
@@ -2837,5 +2850,37 @@ mod tests {
         assert_eq!(std::fs::read(&one).unwrap(), std::fs::read(&eight).unwrap());
         let loaded = crate::iterators::read_all_frames_phased(&eight, Some(4)).unwrap();
         assert_eq!(coords(&loaded.frames[0]), coords(&frame));
+    }
+
+    /// Every reader of a whole file gives the new one after an ESTALE, and
+    /// the error of the read after any other one.
+    #[test]
+    fn a_whole_read_starts_again_when_the_file_is_replaced() {
+        use crate::fsclass::{faulty, replaced};
+        use std::io::ErrorKind::{StaleNetworkFileHandle, TimedOut};
+        type Reader = fn(&Path) -> Option<Vec<u8>>;
+        let readers: [(&str, Reader); _] = [
+            ("read_file", |path| crate::fsclass::read_file(path).ok()),
+            ("read_bytes_owned", |path| {
+                Some(read_bytes_owned(path).ok()?.as_slice().to_vec())
+            }),
+            ("open_decoded", |path| {
+                let mut bytes = Vec::new();
+                open_decoded(path).ok()?.read_to_end(&mut bytes).ok()?;
+                Some(bytes)
+            }),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frames.con");
+        for (name, read) in readers {
+            for (kind, want) in [
+                (StaleNetworkFileHandle, Some(b"the new one".to_vec())),
+                (TimedOut, None),
+            ] {
+                std::fs::write(&path, b"old").unwrap();
+                let fault = replaced(&path, b"the new one", 0, kind);
+                assert_eq!(faulty(fault, || read(&path)), want, "{name}");
+            }
+        }
     }
 }

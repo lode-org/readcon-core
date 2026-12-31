@@ -256,7 +256,11 @@ pub(crate) fn is_stale(err: &io::Error) -> bool {
 
 /// [`std::fs::read`] of the file now at `path`.
 pub(crate) fn read_file(path: &Path) -> io::Result<Vec<u8>> {
-    retry_stale(is_stale, || std::fs::read(path))
+    retry_stale(is_stale, || {
+        #[cfg(test)]
+        read_fault()?;
+        std::fs::read(path)
+    })
 }
 
 /// Class of a Linux `statfs` magic.
@@ -338,6 +342,60 @@ pub(crate) fn forced<T>(class: FsClass, late_error: Option<i32>, body: impl FnOn
     let _reset = Reset;
     FORCED.set(Some((class, late_error)));
     body()
+}
+
+#[cfg(test)]
+type Fault = Box<dyn FnMut() -> io::Result<()>>;
+
+#[cfg(test)]
+thread_local! {
+    static FAULT: std::cell::RefCell<Option<Fault>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `body` with `fault` called before each read of a file on this thread.
+/// Its error is the one of the read.
+#[cfg(test)]
+pub(crate) fn faulty<T>(
+    fault: impl FnMut() -> io::Result<()> + 'static,
+    body: impl FnOnce() -> T,
+) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FAULT.take();
+        }
+    }
+    let _reset = Reset;
+    FAULT.set(Some(Box::new(fault)));
+    body()
+}
+
+#[cfg(test)]
+pub(crate) fn read_fault() -> io::Result<()> {
+    FAULT.with_borrow_mut(|fault| fault.as_mut().map_or(Ok(()), |fault| fault()))
+}
+
+/// A fault that fails the read after `reads` good ones, once, with `kind`.
+/// Another node publishes `text` at `path` just before.
+#[cfg(test)]
+pub(crate) fn replaced(
+    path: &Path,
+    text: &[u8],
+    reads: usize,
+    kind: io::ErrorKind,
+) -> impl FnMut() -> io::Result<()> + 'static {
+    let (path, text) = (path.to_owned(), text.to_owned());
+    let mut left = reads as isize;
+    move || {
+        left -= 1;
+        if left != -1 {
+            return Ok(());
+        }
+        let new = path.with_extension("new");
+        std::fs::write(&new, &text)?;
+        std::fs::rename(&new, &path)?;
+        Err(kind.into())
+    }
 }
 
 #[cfg(test)]

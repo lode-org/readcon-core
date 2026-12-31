@@ -8312,6 +8312,26 @@ Coordinates of Component 1
         });
     }
 
+    /// The new file has more frames, which the walk of the old one must not add.
+    #[test]
+    fn a_file_iterator_stops_when_the_file_is_replaced() {
+        use crate::fsclass::{FsClass, faulty, forced, replaced};
+        let frame = std::fs::read("resources/test/tiny_cuh2.con").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frames.con");
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        let old = (2 << 20) / frame.len();
+        std::fs::write(&path, frame.repeat(old)).unwrap();
+        let stale = std::io::ErrorKind::StaleNetworkFileHandle;
+        // The probe, its bytes again, and the rest of the first window are good.
+        let fault = replaced(&path, &frame.repeat(2 * old), 3, stale);
+        let (_, frames, error) = forced(FsClass::Network, None, || {
+            faulty(fault, || walk(&c_path, 0))
+        });
+        assert_eq!(frames.len(), (1 << 20) / frame.len());
+        assert!(error.contains("stale"), "{error}");
+    }
+
     #[test]
     fn mpi_read_failure_keeps_the_file_line_and_frame() {
         let located = crate::error::LocatedParseError::new(

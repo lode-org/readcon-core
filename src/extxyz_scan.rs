@@ -2442,7 +2442,7 @@ fn tables_general(bytes: &[u8]) -> Result<XyzTables, ConvertError> {
 }
 
 pub fn tables_from_extxyz_path(path: &Path) -> Result<XyzTables, ConvertError> {
-    let bytes = fs::read(path).map_err(|_| "read".to_string())?;
+    let bytes = crate::fsclass::read_file(path).map_err(|_| "read".to_string())?;
     tables_from_extxyz_bytes(&bytes)
 }
 

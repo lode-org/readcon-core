@@ -7297,7 +7297,7 @@ fn read_compressed_phased(
     num_threads: Option<usize>,
 ) -> Result<PhasedFrames, Box<dyn std::error::Error>> {
     let t_open = std::time::Instant::now();
-    let file = std::fs::read(path)?;
+    let file = crate::fsclass::read_file(path)?;
     let open_s = t_open.elapsed().as_secs_f64();
     compressed_bytes_phased(&file, open_s, num_threads)
 }
@@ -11163,6 +11163,30 @@ mod one_frame_of_a_long_file {
                 }
             }
             check(&text);
+        }
+    }
+
+    /// The new file has other frames than the old one, so a walk that went on
+    /// in it would give neither count.
+    #[test]
+    fn a_count_starts_again_when_the_file_is_replaced() {
+        use crate::fsclass::{FsClass, faulty, forced, replaced};
+        use std::io::ErrorKind::{StaleNetworkFileHandle, TimedOut};
+        let frame = include_bytes!("../resources/test/tiny_cuh2.con");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frames.con");
+        let count = |reads, kind| {
+            std::fs::write(&path, frame.repeat((3 << 20) / frame.len())).unwrap();
+            let fault = replaced(&path, &frame.repeat(5), reads, kind);
+            forced(FsClass::Network, None, || {
+                faulty(fault, || count_frames(&path))
+            })
+        };
+        // The probe, its bytes again, and the first two windows.
+        for reads in 0..4 {
+            assert_eq!(count(reads, StaleNetworkFileHandle).unwrap(), 5);
+            let err = count(reads, TimedOut).unwrap_err();
+            assert!(matches!(err, LoadError::Io(err) if err.kind() == TimedOut));
         }
     }
 

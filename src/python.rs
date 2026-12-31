@@ -6191,7 +6191,7 @@ fn paint_plain_inplace(
     n_atoms: usize,
     sections: crate::column_read::SectionFlags,
 ) -> Result<ColumnSlabPack, SlabFail> {
-    let bytes = std::fs::read(path).map_err(|err| boxed_reader_fail(Box::new(err)))?;
+    let bytes = crate::fsclass::read_file(path).map_err(|err| boxed_reader_fail(Box::new(err)))?;
     let layout = crate::column_read::layout_bytes(&bytes).map_err(|_| {
         SlabFail::Message(format!(
             "column fill failed for {shown}: stock paint did not match the scan"

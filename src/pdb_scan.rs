@@ -3,7 +3,6 @@
 //! The reader keeps one byte buffer and fills positions, masses and the
 //! cell with fixed-column parses. It does not build a per-atom object.
 
-use std::fs;
 use std::path::Path;
 
 use crate::error::ConvertError;
@@ -192,7 +191,7 @@ pub fn tables_from_pdb_bytes(bytes: &[u8]) -> Result<PdbTables, ConvertError> {
 /// for a NaN or infinite `CRYST1` number, naming `cell[i]` and the frame.
 /// [`ConvertError::Message`] for an unreadable file or a malformed record.
 pub fn scan_pdb_path(path: &Path) -> Result<PdbTables, ConvertError> {
-    let bytes = fs::read(path).map_err(|_| "read".to_string())?;
+    let bytes = crate::fsclass::read_file(path).map_err(|_| "read".to_string())?;
     tables_from_pdb_bytes(&bytes)
 }
 

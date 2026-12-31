@@ -233,7 +233,10 @@ impl<R: Read> ConFrameReader<R> {
             self.buf.resize(target, 0);
         }
         while self.end < target {
-            match self.src.read(&mut self.buf[self.end..target]) {
+            let read = self.src.read(&mut self.buf[self.end..target]);
+            #[cfg(test)]
+            let read = crate::fsclass::read_fault().and(read);
+            match read {
                 Ok(0) => {
                     self.eof = true;
                     return;

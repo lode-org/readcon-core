@@ -101,6 +101,12 @@ A writer that stays open does not sync every frame, so an error that
 arrives later is not always reported there.
 A whole-file read that fails with ``ESTALE``, because another client
 replaced the file, is started again up to two times.
+A CON-bin read and a ranked read in shared mode do the same, and there all
+ranks open the new file together.
+Every rank compares the inode number of its file with that of rank 0, so a
+range of the old file is found too where its handle still reads.
+A reader that already returned frames, such as ``ConFrameReader``, returns the
+error, since the new file does not continue the old one.
 A read of one frame reads 1 MiB from the start of such a file, and twice as
 much each time until no later line can change the frame.
 The C frame iterator and ``count_frames`` parse a plain file over 128 MiB that is not mapped as they read it, with about one frame in memory.

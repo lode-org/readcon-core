@@ -79,7 +79,7 @@ impl RpcClient {
         &self,
         path: &std::path::Path,
     ) -> Result<Vec<ConFrame>, Box<dyn std::error::Error>> {
-        let data = std::fs::read(path)?;
+        let data = crate::fsclass::read_file(path)?;
         self.parse_bytes(&data)
     }
 

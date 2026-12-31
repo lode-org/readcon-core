@@ -1503,11 +1503,45 @@ fn advise_spans(
 }
 
 pub fn read_header(path: &Path) -> Result<ConBinHeader, ParseError> {
-    let mut file = File::open(path).map_err(|err| ParseError::ValidationError(err.to_string()))?;
-    let mut bytes = [0u8; FIELD_BYTES];
-    file.read_exact(&mut bytes)
-        .map_err(|err| ParseError::ValidationError(err.to_string()))?;
-    parse_fields(&bytes).map(|(header, _)| header)
+    with_payload(path, |_, header, _| Ok(header))
+}
+
+/// Why a read of a CON-bin file stopped.
+enum ReadFail {
+    Io(std::io::Error),
+    Parse(ParseError),
+}
+
+impl From<std::io::Error> for ReadFail {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<ParseError> for ReadFail {
+    fn from(err: ParseError) -> Self {
+        Self::Parse(err)
+    }
+}
+
+/// `read` with the open file, its header, and the byte after that header.
+/// It runs again from the start when the file was replaced under it.
+fn with_payload<T>(
+    path: &Path,
+    mut read: impl FnMut(&File, ConBinHeader, u64) -> Result<T, ReadFail>,
+) -> Result<T, ParseError> {
+    let stale = |err: &ReadFail| matches!(err, ReadFail::Io(err) if crate::fsclass::is_stale(err));
+    crate::fsclass::retry_stale(stale, || {
+        let file = File::open(path)?;
+        let mut raw = [0u8; FIELD_BYTES];
+        (&file).read_exact(&mut raw)?;
+        let (header, offset) = parse_fields(&raw)?;
+        read(&file, header, offset)
+    })
+    .map_err(|err| match err {
+        ReadFail::Io(err) => ParseError::ValidationError(err.to_string()),
+        ReadFail::Parse(err) => err,
+    })
 }
 
 fn bytes_of<T>(values: &mut [T]) -> &mut [u8] {
@@ -1549,45 +1583,45 @@ pub fn read_owned_f64(
     path: &Path,
     threads: usize,
 ) -> Result<(ConBinHeader, Vec<f64>, Vec<f64>), ParseError> {
-    let file = File::open(path).map_err(|err| ParseError::ValidationError(err.to_string()))?;
-    let mut raw = [0u8; FIELD_BYTES];
-    (&file)
-        .read_exact(&mut raw)
-        .map_err(|err| ParseError::ValidationError(err.to_string()))?;
-    let (header, offset) = parse_fields(&raw)?;
-    if header.binary32 {
-        return Err(ParseError::ValidationError(
-            "CON-bin file is binary32; use read_into_f32".into(),
-        ));
-    }
-    if !header.velocities {
-        return Err(ParseError::ValidationError(
-            "CON-bin file has no velocity run".into(),
-        ));
-    }
-    let n = header.position_len()?;
-    let column = n
-        .checked_mul(std::mem::size_of::<f64>())
-        .ok_or_else(|| ParseError::InvalidCount("CON-bin column byte length overflows".into()))?;
-    let file_len = file
-        .metadata()
-        .map_err(|err| ParseError::ValidationError(err.to_string()))?
-        .len() as usize;
-    let pos_off = checked_payload_offset(offset, file_len)?;
-    let both = column
-        .checked_mul(2)
-        .ok_or_else(|| ParseError::InvalidCount("CON-bin column byte length overflows".into()))?;
-    let end = pos_off
-        .checked_add(both)
-        .ok_or_else(|| ParseError::InvalidCount("CON-bin payload offset overflows".into()))?;
-    if end > file_len {
-        return Err(ParseError::IncompleteFrame);
-    }
-    drop(file);
-    let mut positions = Vec::<f64>::with_capacity(n);
-    let mut velocities = Vec::<f64>::with_capacity(n);
-    fill_owned_f64(path, &mut positions, &mut velocities, n, threads)?;
-    Ok((header, positions, velocities))
+    with_payload(path, |file, header, offset| {
+        if header.binary32 {
+            return Err(ParseError::ValidationError(
+                "CON-bin file is binary32; use read_into_f32".into(),
+            )
+            .into());
+        }
+        if !header.velocities {
+            return Err(
+                ParseError::ValidationError("CON-bin file has no velocity run".into()).into(),
+            );
+        }
+        let n = header.position_len()?;
+        let column = n.checked_mul(std::mem::size_of::<f64>()).ok_or_else(|| {
+            ParseError::InvalidCount("CON-bin column byte length overflows".into())
+        })?;
+        let file_len = file.metadata()?.len() as usize;
+        let pos_off = checked_payload_offset(offset, file_len)?;
+        let both = column.checked_mul(2).ok_or_else(|| {
+            ParseError::InvalidCount("CON-bin column byte length overflows".into())
+        })?;
+        let end = pos_off
+            .checked_add(both)
+            .ok_or_else(|| ParseError::InvalidCount("CON-bin payload offset overflows".into()))?;
+        if end > file_len {
+            return Err(ParseError::IncompleteFrame.into());
+        }
+        let mut positions = Vec::<f64>::with_capacity(n);
+        let mut velocities = Vec::<f64>::with_capacity(n);
+        fill_owned_f64(
+            file,
+            &mut positions,
+            &mut velocities,
+            n,
+            pos_off as u64,
+            threads,
+        )?;
+        Ok((header, positions, velocities))
+    })
 }
 
 #[cfg(unix)]
@@ -1604,37 +1638,22 @@ fn spare_prefix_uninit(buf: &mut Vec<f64>, n: usize) -> &mut [std::mem::MaybeUni
 }
 
 fn fill_owned_f64(
-    path: &Path,
+    file: &File,
     positions: &mut Vec<f64>,
     velocities: &mut Vec<f64>,
     n: usize,
+    pos_off: u64,
     threads: usize,
-) -> Result<(), ParseError> {
+) -> Result<(), ReadFail> {
     #[cfg(not(unix))]
     {
-        let _ = (path, positions, velocities, n, threads);
-        return Err(ParseError::ValidationError(
-            "CON-bin pread fill requires Unix".into(),
-        ));
+        let _ = (file, positions, velocities, n, pos_off, threads);
+        return Err(ParseError::ValidationError("CON-bin pread fill requires Unix".into()).into());
     }
     #[cfg(unix)]
     {
-        let file = File::open(path).map_err(|err| ParseError::ValidationError(err.to_string()))?;
-        let mut raw = [0u8; FIELD_BYTES];
-        (&file)
-            .read_exact(&mut raw)
-            .map_err(|err| ParseError::ValidationError(err.to_string()))?;
-        let (_header, offset) = parse_fields(&raw)?;
-        let width = std::mem::size_of::<f64>();
-        let expect = n.checked_mul(width).ok_or_else(|| {
-            ParseError::InvalidCount("CON-bin column byte length overflows".into())
-        })?;
         let page = page_size()?;
-        let file_len = file
-            .metadata()
-            .map_err(|err| ParseError::ValidationError(err.to_string()))?
-            .len() as usize;
-        let pos_off = checked_payload_offset(offset, file_len)? as u64;
+        let nbytes = (n * std::mem::size_of::<f64>()) as u64;
         let fd = file.as_raw_fd();
         {
             let bytes = spare_prefix_uninit(positions, n);
@@ -1645,7 +1664,7 @@ fn fill_owned_f64(
         decode_le(positions);
         {
             let bytes = spare_prefix_uninit(velocities, n);
-            pread_parallel_uninit(fd, bytes, pos_off + expect as u64, threads, page)?;
+            pread_parallel_uninit(fd, bytes, pos_off + nbytes, threads, page)?;
         }
         unsafe { velocities.set_len(n) };
         decode_le(velocities);
@@ -1676,86 +1695,85 @@ pub fn read_into_f32_threads(
 fn read_columns_into<T: StoreLe>(
     path: &Path,
     positions: &mut [T],
-    velocities: Option<&mut [T]>,
+    mut velocities: Option<&mut [T]>,
     threads: usize,
     binary32: bool,
 ) -> Result<ConBinHeader, ParseError> {
-    let file = File::open(path).map_err(|err| ParseError::ValidationError(err.to_string()))?;
-    let mut raw = [0u8; FIELD_BYTES];
-    (&file)
-        .read_exact(&mut raw)
-        .map_err(|err| ParseError::ValidationError(err.to_string()))?;
-    let (header, offset) = parse_fields(&raw)?;
-    if header.binary32 != binary32 {
-        return Err(ParseError::ValidationError(if binary32 {
-            "CON-bin file is binary64; use read_into".into()
-        } else {
-            "CON-bin file is binary32; use read_into_f32".into()
-        }));
-    }
-    let n = header.position_len()?;
-    let width = std::mem::size_of::<T>();
-    let expect = n
-        .checked_mul(width)
-        .ok_or_else(|| ParseError::InvalidCount("CON-bin column byte length overflows".into()))?;
-    if positions.len() != n {
-        return Err(ParseError::InvalidCount(format!(
-            "position slice has {} values, the file has {n}",
-            positions.len()
-        )));
-    }
-    let page = page_size()?;
-    let file_len = file
-        .metadata()
-        .map_err(|err| ParseError::ValidationError(err.to_string()))?
-        .len() as usize;
-    let pos_off = checked_payload_offset(offset, file_len)? as u64;
-    let pos_bytes = bytes_of(positions);
-    if pos_bytes.len() != expect {
-        return Err(ParseError::InvalidCount(format!(
-            "position slice has {} bytes, the file has {expect}",
-            pos_bytes.len()
-        )));
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (pos_bytes, pos_off, threads, page, velocities, header);
-        return Err(ParseError::ValidationError(
-            "CON-bin pread fill requires Unix".into(),
-        ));
-    }
-    #[cfg(unix)]
-    {
-        let fd = file.as_raw_fd();
-        // Sequential advice matches one pass over the payload. WILLNEED is not
-        // used here: it starts a second readahead beside the reads themselves.
-        // libc exposes posix_fadvise on Linux. macOS has posix_madvise instead.
-        #[cfg(target_os = "linux")]
-        unsafe {
-            libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+    with_payload(path, |file, header, offset| {
+        if header.binary32 != binary32 {
+            return Err(ParseError::ValidationError(if binary32 {
+                "CON-bin file is binary64; use read_into".into()
+            } else {
+                "CON-bin file is binary32; use read_into_f32".into()
+            })
+            .into());
         }
-        // Linux read returns at most MAX_RW_COUNT bytes (INT_MAX aligned down to
-        // the page, include/linux/fs.h). `pread_all` continues until the span is full.
-        pread_parallel(fd, pos_bytes, pos_off, threads, page)?;
-        decode_le(positions);
-        if header.velocities {
-            let Some(vel) = velocities else {
-                return Err(ParseError::InvalidCount(
-                    "CON-bin has velocities and the caller passed no velocity slice".into(),
-                ));
-            };
-            if vel.len() != n {
-                return Err(ParseError::InvalidCount(format!(
-                    "velocity slice has {} values, the file has {n}",
-                    vel.len()
-                )));
+        let n = header.position_len()?;
+        let width = std::mem::size_of::<T>();
+        let expect = n.checked_mul(width).ok_or_else(|| {
+            ParseError::InvalidCount("CON-bin column byte length overflows".into())
+        })?;
+        if positions.len() != n {
+            return Err(ParseError::InvalidCount(format!(
+                "position slice has {} values, the file has {n}",
+                positions.len()
+            ))
+            .into());
+        }
+        let page = page_size()?;
+        let file_len = file.metadata()?.len() as usize;
+        let pos_off = checked_payload_offset(offset, file_len)? as u64;
+        let pos_bytes = bytes_of(positions);
+        if pos_bytes.len() != expect {
+            return Err(ParseError::InvalidCount(format!(
+                "position slice has {} bytes, the file has {expect}",
+                pos_bytes.len()
+            ))
+            .into());
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (pos_bytes, pos_off, threads, page, header);
+            let _ = velocities.as_deref_mut();
+            return Err(
+                ParseError::ValidationError("CON-bin pread fill requires Unix".into()).into(),
+            );
+        }
+        #[cfg(unix)]
+        {
+            let fd = file.as_raw_fd();
+            // Sequential advice matches one pass over the payload. WILLNEED is not
+            // used here: it starts a second readahead beside the reads themselves.
+            // libc exposes posix_fadvise on Linux. macOS has posix_madvise instead.
+            #[cfg(target_os = "linux")]
+            unsafe {
+                libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_SEQUENTIAL);
             }
-            let vel_bytes = bytes_of(vel);
-            pread_parallel(fd, vel_bytes, pos_off + expect as u64, threads, page)?;
-            decode_le(vel);
+            // Linux read returns at most MAX_RW_COUNT bytes (INT_MAX aligned down to
+            // the page, include/linux/fs.h). `pread_all` continues until the span is full.
+            pread_parallel(fd, pos_bytes, pos_off, threads, page)?;
+            decode_le(positions);
+            if header.velocities {
+                let Some(vel) = velocities.as_deref_mut() else {
+                    return Err(ParseError::InvalidCount(
+                        "CON-bin has velocities and the caller passed no velocity slice".into(),
+                    )
+                    .into());
+                };
+                if vel.len() != n {
+                    return Err(ParseError::InvalidCount(format!(
+                        "velocity slice has {} values, the file has {n}",
+                        vel.len()
+                    ))
+                    .into());
+                }
+                let vel_bytes = bytes_of(vel);
+                pread_parallel(fd, vel_bytes, pos_off + expect as u64, threads, page)?;
+                decode_le(vel);
+            }
+            Ok(header)
         }
-        Ok(header)
-    }
+    })
 }
 
 #[cfg(unix)]
@@ -1765,7 +1783,7 @@ fn pread_parallel(
     offset: u64,
     threads: usize,
     page: usize,
-) -> Result<(), ParseError> {
+) -> Result<(), ReadFail> {
     let threads = threads.max(1);
     let workers = if dest.len() < page.saturating_mul(threads) {
         1
@@ -1792,14 +1810,18 @@ fn pread_parallel(
             off += take as u64;
             handles.push(scope.spawn(move || pread_all(fd, head, this)));
         }
-        handles
-            .into_iter()
-            .try_for_each(|handle| handle.join().unwrap_or(Err(ParseError::IncompleteFrame)))
+        handles.into_iter().try_for_each(|handle| {
+            handle
+                .join()
+                .unwrap_or(Err(ParseError::IncompleteFrame.into()))
+        })
     })
 }
 
 #[cfg(unix)]
-fn pread_raw(fd: i32, ptr: *mut u8, len: usize, mut offset: u64) -> Result<(), ParseError> {
+fn pread_raw(fd: i32, ptr: *mut u8, len: usize, mut offset: u64) -> Result<(), ReadFail> {
+    #[cfg(test)]
+    crate::fsclass::read_fault()?;
     let mut done = 0;
     while done < len {
         let n = unsafe { libc::pread(fd, ptr.add(done).cast(), len - done, offset as libc::off_t) };
@@ -1811,10 +1833,10 @@ fn pread_raw(fd: i32, ptr: *mut u8, len: usize, mut offset: u64) -> Result<(), P
             if err.raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
-            return Err(ParseError::ValidationError(err.to_string()));
+            return Err(err.into());
         }
         if n == 0 {
-            return Err(ParseError::IncompleteFrame);
+            return Err(ParseError::IncompleteFrame.into());
         }
         done += n as usize;
         offset += n as u64;
@@ -1823,7 +1845,7 @@ fn pread_raw(fd: i32, ptr: *mut u8, len: usize, mut offset: u64) -> Result<(), P
 }
 
 #[cfg(unix)]
-fn pread_all(fd: i32, dest: &mut [u8], offset: u64) -> Result<(), ParseError> {
+fn pread_all(fd: i32, dest: &mut [u8], offset: u64) -> Result<(), ReadFail> {
     pread_raw(fd, dest.as_mut_ptr(), dest.len(), offset)
 }
 
@@ -1832,7 +1854,7 @@ fn pread_uninit(
     fd: i32,
     dest: &mut [std::mem::MaybeUninit<u8>],
     offset: u64,
-) -> Result<(), ParseError> {
+) -> Result<(), ReadFail> {
     // `as_mut_ptr` of `MaybeUninit<u8>` is the address `pread` may write.
     // The slice type does not require the bytes to be initialised.
     pread_raw(fd, dest.as_mut_ptr().cast::<u8>(), dest.len(), offset)
@@ -1845,7 +1867,7 @@ fn pread_parallel_uninit(
     offset: u64,
     threads: usize,
     page: usize,
-) -> Result<(), ParseError> {
+) -> Result<(), ReadFail> {
     let threads = threads.max(1);
     let workers = if dest.len() < page.saturating_mul(threads) {
         1
@@ -1872,9 +1894,11 @@ fn pread_parallel_uninit(
             off += take as u64;
             handles.push(scope.spawn(move || pread_uninit(fd, head, this)));
         }
-        handles
-            .into_iter()
-            .try_for_each(|handle| handle.join().unwrap_or(Err(ParseError::IncompleteFrame)))
+        handles.into_iter().try_for_each(|handle| {
+            handle
+                .join()
+                .unwrap_or(Err(ParseError::IncompleteFrame.into()))
+        })
     })
 }
 
@@ -2450,7 +2474,8 @@ pub fn write_from_con_with_threads(
     binary32: bool,
     threads: usize,
 ) -> Result<ConBinHeader, ParseError> {
-    let text = std::fs::read_to_string(con_path)
+    let text = crate::fsclass::read_file(con_path)
+        .and_then(|bytes| String::from_utf8(bytes).map_err(std::io::Error::other))
         .map_err(|err| ParseError::ValidationError(err.to_string()))?;
     let page = page_size()?;
     crate::writer::publish_new(
@@ -3763,5 +3788,50 @@ mod tests {
             }
         }
         panic!("madvise on an unmapped page returned success");
+    }
+
+    /// The positions and the velocities are of one file, wherever the read of
+    /// the old one stops.
+    #[test]
+    fn columns_are_read_again_when_the_file_is_replaced() {
+        use crate::fsclass::{faulty, replaced};
+        use std::io::ErrorKind::{StaleNetworkFileHandle, TimedOut};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frames.conbin");
+        let old = std::fs::read_to_string("resources/test/tiny_cuh2.convel").unwrap();
+        let new = old
+            .replace("0.639400", "0.739400")
+            .replace("0.001234", "0.002345");
+        let file_of = |text: &str| {
+            let con = dir.path().join("frames.con");
+            std::fs::write(&con, text).unwrap();
+            write_from_con(&con, &path, false).unwrap();
+            std::fs::read(&path).unwrap()
+        };
+        let new = file_of(&new);
+        let (header, want, want_vel) = read_owned_f64(&path, 1).unwrap();
+        let old = file_of(&old);
+        assert_ne!(read_owned_f64(&path, 1).unwrap().1, want);
+        assert_ne!(read_owned_f64(&path, 1).unwrap().2, want_vel);
+        type Columns = (ConBinHeader, Vec<f64>, Vec<f64>);
+        type Reader<'a> = &'a dyn Fn(&Path) -> Result<Columns, ParseError>;
+        let owned = |path: &Path| read_owned_f64(path, 1);
+        let into = |path: &Path| {
+            let (mut pos, mut vel) = (vec![0.0; want.len()], vec![0.0; want.len()]);
+            read_into(path, &mut pos, Some(&mut vel)).map(|header| (header, pos, vel))
+        };
+        let readers: [Reader; _] = [&owned, &into];
+        for read in readers {
+            for reads in 0..2 {
+                let run = |kind| {
+                    std::fs::write(&path, &old).unwrap();
+                    faulty(replaced(&path, &new, reads, kind), || read(&path))
+                };
+                let got = run(StaleNetworkFileHandle).unwrap();
+                assert_eq!(got, (header, want.clone(), want_vel.clone()));
+                let err = run(TimedOut).unwrap_err().to_string();
+                assert!(err.contains("timed out"), "{err}");
+            }
+        }
     }
 }
