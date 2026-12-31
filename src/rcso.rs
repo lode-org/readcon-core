@@ -415,31 +415,27 @@ pub fn encode_batch(blobs: &[Vec<u8>]) -> Result<Vec<u8>, ParseError> {
 
 /// Split an RCSB envelope into RCSO blobs.
 pub fn decode_batch(bytes: &[u8]) -> Result<Vec<Vec<u8>>, ParseError> {
-    if bytes.len() < 12 {
+    let [magic, version, count, ..] = bytes.as_chunks::<4>().0 else {
         return Err(err("RCSB truncated header"));
-    }
-    if &bytes[0..4] != RCSB_MAGIC {
+    };
+    if magic != RCSB_MAGIC {
         return Err(err("RCSB bad magic"));
     }
-    let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let version = u32::from_le_bytes(*version);
     if version != RCSB_VERSION {
         return Err(err(format!("RCSB unsupported version {version}")));
     }
-    let n = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-    let mut off = 12usize;
-    let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
-        if off + 4 > bytes.len() {
-            return Err(err("RCSB truncated length"));
-        }
-        let ln = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-            as usize;
-        off += 4;
-        if off + ln > bytes.len() {
-            return Err(err("RCSB truncated blob"));
-        }
-        out.push(bytes[off..off + ln].to_vec());
-        off += ln;
+    let count = u32::from_le_bytes(*count) as usize;
+    let mut rest = &bytes[12..];
+    // Every blob needs its length word, so a false count reserves no more
+    // than the input can fill.
+    let mut out = Vec::with_capacity(count.min(rest.len() / 4));
+    for _ in 0..count {
+        let len = take(&mut rest).ok_or_else(|| err("RCSB truncated length"))?;
+        let blob = rest
+            .split_off(..u32::from_le_bytes(len) as usize)
+            .ok_or_else(|| err("RCSB truncated blob"))?;
+        out.push(blob.to_vec());
     }
     Ok(out)
 }
@@ -695,5 +691,14 @@ mod tests {
         assert_eq!(RcsoExtended::decode(&edited).unwrap(), absent);
         edited[energy + 8] = 1;
         assert_eq!(RcsoExtended::decode(&edited).unwrap().energy, Some(-1.5));
+    }
+
+    #[test]
+    fn batch_count_and_length_are_checked_against_the_input() {
+        let header = b"RCSB\x01\0\0\0";
+        let count = [&header[..], b"\xff\xff\xff\xff"].concat();
+        assert!(decode_batch(&count).is_err());
+        let length = [&header[..], b"\x01\0\0\0\xff\xff\xff\xff"].concat();
+        assert!(decode_batch(&length).is_err());
     }
 }
