@@ -7085,19 +7085,15 @@ enum FrameSource {
     /// and the byte offset of the next frame start within it.
     Text(crate::compression::ForwardText, usize),
     /// Decoded and parsed as it is read, with `iter_con(path, stream=True)`.
-    Stream(std::sync::Mutex<crate::stream::ConFrameReader<Box<dyn std::io::Read + Send>>>),
+    Stream(std::sync::Mutex<PyStreamReader>),
 }
 
-fn stream_error(
-    py: Python<'_>,
-    _what: &str,
-    e: crate::stream::StreamError,
-    frame_index: u64,
-) -> PyErr {
-    if let Some(parse) = e.downcast_ref::<ParseError>() {
-        parse_err_in_frame(py, parse, parse.line(), frame_index)
-    } else {
-        PyIOError::new_err(format!("read error: {e}"))
+type PyStreamReader = crate::stream::ConFrameReader<Box<dyn std::io::Read + Send>>;
+
+fn stream_error(reader: &PyStreamReader, e: crate::stream::StreamError) -> PyErr {
+    match reader.located(e) {
+        crate::iterators::LoadError::Parse(located) => located_to_py(located),
+        e => PyIOError::new_err(format!("read error: {e}")),
     }
 }
 
@@ -7126,21 +7122,8 @@ impl PyConFrameIterator {
             FrameSource::Stream(reader) => {
                 let reader = reader.get_mut().unwrap_or_else(|e| e.into_inner());
                 return match py.detach(|| reader.next()) {
-                    Some(Ok(frame)) => {
-                        if let Err(error) =
-                            crate::types::observe_persistent_ids(&mut self.persistent_ids, &frame)
-                        {
-                            return Err(parse_err_in_frame(
-                                py,
-                                &error,
-                                error.line().max(1),
-                                self.frame_index,
-                            ));
-                        }
-                        self.frame_index = self.frame_index.saturating_add(1);
-                        Ok(Some(PyConFrame::from_owned(py, frame)?))
-                    }
-                    Some(Err(e)) => Err(stream_error(py, "parse", e, self.frame_index)),
+                    Some(Ok(frame)) => Ok(Some(PyConFrame::from_owned(py, frame)?)),
+                    Some(Err(e)) => Err(stream_error(reader, e)),
                     None => Ok(None),
                 };
             }
@@ -7198,11 +7181,8 @@ impl PyConFrameIterator {
             FrameSource::Stream(reader) => {
                 let reader = reader.get_mut().unwrap_or_else(|e| e.into_inner());
                 return match py.detach(|| reader.forward()) {
-                    Some(Ok(())) => {
-                        self.frame_index = self.frame_index.saturating_add(1);
-                        Ok(true)
-                    }
-                    Some(Err(e)) => Err(stream_error(py, "skip", e, self.frame_index)),
+                    Some(Ok(())) => Ok(true),
+                    Some(Err(e)) => Err(stream_error(reader, e)),
                     None => Ok(false),
                 };
             }
@@ -10489,7 +10469,7 @@ fn load_err_to_py(err: crate::iterators::LoadError) -> PyErr {
     match err {
         LoadError::Io(io) => PyIOError::new_err(io.to_string()),
         LoadError::Utf8(utf) => PyIOError::new_err(utf.to_string()),
-        LoadError::Parse(located) => located_to_py(located),
+        crate::iterators::LoadError::Parse(located) => located_to_py(located),
         LoadError::Empty => {
             Python::attach(|py| parse_err_to_py(py, &ParseError::IncompleteHeader, 1, 0))
         }

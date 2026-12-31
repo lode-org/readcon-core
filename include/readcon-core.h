@@ -755,13 +755,11 @@ void rkr_clear_error(void);
  * Creates a new iterator for a .con / .convel path, including transparent
  * gzip (`.con.gz`) and zstd (`.con.zst`, requires the `zstd` feature).
  *
- * The bytes come from [`crate::compression::read_bytes_owned`]. A named
- * pipe is opened once. The probe reads until four bytes or the end of
- * the pipe, and those bytes stay in front of the rest of that handle.
- * Gzip or zstd on a pipe is inflated from that handle. A second open
- * would lose the probed bytes, and once the writer has closed it waits
- * for a new writer. A regular file is probed with one `read`, and gzip
- * or zstd is opened again for the decoder.
+ * The path is opened once, since a second open of a named pipe loses the
+ * bytes already read. A plain file over 128 MiB that is not mapped, such as
+ * one on a network filesystem, is parsed as it is read. A read of it can
+ * then fail in any later call, with `RKR_STATUS_IO_ERROR`, and its iterator
+ * yields no frame after an error.
  *
  * Returns NULL when the path cannot be read or decompressed. A byte that
  * is not UTF-8 is reported when the parser reaches it, and the iterator

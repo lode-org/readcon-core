@@ -1,3 +1,5 @@
+import pytest
+
 import readcon
 
 
@@ -284,3 +286,16 @@ def test_iterators_agree_on_a_short_tail_at_eof(tmp_path):
         }
         got = {label: _raises(reader) for label, reader in readers.items()}
         assert got == dict.fromkeys(readers, want), (index, got)
+
+
+def test_a_streamed_file_names_the_line_of_an_error(tmp_path):
+    path = tmp_path / "bad.con"
+    path.write_text(_good_frame() * 2 + _good_frame().replace("90", "x", 1), encoding="utf-8")
+
+    def error(**kwargs):
+        with pytest.raises(readcon.ConError) as caught:
+            list(readcon.iter_con(str(path), **kwargs))
+        return type(caught.value), caught.value.line, caught.value.frame_index
+
+    assert error(stream=True) == error()
+    assert error()[2] == 2

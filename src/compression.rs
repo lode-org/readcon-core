@@ -231,6 +231,51 @@ pub(crate) fn read_head<T>(
         file.read_to_end(&mut bytes)?;
         Ok(Err(ByteSource::Buf(bytes)))
     })?;
+    inflate_whole(read)
+}
+
+/// A longer plain file that is not mapped is read in windows. One of this
+/// size is held whole, as by [`crate::iterators::read_all_frames`].
+const WINDOWED_FROM: u64 = if cfg!(test) {
+    64
+} else {
+    crate::iterators::PLAIN_FILE_REOPEN_MAX
+};
+
+/// Plain text from the start of an open file.
+pub(crate) type PlainText = io::Chain<io::Cursor<Vec<u8>>, std::fs::File>;
+
+/// The file at `path` as [`read_bytes_owned`] returns it, unless it is a long
+/// plain file that is not mapped.
+pub(crate) fn open_text(
+    path: &Path,
+) -> Result<Result<PlainText, ByteSource>, Box<dyn std::error::Error>> {
+    let opened = crate::fsclass::retry_stale(crate::fsclass::is_stale, || {
+        let mut file = std::fs::File::open(path)?;
+        let metadata = file.metadata()?;
+        if let Some(map) = map_file(&file, &metadata)
+            && detect_compression(&map) == Compression::None
+        {
+            return Ok(Err(ByteSource::Map(map)));
+        }
+        let mut bytes = Vec::new();
+        if metadata.is_file() && metadata.len() > WINDOWED_FROM {
+            bytes.extend_from_slice(probe_magic(&mut file)?.bytes());
+            if detect_compression(&bytes) == Compression::None {
+                return Ok(Ok(io::Cursor::new(bytes).chain(file)));
+            }
+        }
+        bytes.reserve_exact(sized(metadata.len()));
+        file.read_to_end(&mut bytes)?;
+        Ok(Err(ByteSource::Buf(bytes)))
+    })?;
+    inflate_whole(opened)
+}
+
+/// Decode the whole file that a partial read gave up on.
+fn inflate_whole<T>(
+    read: Result<T, ByteSource>,
+) -> Result<Result<T, ByteSource>, Box<dyn std::error::Error>> {
     Ok(match read {
         Err(ByteSource::Buf(bytes)) => Err(ByteSource::Buf(inflate_owned(bytes)?)),
         other => other,

@@ -827,36 +827,23 @@ pub(crate) fn record_status_message(status: RKRStatus, message: &str) {
     set_last_error(status as i32, message, 0, 0);
 }
 
-fn null_located<T>(err: &crate::error::LocatedParseError) -> *mut T {
-    note_located(err);
-    ptr::null_mut()
-}
-
-fn note_load(err: crate::iterators::LoadError) {
-    match err {
-        crate::iterators::LoadError::Io(e) => {
-            set_last_error(RKRStatus::RKR_STATUS_IO_ERROR as i32, &e.to_string(), 0, 0);
-        }
-        crate::iterators::LoadError::Utf8(e) => {
-            set_last_error(
-                RKRStatus::RKR_STATUS_INVALID_UTF8 as i32,
-                &e.to_string(),
-                0,
-                0,
-            );
-        }
-        crate::iterators::LoadError::Parse(located) => {
-            note_located(&located);
-        }
-        crate::iterators::LoadError::Empty => {
+fn note_load(err: crate::iterators::LoadError) -> RKRStatus {
+    use crate::iterators::LoadError;
+    let (status, message) = match err {
+        LoadError::Io(e) => (RKRStatus::RKR_STATUS_IO_ERROR, e.to_string()),
+        LoadError::Utf8(e) => (RKRStatus::RKR_STATUS_INVALID_UTF8, e.to_string()),
+        LoadError::Parse(located) => return note_located(&located),
+        LoadError::Empty => {
             let located = crate::error::LocatedParseError::new(
                 crate::error::ParseError::IncompleteHeader,
                 1,
                 0,
             );
-            note_located(&located);
+            return note_located(&located);
         }
-    }
+    };
+    set_last_error(status as i32, &message, 0, 0);
+    status
 }
 
 fn null_load<T>(err: crate::iterators::LoadError) -> *mut T {
@@ -1043,41 +1030,83 @@ pub struct CAtom {
 }
 #[repr(C)]
 pub struct CConFrameIterator {
+    // Null when the file is parsed as it is read.
     iterator: *mut ConFrameIterator<'static>,
-    file_contents: *mut crate::compression::ByteSource,
+    file_contents: *mut CFrameSource,
 }
 
-/// Build an iterator over bytes this handle owns.
-///
-/// A non-UTF-8 byte is reported when the parser reaches it. That is the
-/// open-time contract of [`read_con_file_iterator`]. `utf8_checked` is
-/// unused.
-fn c_iterator_from_source(
-    source: crate::compression::ByteSource,
-    utf8_checked: bool,
-) -> *mut CConFrameIterator {
-    let source = Box::new(source);
-    let source_ptr = Box::into_raw(source);
-    let bytes = unsafe { (*source_ptr).as_slice() };
-    let _ = utf8_checked;
-    // SAFETY: the iterator borrows these bytes for as long as `source_ptr`
-    // is alive. A non-UTF-8 byte is reported when the parser reaches it
-    // (CON-file.1, CON-num.10), not by rejecting the whole buffer.
-    let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
-    let iterator = Box::new(ConFrameIterator::from_bytes(bytes));
-    let c_iterator = Box::new(CConFrameIterator {
-        iterator: Box::into_raw(iterator),
-        file_contents: source_ptr,
-    });
-    Box::into_raw(c_iterator)
+enum CFrameSource {
+    Whole(crate::compression::ByteSource),
+    Windowed(crate::stream::ConFrameReader<crate::compression::PlainText>),
+}
+
+impl CConFrameIterator {
+    fn new(source: CFrameSource) -> *mut Self {
+        let file_contents = Box::into_raw(Box::new(source));
+        // SAFETY: the iterator borrows the bytes of `file_contents`, which
+        // `free_con_frame_iterator` frees after it.
+        let iterator = match unsafe { &*file_contents } {
+            CFrameSource::Whole(source) => {
+                Box::into_raw(Box::new(ConFrameIterator::from_bytes(source.as_slice())))
+            }
+            CFrameSource::Windowed(_) => ptr::null_mut(),
+        };
+        Box::into_raw(Box::new(Self {
+            iterator,
+            file_contents,
+        }))
+    }
+
+    fn step<T>(
+        &mut self,
+        whole: impl FnOnce(&mut ConFrameIterator<'_>) -> Option<Result<T, crate::error::ParseError>>,
+        windowed: impl FnOnce(
+            &mut crate::stream::ConFrameReader<crate::compression::PlainText>,
+        ) -> Option<Result<T, crate::stream::StreamError>>,
+    ) -> Option<Result<T, crate::iterators::LoadError>> {
+        // SAFETY: the pointers are those of `new`, and a windowed source has
+        // no iterator that borrows it.
+        if let Some(iter) = unsafe { self.iterator.as_mut() } {
+            let item = whole(iter)?;
+            return Some(item.map_err(|err| crate::iterators::LoadError::Parse(iter.located(err))));
+        }
+        match unsafe { &mut *self.file_contents } {
+            CFrameSource::Windowed(reader) => {
+                let item = windowed(reader)?;
+                Some(item.map_err(|err| reader.located(err)))
+            }
+            CFrameSource::Whole(_) => None,
+        }
+    }
+
+    fn next(&mut self) -> Option<Result<ConFrame, crate::iterators::LoadError>> {
+        self.step(|iter| iter.next(), |reader| reader.next())
+    }
+
+    fn forward(&mut self) -> Option<Result<(), crate::iterators::LoadError>> {
+        self.step(|iter| iter.forward(), |reader| reader.forward())
+    }
+
+    /// Skip `n` frames and return how many there were.
+    fn skip(&mut self, n: usize) -> Result<usize, crate::iterators::LoadError> {
+        for skipped in 0..n {
+            match self.forward() {
+                Some(frame) => frame?,
+                None => return Ok(skipped),
+            }
+        }
+        Ok(n)
+    }
 }
 
 /// Build a path/buffer-backed C iterator from an owned CON text buffer.
-fn c_iterator_from_owned_string(contents: String) -> *mut CConFrameIterator {
-    c_iterator_from_source(
-        crate::compression::ByteSource::Buf(contents.into_bytes()),
-        true,
-    )
+///
+/// A non-UTF-8 byte is reported when the parser reaches it (CON-file.1,
+/// CON-num.10), not by rejecting the whole buffer.
+fn c_iterator_from_bytes(contents: Vec<u8>) -> *mut CConFrameIterator {
+    CConFrameIterator::new(CFrameSource::Whole(crate::compression::ByteSource::Buf(
+        contents,
+    )))
 }
 
 //=============================================================================
@@ -1086,13 +1115,11 @@ fn c_iterator_from_owned_string(contents: String) -> *mut CConFrameIterator {
 /// Creates a new iterator for a .con / .convel path, including transparent
 /// gzip (`.con.gz`) and zstd (`.con.zst`, requires the `zstd` feature).
 ///
-/// The bytes come from [`crate::compression::read_bytes_owned`]. A named
-/// pipe is opened once. The probe reads until four bytes or the end of
-/// the pipe, and those bytes stay in front of the rest of that handle.
-/// Gzip or zstd on a pipe is inflated from that handle. A second open
-/// would lose the probed bytes, and once the writer has closed it waits
-/// for a new writer. A regular file is probed with one `read`, and gzip
-/// or zstd is opened again for the decoder.
+/// The path is opened once, since a second open of a named pipe loses the
+/// bytes already read. A plain file over 128 MiB that is not mapped, such as
+/// one on a network filesystem, is parsed as it is read. A read of it can
+/// then fail in any later call, with `RKR_STATUS_IO_ERROR`, and its iterator
+/// yields no frame after an error.
 ///
 /// Returns NULL when the path cannot be read or decompressed. A byte that
 /// is not UTF-8 is reported when the parser reaches it, and the iterator
@@ -1124,14 +1151,16 @@ pub unsafe extern "C" fn read_con_file_iterator(
             return ptr::null_mut();
         }
     };
-    let owned = match crate::compression::read_bytes_owned(Path::new(filename)) {
-        Ok(bytes) => bytes,
+    match crate::compression::open_text(Path::new(filename)) {
+        Ok(Ok(text)) => CConFrameIterator::new(CFrameSource::Windowed(
+            crate::stream::ConFrameReader::new(text),
+        )),
+        Ok(Err(source)) => CConFrameIterator::new(CFrameSource::Whole(source)),
         Err(e) => {
             note_boxed(e);
-            return ptr::null_mut();
+            ptr::null_mut()
         }
-    };
-    c_iterator_from_source(owned, true)
+    }
 }
 
 /// Iterate frames from an in-memory CON text buffer (null-terminated C string).
@@ -1160,7 +1189,7 @@ pub unsafe extern "C" fn read_con_string_iterator(
             return ptr::null_mut();
         }
     };
-    c_iterator_from_owned_string(contents)
+    c_iterator_from_bytes(contents.into_bytes())
 }
 
 /// Iterate frames from a byte buffer (not necessarily null-terminated).
@@ -1178,10 +1207,10 @@ pub unsafe extern "C" fn read_con_buffer_iterator(
         return null_err::<_>(RKRStatus::RKR_STATUS_NULL_POINTER);
     }
     if len == 0 {
-        return c_iterator_from_owned_string(String::new());
+        return c_iterator_from_bytes(Vec::new());
     }
     let slice = unsafe { std::slice::from_raw_parts(data, len) };
-    c_iterator_from_source(crate::compression::ByteSource::Buf(slice.to_vec()), true)
+    c_iterator_from_bytes(slice.to_vec())
 }
 /// Reads the next frame from the iterator, returning an opaque handle.
 /// The caller OWNS the returned handle and must free it with `free_rkr_frame`.
@@ -1195,14 +1224,9 @@ pub unsafe extern "C" fn con_frame_iterator_next(
     if iterator.is_null() {
         return null_err::<_>(RKRStatus::RKR_STATUS_NULL_POINTER);
     }
-    let iter = unsafe { &mut *(*iterator).iterator };
-    match iter.next() {
+    match unsafe { &mut *iterator }.next() {
         Some(Ok(frame)) => Box::into_raw(Box::new(frame)) as *mut RKRConFrame,
-        Some(Err(e)) => {
-            let line = iter.error_line(&e);
-            let located = crate::error::LocatedParseError::new(e, line, iter.frame_index());
-            null_located(&located)
-        }
+        Some(Err(e)) => null_load(e),
         None => ptr::null_mut(),
     }
 }
@@ -1218,14 +1242,9 @@ pub unsafe extern "C" fn con_frame_iterator_forward(iterator: *mut CConFrameIter
     if iterator.is_null() {
         return note(RKRStatus::RKR_STATUS_NULL_POINTER);
     }
-    let iter = unsafe { &mut *(*iterator).iterator };
-    match iter.forward() {
+    match unsafe { &mut *iterator }.forward() {
         Some(Ok(())) => RKRStatus::RKR_STATUS_SUCCESS,
-        Some(Err(e)) => {
-            let line = iter.error_line(&e);
-            let located = crate::error::LocatedParseError::new(e, line, iter.frame_index());
-            note_located(&located)
-        }
+        Some(Err(e)) => note_load(e),
         None => note(RKRStatus::RKR_STATUS_INDEX_OUT_OF_BOUNDS),
     }
 }
@@ -1245,16 +1264,10 @@ pub unsafe extern "C" fn con_frame_iterator_skip(
         note(RKRStatus::RKR_STATUS_NULL_POINTER);
         return usize::MAX;
     }
-    let iter = unsafe { &mut *(*iterator).iterator };
-    match iter.skip_frames(n) {
-        Ok(skipped) => skipped,
-        Err(e) => {
-            let line = iter.error_line(&e);
-            let located = crate::error::LocatedParseError::new(e, line, iter.frame_index());
-            note_located(&located);
-            usize::MAX
-        }
-    }
+    unsafe { &mut *iterator }.skip(n).unwrap_or_else(|e| {
+        note_load(e);
+        usize::MAX
+    })
 }
 
 /// Skip `index` frames, then parse the next. NULL at EOF or on error.
@@ -1270,23 +1283,15 @@ pub unsafe extern "C" fn con_frame_iterator_nth(
     if iterator.is_null() {
         return null_err::<_>(RKRStatus::RKR_STATUS_NULL_POINTER);
     }
-    let iter = unsafe { &mut *(*iterator).iterator };
-    match iter.skip_frames_counted(index) {
+    let iter = unsafe { &mut *iterator };
+    match iter.skip(index) {
         Ok(skipped) if skipped == index => {}
         Ok(_) => return null_err::<_>(RKRStatus::RKR_STATUS_INDEX_OUT_OF_BOUNDS),
-        Err((_failed_at, e)) => {
-            let line = iter.error_line(&e);
-            let located = crate::error::LocatedParseError::new(e, line, iter.frame_index());
-            return null_located(&located);
-        }
+        Err(e) => return null_load(e),
     }
     match iter.next() {
         Some(Ok(frame)) => Box::into_raw(Box::new(frame)) as *mut RKRConFrame,
-        Some(Err(e)) => {
-            let line = iter.error_line(&e);
-            let located = crate::error::LocatedParseError::new(e, line, iter.frame_index());
-            null_located(&located)
-        }
+        Some(Err(e)) => null_load(e),
         None => null_err::<_>(RKRStatus::RKR_STATUS_INDEX_OUT_OF_BOUNDS),
     }
 }
@@ -1522,8 +1527,10 @@ pub unsafe extern "C" fn free_con_frame_iterator(iterator: *mut CConFrameIterato
     }
     unsafe {
         let c_iterator_box = Box::from_raw(iterator);
-        let _ = Box::from_raw(c_iterator_box.iterator);
-        let _ = Box::from_raw(c_iterator_box.file_contents);
+        if !c_iterator_box.iterator.is_null() {
+            drop(Box::from_raw(c_iterator_box.iterator));
+        }
+        drop(Box::from_raw(c_iterator_box.file_contents));
     }
 }
 //=============================================================================
@@ -8235,6 +8242,74 @@ Coordinates of Component 1
             free_rkr_frame(fr);
             free_con_frame_iterator(it);
         }
+    }
+
+    /// One walk of `path`: a skip, then every frame, then the last error.
+    fn walk(path: &CStr, skip: usize) -> (usize, Vec<ConFrame>, String) {
+        rkr_clear_error();
+        unsafe {
+            let it = read_con_file_iterator(path.as_ptr());
+            let skipped = con_frame_iterator_skip(it, skip);
+            let next = || {
+                let frame = con_frame_iterator_next(it) as *mut ConFrame;
+                (!frame.is_null()).then(|| *Box::from_raw(frame))
+            };
+            let frames = match skipped {
+                usize::MAX => Vec::new(),
+                _ => std::iter::from_fn(next).collect(),
+            };
+            free_con_frame_iterator(it);
+            let error = rkr_last_error().as_ref().map(|err| {
+                let message = CStr::from_ptr(err.message);
+                (err.code, message, err.line, err.frame_index)
+            });
+            let error = format!("{error:?}");
+            (skipped, frames, error)
+        }
+    }
+
+    #[test]
+    fn a_file_iterator_does_not_depend_on_the_map() {
+        use crate::fsclass::{FsClass, forced};
+        let good = std::fs::read_to_string("resources/test/tiny_cuh2.con").unwrap();
+        let bad = good.replacen("0.63940000000000108", "nope", 1);
+        assert_ne!(good, bad);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frames.con");
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        for (text, frames) in [(good.repeat(3), 3), (good.repeat(2) + &bad + &good, 2)] {
+            std::fs::write(&path, text).unwrap();
+            for skip in 0..5 {
+                let walk = |class| forced(class, None, || walk(&c_path, skip));
+                let mapped = walk(FsClass::Local);
+                assert_eq!(walk(FsClass::Network), mapped);
+                assert!(skip > 0 || mapped.1.len() == frames);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_iterator_reads_a_long_file_in_windows() {
+        use crate::fsclass::{FsClass, forced};
+        let frame = std::fs::read("resources/test/tiny_cuh2.con").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.con");
+        std::fs::write(&path, frame.repeat((4 << 20) / frame.len())).unwrap();
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        // The bytes that this thread has read.
+        let read_so_far = || {
+            let io = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+            let count = io.lines().find_map(|line| line.strip_prefix("rchar: "));
+            count.unwrap().parse::<u64>().unwrap()
+        };
+        forced(FsClass::Network, None, || unsafe {
+            let before = read_so_far();
+            let it = read_con_file_iterator(c_path.as_ptr());
+            free_rkr_frame(con_frame_iterator_nth(it, 5));
+            assert!(read_so_far() - before < 2 << 20);
+            free_con_frame_iterator(it);
+        });
     }
 
     #[test]

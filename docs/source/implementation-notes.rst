@@ -103,7 +103,8 @@ A whole-file read that fails with ``ESTALE``, because another client
 replaced the file, is started again up to two times.
 A read of one frame reads 1 MiB from the start of such a file, and twice as
 much each time until no later line can change the frame.
-The C frame iterator and ``count_frames`` still read the whole file.
+The C frame iterator and ``count_frames`` parse a plain file over 128 MiB that is not mapped as they read it, with about one frame in memory.
+A read error in the middle of that walk is returned, except that ``count_frames`` starts again after an ``ESTALE``.
 
 A scratch file is ``.readcon-write-<pid>-<random>.tmp``, created with
 ``O_EXCL``, so nodes that share a directory do not share a scratch.
