@@ -261,10 +261,10 @@ pub(crate) fn read_file(path: &Path) -> io::Result<Vec<u8>> {
 
 /// Class of a Linux `statfs` magic.
 ///
-/// Only two groups need a name: parallel filesystems, and local ones without
-/// a block device.
-/// Any other filesystem without a block device is a network client (NFS, SMB,
-/// AFS) or a FUSE daemon that may be one.
+/// An unknown filesystem is a network one, also on a block device, since
+/// several nodes can mount one device.
+/// A local disk that is not listed only loses its maps and waits for a sync,
+/// while a cluster filesystem that counts as local can end in a SIGBUS.
 /// A 9p client reports the magic of its server, so an anonymous device,
 /// whose major number is 0, is checked for every magic.
 #[cfg(any(all(any(target_os = "linux", target_os = "android"), not(miri)), test))]
@@ -273,8 +273,8 @@ fn classify(
     dev: impl FnOnce() -> Option<(u32, u32)>,
     is_9p: impl FnOnce(u32) -> bool,
 ) -> FsClass {
-    let class = match magic {
-        0x0102_1994 => FsClass::Tmpfs,
+    let (class, needs_disk) = match magic {
+        0x0102_1994 => (FsClass::Tmpfs, false),
         0x9123_683E     // btrfs
         | 0x794C_7630   // overlayfs
         | 0x2FC1_2FC1   // ZFS
@@ -282,8 +282,24 @@ fn classify(
         | 0x8584_58F6   // ramfs
         | 0x0000_F15F   // eCryptfs
         | 0x2405_1905   // UBIFS
-        | 0xE0F5_E1E2   // EROFS in an image file
-        => FsClass::Local,
+        | 0xE0F5_E1E2   // EROFS, also in an image file
+            => (FsClass::Local, false),
+        0x0000_EF53     // ext2, ext3, ext4
+        | 0x5846_5342   // XFS
+        | 0xF2F5_2010   // F2FS
+        | 0x6573_5546   // FUSE, whose block device no other mount can share
+        | 0x0000_4D44   // FAT
+        | 0x2011_BAB0   // exFAT
+        | 0x7366_746E   // NTFS
+        | 0x5346_544E   // NTFS in the old driver
+        | 0x0000_482B   // HFS+
+        | 0x7371_7368   // SquashFS
+        | 0x0000_9660   // ISO 9660
+        | 0x1501_3346   // UDF
+        | 0x3153_464A   // JFS
+        | 0x5265_4973   // ReiserFS
+        | 0x0000_3434   // NILFS2
+            => (FsClass::Local, true),
         0x0BD0_0BD0     // Lustre
         | 0x4750_4653   // GPFS
         | 0x1983_0326   // BeeGFS
@@ -293,14 +309,13 @@ fn classify(
         | 0x1803_1977   // WekaFS
         | 0x0116_1970   // GFS2
         | 0x7461_636F   // OCFS2
-        => FsClass::Parallel,
-        _ if dev().is_some_and(|(major, _)| major != 0) => return FsClass::Local,
+            => (FsClass::Parallel, false),
         _ => return FsClass::Network,
     };
     match dev() {
-        Some((0, minor)) if is_9p(minor) => FsClass::Network,
-        Some(_) => class,
         None => FsClass::Network,
+        Some((0, minor)) if needs_disk || is_9p(minor) => FsClass::Network,
+        Some(_) => class,
     }
 }
 
@@ -433,14 +448,20 @@ mod tests {
     }
 
     #[test]
-    fn an_unlisted_magic_on_a_block_device_is_local() {
-        for magic in [0xEF53, 0x5846_5342, 0x6573_5546, 0xF2F5_2010] {
-            assert_eq!(
-                classify(magic, || Some((8, 1)), |_| unreachable!()),
-                FsClass::Local,
-                "{magic:#x}"
-            );
+    fn only_a_known_filesystem_on_a_block_device_is_local() {
+        let on_disk = |magic| classify(magic, || Some((8, 1)), |_| unreachable!());
+        for magic in [0xEF53, 0x5846_5342, 0x6573_5546, 0xF2F5_2010, 0x9123_683E] {
+            assert_eq!(on_disk(magic), FsClass::Local, "{magic:#x}");
         }
+        for (name, magic) in [
+            ("snfs", 0xBEEF_DEAD),
+            ("acfs", 0x6163_6673),
+            ("vxfs", 0xA501_FCF5),
+            ("not yet invented", 0x1234_5678),
+        ] {
+            assert_eq!(on_disk(magic), FsClass::Network, "{name}");
+        }
+        assert_eq!(on_disk(0x0116_1970), FsClass::Parallel);
     }
 
     #[test]

@@ -59,8 +59,9 @@ The reference reader and writer ask for the filesystem only where the answer
 changes what they do, and put it in one of four classes.
 On Linux ``fstatfs`` names it.
 
-- Local: btrfs, ZFS, bcachefs, overlay, EROFS, and every filesystem on a
-  block device that is not in the parallel class, such as ext4 and XFS.
+- Local: btrfs, ZFS, bcachefs, overlay, EROFS, ramfs, eCryptfs, and UBIFS,
+  and on a block device ext2 to ext4, XFS, F2FS, FAT, exFAT, NTFS, HFS+,
+  SquashFS, ISO 9660, UDF, JFS, ReiserFS, NILFS2, and FUSE.
   Large plain files are mapped, and each rank writes its own range.
 
 - tmpfs: as local, with smaller write ranges.
@@ -69,9 +70,11 @@ On Linux ``fstatfs`` names it.
   and OCFS2.
   Ranked writes are collective MPI-IO.
 
-- Network: every other filesystem without a block device.
-  That covers NFS, SMB, AFS, 9p, and FUSE, and also a client that the
-  library has no name for.
+- Network: every other filesystem.
+  That covers NFS, SMB, AFS, 9p, and FUSE, and also one that the library has
+  no name for.
+  A cluster filesystem such as StorNext or ACFS has a block device that other
+  nodes mount too, so a block device does not make a filesystem local.
   A 9p client can report the magic of its server.
   So a file without a block device is of another class only if
   ``/proc/self/mountinfo`` does not list its device as a 9p mount.
