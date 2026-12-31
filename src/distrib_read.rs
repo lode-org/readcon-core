@@ -24,7 +24,6 @@
 //! read for every `P`.
 
 use std::fs::File;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 
@@ -615,63 +614,25 @@ fn read_shared_once(
     })
 }
 
-fn flock_wait(fd: std::os::fd::RawFd, op: i32) -> bool {
-    loop {
-        if unsafe { libc::flock(fd, op) } == 0 {
-            return true;
-        }
-        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            return false;
-        }
-    }
-}
-
-/// True when a non-blocking shared lock fails because another holder has
-/// the exclusive lock. A successful lock means `flock` did not see that
-/// holder, so the caller releases it and reports the lock as not coherent.
-fn flock_sees_exclusive(fd: std::os::fd::RawFd) -> bool {
-    loop {
-        if unsafe { libc::flock(fd, libc::LOCK_SH | libc::LOCK_NB) } == 0 {
-            let _ = unsafe { libc::flock(fd, libc::LOCK_UN) };
-            return false;
-        }
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::Interrupted {
-            continue;
-        }
-        return err.kind() == std::io::ErrorKind::WouldBlock;
-    }
-}
-
-/// Block in the kernel until rank 0 has finished the file scan.
+/// Run `scan` on rank 0 while the other ranks sleep.
 ///
-/// The other ranks sleep on a shared file lock while rank 0 holds the
-/// exclusive lock. That lock has to be coherent across the ranks. Where
-/// it is not, rank 0 still scans and every rank then uses the blocking
-/// broadcast.
-fn wait_until_root_scanned(comm: &Comm, path: &Path, scan: impl FnOnce()) {
-    let root = comm.rank() == 0;
-    // `flock` refuses the descriptor of a file this rank cannot open.
-    let file = File::open(path);
-    let fd = file.as_ref().map_or(-1, |file| file.as_raw_fd());
-    let root_holds = root && flock_wait(fd, libc::LOCK_EX);
-    comm.raw().barrier();
-    let sees = if root {
-        root_holds
-    } else {
-        flock_sees_exclusive(fd)
-    };
-    let coherent = agree(comm, sees);
-    if root {
+/// A blocking broadcast spins on every other rank, and on a full node that
+/// takes the cores the scan needs.
+/// A file lock would not do: a 9p client asks for a held lock again only
+/// after 30 s, NFS can wait as long, and another program can hold the lock.
+fn wait_until_root_scanned(comm: &Comm, scan: impl FnOnce()) {
+    if comm.rank() == 0 {
         scan();
-    } else if coherent {
-        flock_wait(fd, libc::LOCK_SH);
     }
-    let _ = unsafe { libc::flock(fd, libc::LOCK_UN) };
+    let start = std::time::Instant::now();
+    let mut scanned = comm.raw().immediate_barrier();
+    while let Err(pending) = scanned.test() {
+        scanned = pending;
+        std::thread::sleep((start.elapsed() / 8).min(std::time::Duration::from_millis(1)));
+    }
 }
 
-/// `wait` lets the other ranks sleep on a file lock during a long scan,
-/// which opens the file on every rank.
+/// `wait` lets the other ranks sleep during a long scan.
 fn read_scatter(
     comm: &Comm,
     path: &Path,
@@ -697,7 +658,7 @@ fn read_scatter(
         }));
     };
     if wait {
-        wait_until_root_scanned(comm, path, scan);
+        wait_until_root_scanned(comm, scan);
     } else if comm.rank() == 0 {
         scan();
     }
@@ -1036,7 +997,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_read_and_a_scan_wait_open_the_file_once() {
+    fn a_shared_read_opens_the_file_once() {
         let scratch = tempfile::tempdir().unwrap();
         let path = scratch.path().join("equal.con");
         let text = two_frames().replace("{not-json", "{\"con_spec_version\":2}");
@@ -1047,9 +1008,30 @@ mod tests {
                 assert_eq!(got.n_total, 2);
             });
             assert_eq!(opens, 1, "shared read");
-            let opens = opens_during(&path, || wait_until_root_scanned(comm, &path, || ()));
-            assert_eq!(opens, 1, "scan wait");
         });
+    }
+
+    /// Another program can hold a lock on the file for as long as it likes.
+    #[test]
+    fn a_scatter_read_does_not_wait_for_a_file_lock() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("locked.con");
+        let text = two_frames().replace("{not-json", "{\"con_spec_version\":2}");
+        std::fs::write(&path, text).unwrap();
+        let locked = File::open(&path).unwrap();
+        locked.lock().unwrap();
+        let (done, wait) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let in_time = wait.recv_timeout(std::time::Duration::from_secs(10));
+            drop(locked);
+            in_time.is_ok()
+        });
+        with_comm(|comm| {
+            let got = read_block(comm, &path, ReadMode::Scatter, Some(1)).expect("read");
+            assert_eq!(got.n_total, 2);
+        });
+        let _ = done.send(());
+        assert!(holder.join().unwrap(), "the read waited for the lock");
     }
 
     #[test]
