@@ -266,6 +266,18 @@ class AcceptCxxWrapPinTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("workflow-ref pin matches this build", done.stdout)
 
+    def test_workflow_ref_pin_when_the_tag_pin_is_unrecorded(self) -> None:
+        pin = _wrap_digest(ROOT)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "tag"
+            _write_pin(root, VERSION, "unrecorded")
+            accepted = _run(PIN_SCRIPT, [pin, str(root)], {})
+            other_build = _run(PIN_SCRIPT, ["2" * 64, str(root)], {})
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertIn("workflow-ref pin matches this build", accepted.stdout)
+        self.assertNotEqual(other_build.returncode, 0)
+        self.assertIn("refusing upload", other_build.stderr)
+
     def test_workflow_ref_pin_is_not_used_for_another_version(self) -> None:
         pin = _wrap_digest(ROOT)
         with tempfile.TemporaryDirectory() as tmp:

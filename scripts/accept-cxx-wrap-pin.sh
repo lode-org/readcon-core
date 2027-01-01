@@ -8,7 +8,9 @@
 # the tag out separately from the workflow ref that holds this script.
 # When the tag pin is not this build, the pin next to this script is
 # accepted if both trees name the same VERSION and that pin is the
-# archive just built. A retag is not required.
+# archive just built. A retag is not required. The same holds for a tag
+# whose pin is the literal unrecorded. Any other malformed tag pin is
+# refused.
 set -euo pipefail
 
 if [[ $# -ne 2 ]]; then
@@ -85,6 +87,9 @@ for path in paths:
 if not hashes:
     print(f"accept-cxx-wrap-pin: {root} has no readcon-core wrap pin", file=sys.stderr)
     raise SystemExit(1)
+if set(hashes) == {"unrecorded"}:
+    print("accept-cxx-wrap-pin: wrap source_hash is unrecorded", file=sys.stderr)
+    raise SystemExit(3)
 if any(not re.fullmatch(r"[0-9a-f]{64}", item) for item in hashes):
     print("accept-cxx-wrap-pin: wrap source_hash is unrecorded", file=sys.stderr)
     raise SystemExit(1)
@@ -105,7 +110,11 @@ refuse() {
     exit 1
 }
 
-if ! pinned="$(read_pin "$ROOT")"; then
+pin_rc=0
+pinned="$(read_pin "$ROOT")" || pin_rc=$?
+if [[ "$pin_rc" -eq 3 && "$SCRIPT_ROOT" != "$ROOT" ]]; then
+    pinned="unrecorded"
+elif [[ "$pin_rc" -ne 0 ]]; then
     exit 1
 fi
 
