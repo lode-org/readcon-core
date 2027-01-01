@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import textwrap
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -81,6 +82,53 @@ def test_mismatched_wrap_url_fails_before_packaging():
     assert result.returncode == 1
     assert "source_url" in result.stderr
     assert "Packaging readcon-core" not in result.stdout + result.stderr
+
+
+def test_cog_bump_records_the_hash_before_it_tags():
+    config = tomllib.loads((ROOT / "cog.toml").read_text(encoding="utf-8"))
+    assert config["pre_bump_hooks"] == [
+        "bash scripts/bump-version.sh {{version}}",
+        "bash scripts/record-cxx-wrap.sh",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("workflow", "condition", "later"),
+    [
+        (
+            "crates_publish.yml",
+            "steps.check.outputs.already_published != 'true'",
+            "cargo publish --locked",
+        ),
+        (
+            "python_wheels.yml",
+            "startsWith(github.ref, 'refs/tags/v')",
+            "- name: Build sdist",
+        ),
+    ],
+)
+def test_registry_uploads_refuse_an_unrecorded_hash(
+    workflow: str, condition: str, later: str
+):
+    text = (ROOT / ".github" / "workflows" / workflow).read_text(encoding="utf-8")
+    start = text.index("- name: Refuse a version without a recorded cxx wrap hash")
+    step = text[start : text.index("\n\n", start)]
+    assert f"if: {condition}\n" in step
+    assert "continue-on-error" not in step
+    assert start < text.index(later)
+    command = step.split("run: ", maxsplit=1)[1].split()
+
+    original = PIN.read_text(encoding="utf-8")
+    env = {**os.environ, "CHECK_WRAP_HASH_SKIP_ARCHIVE": "1"}
+    PIN.write_text(_rewrite_hash(original, "unrecorded"), encoding="utf-8")
+    try:
+        refused = subprocess.run(
+            command, cwd=ROOT, env=env, capture_output=True, text=True, check=False
+        )
+    finally:
+        PIN.write_text(original, encoding="utf-8")
+    assert refused.returncode == 1
+    assert "source_hash is unrecorded" in refused.stderr
 
 
 def recorder_functions() -> str:

@@ -13,7 +13,10 @@ archives.
 
 The wrap pin and ``VERSION`` are read with ``git show <tag>:path``. The
 checked-out branch head is a later tree and its wrap describes the next
-unreleased archive, not the tarball attached to the tag.
+unreleased archive, not the tarball attached to the tag. The one exception is
+a tag whose wrap says ``unrecorded``: the checked-out wrap counts when it
+names the same version. The cxx tarball of such a tag is uploaded by hand
+later, so without ``--require-published`` its absence is a warning.
 """
 
 from __future__ import annotations
@@ -97,8 +100,8 @@ def tag_version(tag: str) -> str:
     return tag[1:]
 
 
-def wrap_pin(text: str) -> tuple[str, str]:
-    """Return ``(version, source_hash)`` from a wrap file body."""
+def wrap_fields(text: str) -> tuple[str, str]:
+    """Return ``(version, source_hash)``; the hash is not checked."""
     fields = {}
     for line in text.splitlines():
         if "=" not in line or line.strip().startswith("["):
@@ -113,26 +116,44 @@ def wrap_pin(text: str) -> tuple[str, str]:
         versions.update(found)
     if len(versions) != 1:
         raise SmokeError("wrap version fields disagree: " + ", ".join(sorted(versions)))
-    source_hash = fields.get("source_hash", "")
+    return versions.pop(), fields.get("source_hash", "")
+
+
+def wrap_pin(text: str) -> tuple[str, str]:
+    """Return ``(version, source_hash)`` from a wrap file body."""
+    version, source_hash = wrap_fields(text)
     if not re.fullmatch(r"[0-9a-f]{64}", source_hash):
         raise SmokeError(f"wrap source_hash is not 64 hex digits: {source_hash!r}")
-    return versions.pop(), source_hash
+    return version, source_hash
+
+
+def tag_is_unrecorded(root: Path, tag: str) -> bool:
+    """Whether the wrap on ``tag`` says ``source_hash = unrecorded``."""
+    text = git_show(root, tag, "packaging/wrapdb/readcon-core.wrap")
+    return wrap_fields(text)[1] == "unrecorded"
 
 
 def pin_at_tag(root: Path, tag: str) -> tuple[str, str]:
     """Version and cxx hash recorded on ``tag``.
 
     The tag name, ``VERSION``, and the wrap filename must name that same
-    release. A tag that still has the old sha256 sidecar must match the
-    wrap. A branch head's wrap is not consulted.
+    release. A tag that still has the old sha256 sidecar must match its
+    own wrap. A branch head's wrap is consulted only for a tag that says
+    ``unrecorded``, and only when the branch head is the same version.
     """
     version = tag_version(tag)
     tagged = git_show(root, tag, "VERSION").strip()
     if tagged != version:
         raise SmokeError(f"tag {tag} and VERSION {tagged} at that tag disagree")
-    wrap_version, source_hash = wrap_pin(
-        git_show(root, tag, "packaging/wrapdb/readcon-core.wrap")
-    )
+    wrap = "packaging/wrapdb/readcon-core.wrap"
+    text = git_show(root, tag, wrap)
+    tag_wrap_version, tag_hash = wrap_fields(text)
+    if (tag_wrap_version, tag_hash) == (version, "unrecorded") and (
+        root / "VERSION"
+    ).read_text(encoding="utf-8").strip() == version:
+        print(f"tag {tag} has no recorded cxx hash; using the checked-out wrap")
+        text = (root / wrap).read_text(encoding="utf-8")
+    wrap_version, source_hash = wrap_pin(text)
     if wrap_version != version:
         raise SmokeError(f"tag {tag} and wrap version {wrap_version} disagree")
     sidecar_show = subprocess.run(
@@ -143,9 +164,9 @@ def pin_at_tag(root: Path, tag: str) -> tuple[str, str]:
     )
     if sidecar_show.returncode == 0:
         sidecar = sidecar_show.stdout.split()[-1].strip()
-        if sidecar != source_hash:
+        if sidecar != tag_hash:
             raise SmokeError(
-                f"tag {tag} wrap source_hash {source_hash} and sha256 sidecar {sidecar} disagree"
+                f"tag {tag} wrap source_hash {tag_hash} and sha256 sidecar {sidecar} disagree"
             )
     print(f"tag {tag} wrap {source_hash}")
     return version, source_hash
@@ -306,19 +327,35 @@ def unpack_clib(blob: bytes, dest: Path) -> Path:
     return include.parent
 
 
-def check_published(version: str, pinned: str, tag: str) -> None:
+def check_cxx(
+    release: dict, version: str, pinned: str, tag: str, may_be_missing: bool
+) -> None:
+    name = f"readcon-core-cxx-{version}.tar.gz"
+    if may_be_missing and all(
+        asset.get("name") != name for asset in release.get("assets", [])
+    ):
+        print(
+            f"::warning::{name} is not on the release page yet. Tag {tag} has no "
+            "recorded hash, so the tarball is uploaded by hand: run the cxx "
+            f"tarball workflow from develop with tag={tag}."
+        )
+        return
+    digest = sha256(download_asset(asset_named(release, name)))
+    if digest != pinned:
+        raise SmokeError(f"{name} sha256 {digest} != wrap {pinned} at {tag}")
+    print(f"cxx {name} matches wrap {digest} at {tag}")
+
+
+def check_published(
+    version: str, pinned: str, tag: str, cxx_may_be_missing: bool = False
+) -> None:
     release = github_release(version)
     if release is None:
         raise SmokeError(f"GitHub release v{version} does not exist")
     crate_tarball(version)
     pypi_wheel("readcon", version)
     pypi_wheel("readcon-chemfiles", version)
-    cxx_name = f"readcon-core-cxx-{version}.tar.gz"
-    cxx = download_asset(asset_named(release, cxx_name))
-    digest = sha256(cxx)
-    if digest != pinned:
-        raise SmokeError(f"{cxx_name} sha256 {digest} != wrap {pinned} at {tag}")
-    print(f"cxx {cxx_name} matches wrap {digest} at {tag}")
+    check_cxx(release, version, pinned, tag, cxx_may_be_missing)
     clib_names = [
         asset["name"]
         for asset in release.get("assets", [])
@@ -407,7 +444,13 @@ def main(argv: list[str] | None = None) -> int:
             raise SmokeError(message)
         print(message)
         return 0
-    check_published(version, pinned, args.tag)
+    check_published(
+        version,
+        pinned,
+        args.tag,
+        cxx_may_be_missing=not args.require_published
+        and tag_is_unrecorded(args.root, args.tag),
+    )
     return 0
 
 
