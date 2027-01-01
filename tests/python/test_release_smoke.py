@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import subprocess
 import sys
 import tempfile
@@ -41,6 +43,37 @@ class ReleaseSmoke(unittest.TestCase):
         smoke.require_clib_headers(smoke.fixture_tarball(True), "complete")
 
 
+class CxxTarball(unittest.TestCase):
+    NAME = "readcon-core-cxx-1.2.3.tar.gz"
+
+    def _check(self, assets: list[dict], may_be_missing: bool) -> str:
+        smoke = load(SMOKE, "check_release_smoke_cxx")
+        smoke.download_asset = lambda asset: b"tarball"
+        out = io.StringIO()
+        release = {"tag_name": "v1.2.3", "assets": assets}
+        pinned = smoke.sha256(b"tarball")
+        if assets and assets[0].get("other_hash"):
+            pinned = "0" * 64
+        try:
+            with contextlib.redirect_stdout(out):
+                smoke.check_cxx(release, "1.2.3", pinned, "v1.2.3", may_be_missing)
+        except smoke.SmokeError as exc:
+            return f"refused: {exc}"
+        return out.getvalue()
+
+    def test_missing_tarball_is_a_warning_only_when_allowed(self) -> None:
+        said = self._check([], True)
+        self.assertTrue(said.startswith("::warning::"), said)
+        self.assertIn(self.NAME, said)
+        self.assertTrue(self._check([], False).startswith("refused:"))
+
+    def test_present_tarball_is_always_compared(self) -> None:
+        for allowed in (True, False):
+            self.assertIn("matches wrap", self._check([{"name": self.NAME}], allowed))
+            wrong = self._check([{"name": self.NAME, "other_hash": True}], allowed)
+            self.assertTrue(wrong.startswith("refused:"), wrong)
+
+
 class TagPin(unittest.TestCase):
     def test_wrap_is_read_from_the_tag_not_the_worktree(self) -> None:
         smoke = load(SMOKE, "check_release_smoke_tag")
@@ -52,6 +85,7 @@ class TagPin(unittest.TestCase):
                 wrap.read_text(encoding="utf-8").replace("a" * 64, "b" * 64)
             )
             version, pinned = smoke.pin_at_tag(root, "v1.2.3")
+            self.assertFalse(smoke.tag_is_unrecorded(root, "v1.2.3"))
         self.assertEqual(version, "1.2.3")
         self.assertEqual(pinned, "a" * 64)
 
@@ -74,6 +108,7 @@ class TagPin(unittest.TestCase):
             with self.assertRaises(smoke.SmokeError) as caught:
                 smoke.pin_at_tag(root, "v1.2.3")
             self.assertIn("unrecorded", str(caught.exception))
+            self.assertTrue(smoke.tag_is_unrecorded(root, "v1.2.3"))
 
             wrap = root / "packaging" / "wrapdb" / "readcon-core.wrap"
             wrap.write_text(
