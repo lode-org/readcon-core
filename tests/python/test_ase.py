@@ -484,7 +484,21 @@ class TestAseNonFiniteCell:
         from ase import Atoms
 
         atoms = Atoms("Cu", positions=[[0.0, 0.0, 0.0]], pbc=True)
-        atoms.set_cell(np.diag([1e200, 1.0, 1.0]), scale_atoms=False)
+        cell = np.eye(3)
+        cell[0, :2] = 1.5e308
+        atoms.set_cell(cell, scale_atoms=False)
         with pytest.raises(readcon.NonFiniteValue) as info:
             readcon.ConFrame.from_ase(atoms)
         assert "cell field cell[0] is inf" in str(info.value)
+
+    def test_cell_length_whose_square_overflows_round_trips(self):
+        from ase import Atoms
+
+        cell = np.diag([1e200, 1.0, 1.0])
+        atoms = Atoms("Cu", positions=[[0.0, 0.0, 0.0]], pbc=True)
+        atoms.set_cell(cell, scale_atoms=False)
+        frame = readcon.ConFrame.from_ase(atoms)
+        again = readcon.read_con_string(readcon.write_con_string([frame]))[0]
+        assert list(again.cell) == [1e200, 1.0, 1.0]
+        assert list(again.angles) == [90.0, 90.0, 90.0]
+        np.testing.assert_array_equal(np.array(again.to_ase().cell), cell)
