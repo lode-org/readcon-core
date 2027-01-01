@@ -148,10 +148,9 @@ def pin_at_tag(root: Path, tag: str) -> tuple[str, str]:
     wrap = "packaging/wrapdb/readcon-core.wrap"
     text = git_show(root, tag, wrap)
     tag_wrap_version, tag_hash = wrap_fields(text)
-    if (
-        (tag_wrap_version, tag_hash) == (version, "unrecorded")
-        and (root / "VERSION").read_text(encoding="utf-8").strip() == version
-    ):
+    if (tag_wrap_version, tag_hash) == (version, "unrecorded") and (
+        root / "VERSION"
+    ).read_text(encoding="utf-8").strip() == version:
         print(f"tag {tag} has no recorded cxx hash; using the checked-out wrap")
         text = (root / wrap).read_text(encoding="utf-8")
     wrap_version, source_hash = wrap_pin(text)
