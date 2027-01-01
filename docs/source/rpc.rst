@@ -122,8 +122,14 @@ they do not replace a FrameKey mmap of CON).
 
 The MD-engine leaf is pack-then-Bcast on the **caller** comm. Encode a
 parsed frame with ``readcon_core::rcso::Rcso::encode_frame`` (magic
-``RCSO``, v1, same bytes as readcon-db cooked SoA). Many frames go in
-one ``RCSB`` envelope. This crate MUST NOT call ``MPI_Init``.
+``RCSO``, v1). Many frames go in one ``RCSB`` envelope. This crate MUST
+NOT call ``MPI_Init``.
+
+``RcsoExtended::encode_frame`` also writes the masses, constraints, cell,
+energy, frame index, pbc, and symbols, as readcon-db stores them in its
+cooked tier. ``Rcso::decode`` reads both kinds. The
+`rcso module documentation <https://docs.rs/readcon-core/latest/readcon_core/rcso/>`_
+lists every block.
 
 .. code:: rust
 

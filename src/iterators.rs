@@ -177,6 +177,18 @@ impl<'a> MemchrLines<'a> {
         }
     }
 
+    /// Count from `line`, the number of lines before this buffer.
+    pub(crate) fn resume_at_line(&mut self, line: u32) {
+        self.line_no = line;
+    }
+
+    /// Byte where the next line starts, and the number of lines before it.
+    pub(crate) fn next_line_start(&mut self) -> (usize, u32) {
+        self.clear_peek();
+        // A line rejected as UTF-8 is counted, and the cursor stays on it.
+        (self.pos, self.line_no - u32::from(self.utf8_bad))
+    }
+
     /// One line from the precomputed newline index.
     ///
     /// The cursor must sit on a line start (or at the end). The bytes of
@@ -751,6 +763,12 @@ impl<'a> ConFrameIterator<'a> {
         }
         let line = self.lines.line_no();
         if line == 0 { 1 } else { line }
+    }
+
+    /// `error`, which this cursor has just returned, with its line and frame.
+    pub(crate) fn located(&self, error: error::ParseError) -> error::LocatedParseError {
+        let line = self.error_line(&error);
+        error::LocatedParseError::new(error, line, self.frame_index)
     }
 
     fn note_skipped_frame(&mut self) -> Option<Result<(), error::ParseError>> {
@@ -1688,7 +1706,7 @@ mod aos_soa_agreement_tests {
         for i in 0..n {
             let vx = (i as f64) * 1.0e-4 - 0.02;
             let vy = ((i * 3) % 11) as f64 * -1.0e-3;
-            let vz = (i as f64).sin() * 0.01;
+            let vz = rgsafemath_core::sin_certified(i as f64) * 0.01;
             text.push_str(&format!("{vx:.8} {vy:.8} {vz:.8} 0 {i}\n"));
         }
         text.push_str("\nCu\nForces of Component 1\n");
@@ -1814,20 +1832,28 @@ fn public_load_error(err: LoadError) -> Box<dyn std::error::Error> {
 /// window. The window is a few mebibytes, so the file is not resident with
 /// the finished frames. Gzip and zstd are inflated into one buffer.
 ///
-/// A regular file is opened again for that inflate, and for a plain file
-/// up to 128 MiB, as before. A pipe is not: the magic bytes stay on the
-/// handle that read them.
+/// A regular file is opened again for that inflate. A plain file and a pipe
+/// are not: the magic bytes stay on the handle that read them.
 fn stream_frames(path: &Path) -> Result<Vec<types::ConFrame>, LoadError> {
+    crate::fsclass::retry_stale(load_is_stale, || stream_frames_once(path))
+}
+
+fn load_is_stale(err: &LoadError) -> bool {
+    matches!(err, LoadError::Io(err) if crate::fsclass::is_stale(err))
+}
+
+fn stream_frames_once(path: &Path) -> Result<Vec<types::ConFrame>, LoadError> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).map_err(LoadError::Io)?;
-    let sniff = crate::compression::probe_magic(&mut file, None).map_err(LoadError::Io)?;
+    let sniff = crate::compression::probe_magic(&mut file).map_err(LoadError::Io)?;
     let compression = crate::compression::detect_compression(sniff.bytes());
     if matches!(compression, crate::compression::Compression::None) {
         // A length of 0 is not a pipe. `/proc/self/auxv` is a regular
         // file, reports that length, and still holds bytes. Pipe-ness
         // is the file type. A missing type stays a pipe, matching the
         // old length-0 fallback.
-        let (file_len, pipe) = match path.metadata() {
+        let meta = file.metadata();
+        let (file_len, pipe) = match &meta {
             Ok(meta) => (meta.len(), !meta.file_type().is_file()),
             Err(_) => (0, true),
         };
@@ -1839,13 +1865,11 @@ fn stream_frames(path: &Path) -> Result<Vec<types::ConFrame>, LoadError> {
         // The 100k-frame, 32-atom trajectory is larger and stays on the window.
         // macOS reports the bytes queued in a pipe reached through
         // `/dev/fd` as its length, so a pipe never takes this reopen.
-        if reopen_plain_file(file_len, pipe) {
-            if file_len >= crate::compression::MMAP_THRESHOLD {
-                let map = unsafe { memmap2::Mmap::map(&file).map_err(LoadError::Io)? };
-                return frames_from_bytes_located(&map, Some(1)).map_err(LoadError::Parse);
-            }
-            drop(file);
-            let source = crate::compression::read_bytes_owned(path).map_err(load_error_from_box)?;
+        if reopen_plain_file(file_len, pipe)
+            && let Ok(meta) = &meta
+        {
+            let source = crate::compression::rest_of_file(file, sniff.bytes(), meta)
+                .map_err(LoadError::Io)?;
             return frames_from_bytes_located(source.as_slice(), Some(1)).map_err(LoadError::Parse);
         }
         // The sniff hit end of file before four bytes. That is the whole
@@ -1857,11 +1881,7 @@ fn stream_frames(path: &Path) -> Result<Vec<types::ConFrame>, LoadError> {
         }
         return stream_reader(&mut file, sniff.bytes(), file_len, 8 << 20, pipe);
     }
-    let seekable = match sniff.seekable {
-        Some(value) => value,
-        None => crate::compression::handle_is_seekable(&mut file),
-    };
-    if seekable {
+    if crate::compression::handle_is_seekable(&mut file) {
         drop(file);
         // Indexed members inflate straight into one buffer. The plain bytes
         // are parsed in place, so a gzip file is not copied into a `String`.
@@ -1878,7 +1898,7 @@ fn stream_frames(path: &Path) -> Result<Vec<types::ConFrame>, LoadError> {
 ///
 /// The window is 128 MiB. A pipe stays on the handle that took the probe,
 /// including a pipe that reports a length.
-const PLAIN_FILE_REOPEN_MAX: u64 = 128 * 1024 * 1024;
+pub(crate) const PLAIN_FILE_REOPEN_MAX: u64 = 128 * 1024 * 1024;
 
 #[inline(always)]
 fn reopen_plain_file(file_len: u64, pipe: bool) -> bool {
@@ -2354,6 +2374,7 @@ fn stream_reader(
     window: usize,
     pipe: bool,
 ) -> Result<Vec<types::ConFrame>, LoadError> {
+    use crate::compression::read_retrying;
     let mut buf = Vec::with_capacity(window);
     buf.extend_from_slice(prefix);
     let mut frames = Vec::new();
@@ -2375,7 +2396,7 @@ fn stream_reader(
         let at_end =
             window > 0 && (short_read.get() || (file_len > 0 && buf.len() as u64 >= file_len));
         if at_end {
-            let n = reader.read(&mut prime).map_err(LoadError::Io)?;
+            let n = read_retrying(reader, &mut prime).map_err(LoadError::Io)?;
             if n == 0 {
                 *eof = true;
                 return Ok(());
@@ -2389,7 +2410,7 @@ fn stream_reader(
         }
         let dest = start + primed;
         let more = if dest < start + window {
-            reader.read(&mut buf[dest..]).map_err(LoadError::Io)?
+            read_retrying(reader, &mut buf[dest..]).map_err(LoadError::Io)?
         } else {
             0
         };
@@ -6163,27 +6184,58 @@ fn parse_bytes_timed(bytes: &[u8], num_threads: Option<usize>) -> TimedParse {
 /// rejects is not reported as that many frames. A rejected frame is
 /// [`LoadError::Parse`] with that frame's file line and 0-based index,
 /// including when the failure is after the first frame.
+///
+/// A long file that is not mapped is parsed as it is read.
 pub fn count_frames(path: &Path) -> Result<usize, LoadError> {
-    // The same parse as a full read. A header walk accepts files whose rows
-    // the reader rejects, so the count and the read would disagree.
-    let source = crate::compression::read_bytes_owned(path).map_err(load_error_from_box)?;
-    let mut n = 0usize;
-    let mut iter = ConFrameIterator::from_bytes(source.as_slice());
-    loop {
-        match iter.next() {
-            Some(Ok(_)) => n += 1,
-            Some(Err(e)) => {
-                let line = iter.error_line(&e);
-                return Err(LoadError::Parse(error::LocatedParseError::new(
-                    e,
-                    line,
-                    iter.frame_index(),
-                )));
+    crate::fsclass::retry_stale(load_is_stale, || {
+        // The same parse as a full read. A header walk accepts files whose rows
+        // the reader rejects, so the count and the read would disagree.
+        let mut n = 0usize;
+        match crate::compression::open_text(path).map_err(load_error_from_box)? {
+            Ok(text) => {
+                let mut reader = crate::stream::ConFrameReader::new(text);
+                while let Some(frame) = reader.next() {
+                    frame.map_err(|err| reader.located(err))?;
+                    n += 1;
+                }
             }
-            None => break,
+            Err(source) => {
+                let mut iter = ConFrameIterator::from_bytes(source.as_slice());
+                while let Some(frame) = iter.next() {
+                    frame.map_err(|err| LoadError::Parse(iter.located(err)))?;
+                    n += 1;
+                }
+            }
         }
+        Ok(n)
+    })
+}
+
+/// The frame `parse` finds in the lines at the start of a file, unless the
+/// lines after them could change it.
+fn frame_of_head<E>(
+    head: &[u8],
+    parse: impl Fn(&mut ConFrameIterator<'_>) -> Result<types::ConFrame, E>,
+) -> Option<types::ConFrame> {
+    let mut iter = ConFrameIterator::from_bytes(head);
+    iter.mark_prefix();
+    parse(&mut iter).ok().filter(|_| !iter.needs_more())
+}
+
+/// The frame that `parse` finds in the file at `path`.
+///
+/// A file that is not mapped is read only as far as [`frame_of_head`] needs.
+/// An error comes from the whole file.
+fn parse_one<E>(
+    path: &Path,
+    load_error: impl Fn(Box<dyn std::error::Error>) -> E,
+    parse: impl Fn(&mut ConFrameIterator<'_>) -> Result<types::ConFrame, E>,
+) -> Result<types::ConFrame, E> {
+    let head = crate::compression::read_head(path, |head| frame_of_head(head, &parse));
+    match head.map_err(load_error)? {
+        Ok(frame) => Ok(frame),
+        Err(source) => parse(&mut ConFrameIterator::from_bytes(source.as_slice())),
     }
-    Ok(n)
 }
 
 /// Reads only the first frame from a file.
@@ -6201,16 +6253,18 @@ pub fn count_frames(path: &Path) -> Result<usize, LoadError> {
 /// # }
 /// ```
 pub fn read_first_frame(path: &Path) -> Result<types::ConFrame, Box<dyn std::error::Error>> {
-    let source = crate::compression::read_bytes_owned(path)?;
-    let mut iter = ConFrameIterator::from_bytes(source.as_slice());
-    match iter.next() {
-        Some(Ok(frame)) => Ok(frame),
-        Some(Err(e)) => {
-            let line = iter.error_line(&e);
-            Err(Box::new(error::LocatedParseError::new(e, line, 0)))
-        }
-        None => Err("No frames found in file".into()),
-    }
+    parse_one(
+        path,
+        |err| err,
+        |iter| match iter.next() {
+            Some(Ok(frame)) => Ok(frame),
+            Some(Err(e)) => {
+                let line = iter.error_line(&e);
+                Err(error::LocatedParseError::new(e, line, 0).into())
+            }
+            None => Err("No frames found in file".into()),
+        },
+    )
 }
 
 /// Skip `index` frames (no atom parse), then parse the next one.
@@ -6220,24 +6274,21 @@ pub fn read_nth_frame(
     path: &Path,
     index: usize,
 ) -> Result<types::ConFrame, Box<dyn std::error::Error>> {
-    let source = crate::compression::read_bytes_owned(path)?;
-    let mut iter = ConFrameIterator::from_bytes(source.as_slice());
-    let skipped = iter.skip_frames(index)?;
-    if skipped < index {
-        return Err(format!("frame {index} out of range (only {skipped} frames)").into());
-    }
-    match iter.next() {
-        Some(Ok(frame)) => Ok(frame),
-        Some(Err(e)) => {
-            let line = iter.error_line(&e);
-            Err(Box::new(error::LocatedParseError::new(
-                e,
-                line,
-                index as u64,
-            )))
+    let parse = |iter: &mut ConFrameIterator<'_>| {
+        let skipped = iter.skip_frames(index)?;
+        if skipped < index {
+            return Err(format!("frame {index} out of range (only {skipped} frames)").into());
         }
-        None => Err(format!("frame {index} out of range").into()),
-    }
+        match iter.next() {
+            Some(Ok(frame)) => Ok(frame),
+            Some(Err(e)) => {
+                let line = iter.error_line(&e);
+                Err(error::LocatedParseError::new(e, line, index as u64).into())
+            }
+            None => Err(format!("frame {index} out of range").into()),
+        }
+    };
+    parse_one(path, |err| err, parse)
 }
 
 /// Same as [`read_nth_frame`] on an already-loaded buffer.
@@ -6584,22 +6635,25 @@ pub fn read_all_frames_located(
 
 /// Read the first frame from `path`, with a line number on failure.
 pub fn read_first_frame_located(path: &Path) -> Result<types::ConFrame, LoadError> {
-    let source = crate::compression::read_bytes_owned(path).map_err(load_error_from_box)?;
-    let mut iter = ConFrameIterator::from_bytes(source.as_slice());
-    match iter.next() {
+    parse_one(path, load_error_from_box, |iter| match iter.next() {
         Some(Ok(frame)) => Ok(frame),
         Some(Err(e)) => {
             let line = iter.error_line(&e);
             Err(LoadError::Parse(error::LocatedParseError::new(e, line, 0)))
         }
         None => Err(LoadError::Empty),
-    }
+    })
 }
 
 /// Skip `index` frames, then parse one, with a line number on failure.
 pub fn read_nth_frame_located(path: &Path, index: usize) -> Result<types::ConFrame, LoadError> {
-    let source = crate::compression::read_bytes_owned(path).map_err(load_error_from_box)?;
-    let mut iter = ConFrameIterator::from_bytes(source.as_slice());
+    parse_one(path, load_error_from_box, |iter| nth_located(iter, index))
+}
+
+fn nth_located(
+    iter: &mut ConFrameIterator<'_>,
+    index: usize,
+) -> Result<types::ConFrame, LoadError> {
     match iter.skip_frames_counted(index) {
         Ok(skipped) if skipped == index => {}
         Ok(skipped) => {
@@ -7243,7 +7297,7 @@ fn read_compressed_phased(
     num_threads: Option<usize>,
 ) -> Result<PhasedFrames, Box<dyn std::error::Error>> {
     let t_open = std::time::Instant::now();
-    let file = std::fs::read(path)?;
+    let file = crate::fsclass::read_file(path)?;
     let open_s = t_open.elapsed().as_secs_f64();
     compressed_bytes_phased(&file, open_s, num_threads)
 }
@@ -7333,19 +7387,6 @@ fn compressed_bytes_phased(
     })
 }
 
-fn path_is_compressed(path: &Path) -> bool {
-    let mut file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(_) => return false,
-    };
-    let mut magic = [0u8; 4];
-    let n = std::io::Read::read(&mut file, &mut magic).unwrap_or(0);
-    !matches!(
-        crate::compression::detect_compression(&magic[..n]),
-        crate::compression::Compression::None
-    )
-}
-
 /// Phased read of a pipe or other non-file.
 ///
 /// The path is opened once. The probe is filled until four bytes or end
@@ -7362,7 +7403,7 @@ fn read_phased_nonfile(
     let mut file = std::fs::File::open(path)?;
     // gzip needs 2 magic bytes and zstd needs 4. A pipe read returns only
     // what is queued, so fill the probe until four bytes or end of file.
-    let probe = crate::compression::probe_magic(&mut file, Some(false))?;
+    let probe = crate::compression::probe_magic(&mut file)?;
     let magic = probe.bytes();
     let compression = crate::compression::detect_compression(magic);
     if !matches!(compression, crate::compression::Compression::None) {
@@ -7457,7 +7498,7 @@ pub fn read_all_frames_phased(
     {
         return read_phased_nonfile(path, num_threads);
     }
-    if path_is_compressed(path) {
+    if crate::compression::path_is_compressed(path).unwrap_or(false) {
         return read_compressed_phased(path, num_threads);
     }
     if !matches!(num_threads, Some(n) if n >= 2) {
@@ -9373,6 +9414,29 @@ mod nonfile_phased {
     #[cfg(target_os = "linux")]
     const BLOCKED: std::time::Duration = std::time::Duration::from_secs(60);
 
+    /// One atomic write must fit even when the per-user pipe quota is full.
+    /// A single page also exercises the writer when the tail spans many pages.
+    #[cfg(target_os = "linux")]
+    fn prepare_prefix(out: &std::fs::File, prefix: &[u8]) -> usize {
+        assert!(prefix.len() <= libc::PIPE_BUF);
+        // SAFETY: `out` is the open write end. Only this FIFO is resized.
+        let rc = unsafe { libc::fcntl(out.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
+        let rc = if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
+            // SAFETY: `out` is the open write end. `F_GETPIPE_SZ` only queries capacity.
+            unsafe { libc::fcntl(out.as_raw_fd(), libc::F_GETPIPE_SZ) }
+        } else {
+            rc
+        };
+        assert!(
+            rc >= 4096,
+            "F_SETPIPE_SZ: {}",
+            std::io::Error::last_os_error()
+        );
+        let capacity = usize::try_from(rc).expect("positive capacity");
+        assert!(prefix.len() <= capacity);
+        capacity
+    }
+
     fn plain_fixture() -> Vec<u8> {
         std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/test/tiny_cuh2.con"))
             .expect("fixture")
@@ -9625,14 +9689,7 @@ mod nonfile_phased {
         let path_w = path.clone();
         let writer = std::thread::spawn(move || {
             let mut out = std::fs::File::create(&path_w).expect("open fifo for write");
-            // SAFETY: `out` is the write end of this fifo. The call only
-            // changes that pipe's capacity. One later read cannot hold the tail.
-            let rc = unsafe { libc::fcntl(out.as_raw_fd(), libc::F_SETPIPE_SZ, 65536) };
-            assert!(
-                rc >= 65536,
-                "F_SETPIPE_SZ: {}",
-                std::io::Error::last_os_error()
-            );
+            assert!(prepare_prefix(&out, &prefix) < tail.len());
             out.write_all(&prefix).expect("prefix");
             let start = std::time::Instant::now();
             loop {
@@ -9778,27 +9835,26 @@ mod nonfile_phased {
             return Err(std::io::Error::last_os_error());
         }
         let mut off = 0usize;
-        while off < tail.len() {
-            match out.write(&tail[off..]) {
-                Ok(0) => return Ok(()),
-                Ok(n) => off += n,
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe && off == 0 => {
-                    return Err(err);
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => break,
-                Err(err) => return Err(err),
-            }
-        }
-        let accepted = i64::try_from(off).expect("tail len");
-        if queued_bytes(out)? - before != accepted {
-            return Ok(());
-        }
         let unread = || std::io::Error::new(std::io::ErrorKind::BrokenPipe, "tail still queued");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            if queued_bytes(out)? - before != accepted {
+            // A reader may drain the tail in several pipefuls. Keep offering
+            // bytes until the entire tail fits or the last reader closes.
+            while off < tail.len() {
+                match out.write(&tail[off..]) {
+                    Ok(0) => return Ok(()),
+                    Ok(n) => off += n,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe && off == 0 => {
+                        return Err(err);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => break,
+                    Err(err) => return Err(err),
+                }
+            }
+            let accepted = i64::try_from(off).expect("tail len");
+            if off == tail.len() && queued_bytes(out)? - before != accepted {
                 return Ok(());
             }
             let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -9809,7 +9865,7 @@ mod nonfile_phased {
             let millis = libc::c_int::try_from(slice.as_millis()).unwrap_or(libc::c_int::MAX);
             let mut pfd = libc::pollfd {
                 fd: out.as_raw_fd(),
-                events: 0,
+                events: if off < tail.len() { libc::POLLOUT } else { 0 },
                 revents: 0,
             };
             // SAFETY: `pfd` is one valid `pollfd` for the open descriptor
@@ -9822,10 +9878,10 @@ mod nonfile_phased {
                 }
                 return Err(err);
             }
-            if queued_bytes(out)? - before != accepted {
-                return Ok(());
-            }
             if rc > 0 && pfd.revents & libc::POLLERR != 0 {
+                if queued_bytes(out)? - before != accepted {
+                    return Ok(());
+                }
                 return Err(unread());
             }
         }
@@ -9850,14 +9906,7 @@ mod nonfile_phased {
         let prefix = prefix.to_vec();
         let writer = std::thread::spawn(move || {
             let mut out = std::fs::File::create(&path_w).expect("open fifo for write");
-            // SAFETY: `out` is the write end of this fifo. The call only
-            // changes that pipe's capacity.
-            let rc = unsafe { libc::fcntl(out.as_raw_fd(), libc::F_SETPIPE_SZ, 1 << 20) };
-            assert!(
-                rc >= 1 << 20,
-                "F_SETPIPE_SZ: {}",
-                std::io::Error::last_os_error()
-            );
+            prepare_prefix(&out, &prefix);
             out.write_all(&prefix).expect("prefix");
             // The sender lives until the reader has returned or the wait is
             // over, so this cannot hang.
@@ -10044,8 +10093,24 @@ mod nonfile_phased {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_forked_reader_through_held_prefix_is_not_unread() {
+        struct ForkedReader {
+            pid: libc::pid_t,
+            report_rd: libc::c_int,
+        }
+
+        impl Drop for ForkedReader {
+            fn drop(&mut self) {
+                // SAFETY: `pid` and `report_rd` belong exclusively to this guard.
+                unsafe {
+                    libc::close(self.report_rd);
+                    libc::kill(self.pid, libc::SIGKILL);
+                    libc::waitpid(self.pid, std::ptr::null_mut(), 0);
+                }
+            }
+        }
+
         let prefix = b"user\n{\"con_spec_version\":2}\n10 10 nope\r ".to_vec();
-        let ((pid, report_rd), wrote) = held_prefix("fork-reads", &prefix, |path| {
+        let (child, wrote) = held_prefix("fork-reads", &prefix, |path| {
             let file = std::fs::File::open(path).expect("open fifo");
             let read_fd = file.as_raw_fd();
             let mut report = [0i32; 2];
@@ -10082,14 +10147,13 @@ mod nonfile_phased {
             }
             unsafe { libc::close(report[1]) };
             drop(file);
-            (pid, report[0])
+            ForkedReader {
+                pid,
+                report_rd: report[0],
+            }
         });
-        let z = read_ne_u64(report_rd);
-        unsafe {
-            libc::close(report_rd);
-            libc::kill(pid, libc::SIGKILL);
-            libc::waitpid(pid, std::ptr::null_mut(), 0);
-        }
+        let z = read_ne_u64(child.report_rd);
+        drop(child);
         assert_eq!(z, Some(65536), "child z count");
         assert!(wrote.is_ok(), "a read tail must not look unread: {wrote:?}");
     }
@@ -10973,5 +11037,226 @@ mod plain_file_reopen {
         assert!(!reopen_plain_file(1, true));
         assert!(!reopen_plain_file(PLAIN_FILE_REOPEN_MAX, true));
         assert!(!reopen_plain_file(0, true));
+    }
+}
+
+/// One frame of a file that is not mapped, read from its start.
+#[cfg(all(test, not(miri)))]
+mod one_frame_of_a_long_file {
+    use super::*;
+
+    /// Texts of several frames, with and without blank lines between them.
+    fn texts() -> impl Iterator<Item = Vec<u8>> {
+        [
+            &include_bytes!("../resources/test/tiny_cuh2.con")[..],
+            include_bytes!("../resources/test/tiny_cuh2.convel"),
+            include_bytes!("../resources/test/tiny_cuh2_vel_forces.con"),
+            b"u\n{\"con_spec_version\":2,\"sections\":[\"velocities\"]}\n9 9 9\n90 90 90\n\n\n1\n1\n1.0\n\
+              H\nCoordinates of Component 1\n0 0 0 0 0\n\nH\nVelocities of Component 1\n1 2 3 0 0\n",
+            b"u\n{\"con_spec_version\":2}\n9 9 9\n90 90 90\n\n\n0\n\n\n",
+        ]
+        .into_iter()
+        .flat_map(|text| [text.repeat(4), [text, text, b"\n", text, text].concat()])
+    }
+
+    /// Wherever the head ends, its frame is the one of the whole text.
+    #[test]
+    fn no_line_after_the_head_changes_its_frame() {
+        let mut found = 0;
+        for text in texts() {
+            for at in (0..=text.len()).step_by(text.len() / 41 + 1) {
+                let mut text = text.clone();
+                if let Some(byte) = text.get_mut(at) {
+                    *byte = b'\n';
+                }
+                for index in 0..3 {
+                    let parse = |iter: &mut ConFrameIterator<'_>| nth_located(iter, index);
+                    let whole = parse(&mut ConFrameIterator::from_bytes(&text)).ok();
+                    for end in memchr::memchr_iter(b'\n', &text) {
+                        if let Some(frame) = frame_of_head(&text[..=end], parse) {
+                            assert!(whole.as_ref() == Some(&frame), "{index} {at} {end}");
+                            found += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found > 1000, "{found}");
+    }
+
+    /// The error of every cut, and of a bad byte anywhere, is the one of the
+    /// whole file. The first read is shorter than a header.
+    #[test]
+    fn a_frame_read_from_the_head_is_the_one_of_the_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frames.con");
+        let check = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            for index in [0, 1, 2, 5, usize::MAX] {
+                let whole = nth_located(&mut ConFrameIterator::from_bytes(bytes), index);
+                let head = read_nth_frame_located(&path, index);
+                let same = match (&head, &whole) {
+                    (Ok(head), Ok(whole)) => head == whole,
+                    (Err(head), Err(whole)) => format!("{head:?}") == format!("{whole:?}"),
+                    _ => false,
+                };
+                assert!(same, "{index} {}", bytes.escape_ascii());
+            }
+        };
+        for text in texts() {
+            for at in (0..text.len()).step_by(text.len() / 41 + 1) {
+                check(&text[..at]);
+                for byte in [b'x', b'\n', b' ', 0xff] {
+                    let mut bad = text.clone();
+                    bad[at] = byte;
+                    check(&bad);
+                }
+            }
+            check(&text);
+        }
+    }
+
+    /// The frames of `bytes` before the first error, and that error.
+    fn frames_and_error(bytes: &[u8]) -> (Vec<types::ConFrame>, Option<String>) {
+        let mut iter = ConFrameIterator::from_bytes(bytes);
+        let mut frames = Vec::new();
+        while let Some(frame) = iter.next() {
+            match frame {
+                Ok(frame) => frames.push(frame),
+                Err(err) => {
+                    let err = LoadError::Parse(iter.located(err));
+                    return (frames, Some(format!("{err:?}")));
+                }
+            }
+        }
+        (frames, None)
+    }
+
+    /// Frames, and the class, message, line and index of the first error, do
+    /// not depend on where a read ends.
+    #[test]
+    fn a_text_parsed_as_it_is_read_is_the_one_of_the_whole_file() {
+        use crate::fsclass::{FsClass, forced};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frames.con");
+        let check = |bytes: &[u8]| {
+            let whole = frames_and_error(bytes);
+            for size in [29, 200] {
+                let mut reader = crate::stream::ConFrameReader::with_read_size(bytes, size);
+                let mut read = (Vec::new(), None);
+                while let Some(frame) = reader.next() {
+                    match frame {
+                        Ok(frame) => read.0.push(frame),
+                        Err(err) => read.1 = Some(format!("{:?}", reader.located(err))),
+                    }
+                }
+                assert!(
+                    read == whole,
+                    "{size} {} {:?} {:?}",
+                    bytes.escape_ascii(),
+                    read.1,
+                    whole.1
+                );
+            }
+            std::fs::write(&path, bytes).unwrap();
+            for class in [FsClass::Local, FsClass::Network] {
+                let count = forced(class, None, || count_frames(&path));
+                match whole.1.as_ref() {
+                    Some(err) => assert_eq!(&format!("{:?}", count.unwrap_err()), err),
+                    None => assert_eq!(count.unwrap(), whole.0.len()),
+                }
+            }
+        };
+        let persistent = |id: usize| {
+            format!(
+                "u\n{{\"con_spec_version\":2,\"ids_persistent\":true}}\n9 9 9\n90 90 90\n\n\n\
+                 1\n1\n1.0\nH\nCoordinates of Component 1\n0 0 0 0 {id}\n"
+            )
+        };
+        let moved = [1, 1, 2, 1].map(persistent).concat().into_bytes();
+        let (_, err) = frames_and_error(&moved);
+        assert!(err.as_ref().unwrap().contains("frame_index: 2"), "{err:?}");
+        for text in texts().chain([moved]) {
+            for at in (0..text.len()).step_by(text.len() / 17 + 1) {
+                check(&text[..at]);
+                for byte in [b'x', b'\n', b' ', 0xff] {
+                    let mut bad = text.clone();
+                    bad[at] = byte;
+                    check(&bad);
+                }
+            }
+            check(&text);
+        }
+    }
+
+    /// The new file has other frames than the old one, so a walk that went on
+    /// in it would give neither count.
+    #[test]
+    fn a_count_starts_again_when_the_file_is_replaced() {
+        use crate::fsclass::{FsClass, faulty, forced, replaced};
+        use std::io::ErrorKind::{StaleNetworkFileHandle, TimedOut};
+        let frame = include_bytes!("../resources/test/tiny_cuh2.con");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frames.con");
+        let count = |reads, kind| {
+            std::fs::write(&path, frame.repeat((3 << 20) / frame.len())).unwrap();
+            let fault = replaced(&path, &frame.repeat(5), reads, kind);
+            forced(FsClass::Network, None, || {
+                faulty(fault, || count_frames(&path))
+            })
+        };
+        // The probe, its bytes again, and the first two windows.
+        for reads in 0..4 {
+            assert_eq!(count(reads, StaleNetworkFileHandle).unwrap(), 5);
+            let err = count(reads, TimedOut).unwrap_err();
+            assert!(matches!(err, LoadError::Io(err) if err.kind() == TimedOut));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_rest_of_the_file_is_not_read() {
+        use crate::fsclass::{FsClass, forced};
+        /// Bytes this thread has read.
+        fn read_so_far() -> u64 {
+            let io = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+            let count = io.lines().find_map(|line| line.strip_prefix("rchar: "));
+            count.unwrap().parse().unwrap()
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.con");
+        let frame = include_bytes!("../resources/test/tiny_cuh2.con");
+        std::fs::write(&path, frame.repeat((1 << 20) / frame.len())).unwrap();
+        let reads: [(&str, &dyn Fn() -> bool); _] = [
+            ("first", &|| read_first_frame(&path).is_ok()),
+            ("nth", &|| read_nth_frame(&path, 3).is_ok()),
+            ("first, located", &|| {
+                read_first_frame_located(&path).is_ok()
+            }),
+            ("nth, located", &|| read_nth_frame_located(&path, 3).is_ok()),
+        ];
+        for (label, read) in reads {
+            let before = read_so_far();
+            assert!(forced(FsClass::Network, None, read), "{label}");
+            assert!(read_so_far() - before < 1 << 16, "{label}");
+        }
+    }
+
+    #[test]
+    fn a_read_that_a_signal_interrupts_goes_on() {
+        struct Interrupted<'a>(&'a [u8], bool);
+        impl std::io::Read for Interrupted<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.1 = !self.1;
+                if self.1 {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                self.0.read(buf)
+            }
+        }
+        let text = include_bytes!("../resources/test/tiny_cuh2.con").repeat(3);
+        let mut reader = Interrupted(&text, false);
+        let frames = stream_reader(&mut reader, &[], text.len() as u64, 100, false).unwrap();
+        assert_eq!(frames.len(), 3);
     }
 }

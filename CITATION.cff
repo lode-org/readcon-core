@@ -14,7 +14,7 @@ url: "https://lode-org.github.io/readcon-core"
 # [[[cog exec(open("scripts/cog_inline.py").read()); emit(cog, "version: {v}")]]]
 version: 0.28.0
 # [[[end]]]
-date-released: "2026-12-25"
+date-released: "2026-12-29"
 identifiers:
   - type: doi
     value: 10.5281/zenodo.18753567

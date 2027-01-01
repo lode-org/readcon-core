@@ -505,8 +505,8 @@ The package version is the single line in ``VERSION`` at the repository root.
 That is the only hand-written copy.
 
 Bump with ``scripts/bump-version.sh X.Y.Z`` (or ``cog bump``).
-``scripts/stamp-version.sh`` only restamps cogapp copies. It does not write
-the towncrier heading or refresh the exported pins.
+``scripts/stamp-version.sh`` only restamps cogapp copies and the release date.
+It does not write the towncrier heading or refresh the exported pins.
 
 .. code:: shell
 
@@ -547,6 +547,14 @@ Authors MUST NOT hand-edit the generated release section of ``CHANGELOG.md``.
 Cocogitto still checks commit subjects and can render the git changelog;
 it is a separate program from cogapp, so version stamps call
 ``python -m cogapp``.
+
+The release date is the one in the ``## vX.Y.Z`` heading.
+``scripts/stamp-version.sh`` writes it into ``CITATION.cff``,
+``codemeta.json``, ``.zenodo.json`` and the two templates in
+``scripts/cog/``. When a release goes out on a later day than its bump,
+the date in that heading is the one part of the section to change by
+hand. Then run ``scripts/stamp-version.sh`` again.
+``scripts/check_version_sot.sh`` fails while one of the files differs.
 
 ``scripts/check_version_sot.sh`` greps every copy of the version string and
 compares it to ``VERSION``. CI runs ``python -m cogapp --check`` on the stamp

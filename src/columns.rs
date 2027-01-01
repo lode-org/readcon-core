@@ -250,9 +250,9 @@ fn positions_parallel_fast(
     }
     let mut jobs = Vec::with_capacity(out.n_frames);
     let mut dest_at = 0usize;
-    for frame in 0..out.n_frames {
+    for (frame, &count) in out.counts.iter().enumerate().take(out.n_frames) {
         jobs.push((frame, dest_at));
-        dest_at += out.counts[frame];
+        dest_at += count;
     }
     // One wide frame must start the row split on this thread. An outer
     // parallel iterator of a single job would run the split inside a

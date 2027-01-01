@@ -302,7 +302,7 @@ fn set_lattice_vectors_refuses_a_non_finite_matrix_and_keeps_the_header() {
 #[test]
 fn a_lattice_with_a_missing_vector_is_written_and_read_back() {
     let edge = (1.5_f64 * 1.5 + 7.0 * 7.0).sqrt();
-    let gamma = (1.5 / edge).acos().to_degrees();
+    let gamma = rgsafemath_core::acos_certified(1.5 / edge).to_degrees();
     for (rows, lengths, angles) in [
         (
             [[8.0, 0.0, 0.0], [1.5, 7.0, 0.0], [0.0; 3]],

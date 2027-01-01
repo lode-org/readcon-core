@@ -8,7 +8,7 @@ use std::path::Path;
 
 use readcon_core::chemfiles_import::ChemfilesImportError;
 use readcon_core::compression::{
-    Compression, FileContents, detect_compression, detect_compression_from_extension, gzip_writer,
+    Compression, detect_compression, detect_compression_from_extension, gzip_writer,
     read_file_contents,
 };
 use readcon_core::convert::{
@@ -113,7 +113,7 @@ fn compression_detect_extension_and_mmap_and_writers() {
     let c = read_file_contents(&empty).unwrap();
     assert_eq!(c.as_str().unwrap(), "");
 
-    // large uncompressed file → mmap path (>= 64 KiB)
+    // large uncompressed file (>= 64 KiB), mapped where the filesystem allows it
     let big = dir.path().join("big.con");
     {
         let mut f = std::fs::File::create(&big).unwrap();
@@ -124,14 +124,8 @@ fn compression_detect_extension_and_mmap_and_writers() {
             f.write_all(chunk).unwrap();
         }
     }
-    let mapped = read_file_contents(&big).unwrap();
-    match mapped {
-        FileContents::Mapped(m) => {
-            assert!(m.len() >= 64 * 1024);
-            let _ = std::str::from_utf8(&m).unwrap();
-        }
-        FileContents::Owned(_) => panic!("expected mmap for large file"),
-    }
+    let contents = read_file_contents(&big).unwrap();
+    assert!(contents.as_str().unwrap().len() >= 64 * 1024);
 
     let gz_path = dir.path().join("out.con.gz");
     {

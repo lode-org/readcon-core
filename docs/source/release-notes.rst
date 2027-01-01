@@ -185,13 +185,36 @@ reads back as the same binary64 value.
 Publishing a path
 -----------------
 
-A path write stores the new bytes before it publishes them. On Linux the
-store is an unnamed file. ``linkat`` and ``rename`` run in a helper that
+A path write of plain CON text stores the new bytes before it publishes
+them. On Linux the
+store is an unnamed file. ``linkat`` gives a new file its name. To replace a
+file, ``linkat`` and ``rename`` run in a helper that
 outlives the writer, so a kill does not leave a partial destination or a
-scratch name. Where that unnamed file is unavailable, a
-``.readcon-write-*.tmp`` is removed if the write fails. The published path
+scratch name. On a remote filesystem, and where that unnamed file is
+unavailable, a ``.readcon-write-*.tmp`` is renamed, and removed if the write
+fails.
+The name has a random part and is created with ``O_EXCL``, so two nodes
+with the same pid do not share a scratch.
+The published path
 is either the previous complete file or the finished new one. CON-bin uses
 the same publish. The new inode is a second copy until the rename.
+A new file takes its mode from the umask, and a replaced file keeps its
+group and its read, write, and execute bits.
+
+Gzip, zstd, and extxyz files, a converted file, and ``ConFrame.write_con`` in
+Python use the same publish.
+They are still written in place where a rename would change more than the
+bytes or is not allowed: the path is a symbolic link, a pipe, or a device,
+its directory takes no new file, or, on Unix, the file has several hard links
+or another owner.
+Plain CON text and CON-bin replace a symbolic link instead.
+
+A writer that stays open between frames (``ConFrameWriter::from_path``, its
+gzip and zstd forms, and the C writer handle) also writes in place, because
+other programs can follow the file while it grows and no last call says that
+it is complete.
+A failed write in place leaves a partial file under the published name, and
+a writer that is dropped early leaves the frames written so far.
 
 Rewrite
 -------
@@ -336,7 +359,9 @@ The default store is a fresh file, not a spare reused in place. Rank 0
 renames that file onto the path only after every byte is stored. The
 default store is Parallel: one pwrite per rank at the precomputed
 offsets, including on ext2, ext3, ext4, XFS, and btrfs. Lustre, GPFS,
-BeeGFS, and PanFS use collective MPI-IO. ``READCON_RANKED_WRITE`` selects
+BeeGFS, and other parallel filesystems use collective MPI-IO. NFS, SMB, and
+other network filesystems gather onto rank 0, and so does a small file on
+any filesystem that other nodes share. ``READCON_RANKED_WRITE`` selects
 ``sequential``, ``parallel``, or ``mpiio``. Rank 0 reads it and broadcasts
 the choice. One gather of the frame offsets and block hashes then writes the ``.rcidx``
 sidecar. Until the rename the new bytes are a second copy, and the

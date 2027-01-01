@@ -14,13 +14,17 @@
 //!   `MPI_Scatterv`. Use it for gzip/zstd input or when the file is not
 //!   visible on every rank.
 //!
-//! [`ReadMode::Auto`] picks `Scatter` for compressed input and `Shared`
-//! otherwise. Every failure is collective: all ranks return an error.
+//! [`ReadMode::Auto`] picks `Scatter` for compressed input and for a small
+//! file on a filesystem that other nodes share, where one rank then does
+//! every metadata operation. It picks `Shared` otherwise. Every failure is
+//! collective: all ranks return an error.
 //!
 //! Frame ownership depends only on `(n_frames, n_ranks, rank)`, so the
 //! frames of ranks `0..P` concatenated in rank order equal the serial
 //! read for every `P`.
 
+use std::fs::File;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 
 use ::mpi::datatype::Partition;
@@ -29,6 +33,7 @@ use ::mpi::traits::*;
 use crate::compression::{self, Compression, FileContents};
 use crate::distrib::{Comm, block_range};
 use crate::frame_index::{self, FrameIndex};
+use crate::fsclass::{FsClass, is_stale};
 use crate::iterators::parse_frames_at_offsets;
 use crate::types::ConFrame;
 
@@ -98,6 +103,40 @@ pub(crate) fn agree(comm: &Comm, ok: bool) -> bool {
     all == 1
 }
 
+/// `r` when it is `Ok` on every rank. Otherwise every rank returns the
+/// error of the lowest rank that failed.
+pub(crate) fn collective<T, E: std::fmt::Display>(
+    comm: &Comm,
+    r: Result<T, E>,
+    what: &str,
+) -> Result<T, BoxErr> {
+    let mine = if r.is_ok() { comm.size() } else { comm.rank() } as u64;
+    let mut failed = 0u64;
+    comm.raw().all_reduce_into(
+        &mine,
+        &mut failed,
+        ::mpi::collective::SystemOperation::min(),
+    );
+    let text = match r {
+        Ok(value) if failed == comm.size() as u64 => return Ok(value),
+        Ok(_) => String::new(),
+        Err(err) => err.to_string(),
+    };
+    let text = comm.bcast_bytes(failed as usize, text.as_bytes());
+    let text = String::from_utf8_lossy(&text);
+    Err(format!("rank {failed}: {what}: {text}").into())
+}
+
+/// Largest per-rank share that is not worth a file handle on every rank.
+const SMALL_SHARE: u64 = 1024 * 1024;
+
+/// True when rank 0 alone should move a file of `total` bytes that sits on
+/// a filesystem shared between nodes: each rank's share is below
+/// [`SMALL_SHARE`], and the whole is below 64 of them.
+pub(crate) fn one_rank_moves(total: u64, ranks: usize) -> bool {
+    total < SMALL_SHARE * ranks.min(64) as u64
+}
+
 fn encode_u64s(v: &[u64]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
@@ -111,7 +150,7 @@ fn decode_u64s(b: &[u8]) -> Vec<u64> {
 }
 
 /// Broadcast `Ok(payload)` or an error message from rank 0.
-fn bcast_result(comm: &Comm, r: Result<Vec<u8>, String>) -> Result<Vec<u8>, BoxErr> {
+pub(crate) fn bcast_result(comm: &Comm, r: Result<Vec<u8>, String>) -> Result<Vec<u8>, BoxErr> {
     let msg = match &r {
         Ok(p) => [&[1u8][..], p].concat(),
         Err(e) => [&[0u8][..], e.as_bytes()].concat(),
@@ -131,7 +170,7 @@ fn newlines_before(bytes: &[u8], at: usize) -> u32 {
     bytes[..end].iter().filter(|&&b| b == b'\n').count() as u32
 }
 
-/// Newlines before byte `at` of `path`.
+/// Newlines before byte `at` of `file`.
 ///
 /// Shared-mode ranks hold only their own span, so the file line of that
 /// span is the newline count of the prefix. Every rank takes the same
@@ -140,41 +179,24 @@ fn newlines_before(bytes: &[u8], at: usize) -> u32 {
 /// The count reads at most [`PREFIX_COUNT_CHUNK`] bytes at a time. A
 /// `Vec` of length `at` would sit beside the span the rank already
 /// parsed, and the last rank's prefix is almost the whole file.
-fn line_offset_before(comm: &Comm, path: &Path, at: usize) -> Result<u32, BoxErr> {
+fn line_offset_before(comm: &Comm, file: &File, at: usize) -> Result<u32, BoxErr> {
     #[cfg(test)]
     note_prefix_call();
-    let counted = count_newlines_before(path, at);
-    let ok = agree(comm, counted.is_ok());
-    match (counted, ok) {
-        (Ok(n), true) => Ok(n),
-        (Err(e), _) => Err(format!("rank {}: {e}", comm.rank()).into()),
-        (Ok(_), false) => Err("file open failed on another rank".into()),
-    }
+    collective(comm, count_newlines_before(file, at), "read")
 }
 
-/// Newlines in `[0, at)` of `path`, without storing that prefix.
-fn count_newlines_before(path: &Path, at: usize) -> Result<u32, String> {
-    use std::io::{Read, Seek, SeekFrom};
-    if at == 0 {
-        return Ok(0);
-    }
-    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let len = file.metadata().map_err(|e| e.to_string())?.len() as usize;
-    if at > len {
-        return Err("byte range is outside the file".into());
-    }
-    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-    let mut left = at;
-    let mut count = 0u32;
-    let chunk = PREFIX_COUNT_CHUNK.min(at);
-    let mut buf = vec![0u8; chunk];
+/// Newlines in `[0, at)` of `file`, without storing that prefix.
+fn count_newlines_before(file: &File, at: usize) -> std::io::Result<u32> {
+    let mut buf = vec![0u8; PREFIX_COUNT_CHUNK.min(at)];
     #[cfg(test)]
     note_prefix_alloc(buf.len());
-    while left > 0 {
-        let n = chunk.min(left);
-        file.read_exact(&mut buf[..n]).map_err(|e| e.to_string())?;
+    let mut count = 0u32;
+    let mut done = 0;
+    while done < at {
+        let n = buf.len().min(at - done);
+        file.read_exact_at(&mut buf[..n], done as u64)?;
         count = count.saturating_add(newlines_before(&buf, n));
-        left -= n;
+        done += n;
     }
     Ok(count)
 }
@@ -277,46 +299,63 @@ pub fn read_block(
     mode: ReadMode,
     threads: Option<usize>,
 ) -> Result<RankFrames, BoxErr> {
-    // Rank 0 decides the mode so every rank takes the same branch.
+    // Rank 0 decides so that every rank takes the same branch.
     let decided = if comm.rank() == 0 {
-        let m = match mode {
-            ReadMode::Auto => match sniff(path) {
-                Ok(Compression::None) => Ok(ReadMode::Shared),
-                Ok(_) => Ok(ReadMode::Scatter),
-                Err(e) => Err(e.to_string()),
-            },
-            m => Ok(m),
-        };
-        m.map(|m| vec![m as u8])
+        match mode {
+            ReadMode::Auto => choose_mode(path, comm.size()).map_err(|e| e.to_string()),
+            mode => Ok((mode, false)),
+        }
+        .map(|(mode, small)| vec![mode as u8, u8::from(small)])
     } else {
         Ok(Vec::new())
     };
-    let mode = match bcast_result(comm, decided)?.first() {
-        Some(1) => ReadMode::Shared,
-        _ => ReadMode::Scatter,
-    };
-    match mode {
-        ReadMode::Shared => read_shared(comm, path, threads),
-        _ => read_scatter(comm, path, threads),
+    match bcast_result(comm, decided)?[..] {
+        [1, _] => read_shared(comm, path, threads),
+        [_, small] => read_scatter(comm, path, threads, small != 0),
+        _ => Err("rank 0 sent no read mode".into()),
     }
 }
 
-fn sniff(path: &Path) -> std::io::Result<Compression> {
-    use std::io::Read;
-    let mut m = [0u8; 4];
-    let n = std::fs::File::open(path)?.read(&mut m)?;
-    Ok(compression::detect_compression(&m[..n]))
+/// The mode [`ReadMode::Auto`] stands for, and whether rank 0 alone opens
+/// the file.
+fn choose_mode(path: &Path, ranks: usize) -> std::io::Result<(ReadMode, bool)> {
+    let (file, probe) = compression::open_probed(path)?;
+    let plain = compression::detect_compression(probe.bytes()) == Compression::None;
+    let shared = !FsClass::of_file(&file).maps();
+    Ok(auto_mode(plain, shared, file.metadata()?.len(), ranks))
+}
+
+fn auto_mode(plain: bool, shared_fs: bool, len: u64, ranks: usize) -> (ReadMode, bool) {
+    let small = shared_fs && one_rank_moves(len, ranks);
+    let mode = if plain && !small {
+        ReadMode::Shared
+    } else {
+        ReadMode::Scatter
+    };
+    (mode, small)
+}
+
+/// What rank 0 does with the `.rcidx` file beside the data.
+#[derive(Clone, Copy, PartialEq)]
+enum Sidecar {
+    Skip,
+    Read,
+    Refresh,
 }
 
 /// Rank 0: read the file and scan or load its index.
-fn root_index(path: &Path, write_sidecar: bool) -> Result<(FileContents, FrameIndex), String> {
+fn root_index(path: &Path, sidecar: Sidecar) -> Result<(FileContents, FrameIndex), String> {
     let fc = compression::read_file_contents(path).map_err(|e| e.to_string())?;
     let mapped = matches!(fc, FileContents::Mapped(_));
     let text = fc.as_str_sliced().map_err(|e| e.to_string())?;
     // A checked scan refuses to store an index that stops at a bad frame.
     // The read still has to parse that frame: its start is in the unchecked
     // scan, and the span parser reports the file line.
-    let idx = match frame_index::load_or_build(path, text, write_sidecar && mapped) {
+    let index = match sidecar {
+        Sidecar::Skip => FrameIndex::scan(text),
+        _ => frame_index::load_or_build(path, text, sidecar == Sidecar::Refresh && mapped),
+    };
+    let idx = match index {
         Ok(idx) => idx,
         Err(crate::error::ParseError::Io(msg)) => return Err(msg),
         Err(_) => {
@@ -364,21 +403,15 @@ fn block_bytes(idx: &FrameIndex, r: &std::ops::Range<usize>) -> (usize, usize, V
 }
 
 /// Read only `[lo, hi)` so a rank does not pull bytes another rank parses.
-fn read_span(path: &Path, lo: usize, hi: usize) -> Result<Vec<u8>, String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let len = file.metadata().map_err(|e| e.to_string())?.len() as usize;
-    if lo > hi || hi > len {
-        return Err("byte range is outside the file".into());
-    }
-    file.seek(SeekFrom::Start(lo as u64))
-        .map_err(|e| e.to_string())?;
+fn read_span(file: &File, lo: usize, hi: usize) -> std::io::Result<Vec<u8>> {
     let mut buf = vec![0u8; hi - lo];
     #[cfg(test)]
     if lo == 0 {
         note_prefix_alloc(buf.len());
     }
-    file.read_exact(&mut buf).map_err(|e| e.to_string())?;
+    #[cfg(test)]
+    crate::fsclass::read_fault()?;
+    file.read_exact_at(&mut buf, lo as u64)?;
     Ok(buf)
 }
 
@@ -423,141 +456,57 @@ fn take_prefix_calls() -> usize {
 /// Span and frame count when the first two frames share one length and
 /// that length tiles the file. Later frames are checked by the parse of
 /// each rank's own span, not by a walk of the whole file on rank 0.
-fn tiled_span(path: &Path) -> Option<(usize, usize)> {
-    let file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len() as usize;
-    if len < 2 {
-        return None;
+fn tiled_span(file: &File, len: usize) -> Option<(usize, usize)> {
+    if FsClass::of_file(file).maps() {
+        // SAFETY: the file is not truncated while the map is alive.
+        let map = unsafe { memmap2::Mmap::map(file).ok()? };
+        return tiled_by(file, len, &map, frame_len(&map)?);
     }
-    // SAFETY: the file is not truncated while this map is alive.
-    let map = unsafe { memmap2::Mmap::map(&file).ok()? };
-    let mut iter = crate::iterators::ConFrameIterator::from_bytes(&map);
-    if !matches!(iter.forward_fast(), Some(Ok(()))) {
-        return None;
+    tiled_span_unmapped(file, len)
+}
+
+/// [`tiled_span`] from the head and the tail of the file. The head grows
+/// until it holds two frames of the first frame's length.
+fn tiled_span_unmapped(file: &File, len: usize) -> Option<(usize, usize)> {
+    let mut head = Vec::new();
+    loop {
+        let at = head.len();
+        head.resize((2 * at).max(SMALL_SHARE as usize).min(len), 0);
+        file.read_exact_at(&mut head[at..], at as u64).ok()?;
+        let span = frame_len(&head);
+        if head.len() == len || span.is_some_and(|span| 2 * span <= head.len()) {
+            return tiled_by(file, len, &head, span?);
+        }
     }
-    let span = iter.byte_pos();
-    if span < 2 {
-        return None;
-    }
+}
+
+/// Byte length of the first frame of `text`.
+fn frame_len(text: &[u8]) -> Option<usize> {
+    let mut iter = crate::iterators::ConFrameIterator::from_bytes(text);
+    matches!(iter.forward_fast(), Some(Ok(())))
+        .then(|| iter.byte_pos())
+        .filter(|&span| span >= 2)
+}
+
+/// Check that the second frame of `head` is `span` bytes too, and that
+/// only whitespace follows the last whole span of the file.
+fn tiled_by(file: &File, len: usize, head: &[u8], span: usize) -> Option<(usize, usize)> {
     let n = len / span;
-    if n == 0 {
+    if n >= 2 && frame_len(&head[span..2 * span]) != Some(span) {
         return None;
     }
-    // A trailing newline is not another frame. Ranking the whole file
-    // for that byte made rank 0 index every read.
-    if !map[n * span..]
-        .iter()
-        .all(|byte| byte.is_ascii_whitespace())
-    {
-        return None;
-    }
-    if n >= 2 {
-        let mut next = crate::iterators::ConFrameIterator::from_bytes(&map[span..span * 2]);
-        if !matches!(next.forward_fast(), Some(Ok(()))) || next.byte_pos() != span {
-            return None;
-        }
-    }
-    Some((span, n))
-}
-
-/// True when `path` is `n` frames of `span` bytes plus optional whitespace.
-fn tiled_length_matches(path: &Path, span: usize, n: usize) -> bool {
-    if span < 2 || n == 0 {
-        return false;
-    }
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let Ok(meta) = file.metadata() else {
-        return false;
-    };
-    let len = meta.len() as usize;
-    let body = n.saturating_mul(span);
-    if len < body {
-        return false;
-    }
-    let tail = len - body;
-    if tail == 0 {
-        return true;
-    }
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = file;
-    if file.seek(SeekFrom::Start(body as u64)).is_err() {
-        return false;
-    }
-    let mut buf = vec![0u8; tail];
-    file.read_exact(&mut buf).is_ok() && buf.iter().all(|byte| byte.is_ascii_whitespace())
-}
-
-/// Equal-length frames: every rank, including rank 0, reads only its span.
-///
-/// `Ok(None)` means the file is not one frame length and the caller keeps
-/// the index path. Every rank takes the same branch.
-fn read_tiled(
-    comm: &Comm,
-    path: &Path,
-    threads: Option<usize>,
-) -> Result<Option<RankFrames>, BoxErr> {
-    // Only rank 0 maps the file to learn the frame length. The other
-    // ranks used to map it too, which made an 8-rank read of a long
-    // equal-frame file slower than four ranks.
-    let packed = if comm.rank() == 0 {
-        match tiled_span(path) {
-            Some((span, n)) => {
-                let mut bytes = Vec::with_capacity(16);
-                bytes.extend_from_slice(&(span as u64).to_le_bytes());
-                bytes.extend_from_slice(&(n as u64).to_le_bytes());
-                Ok(bytes)
-            }
-            None => Err("frames do not share one length".into()),
-        }
-    } else {
-        Ok(Vec::new())
-    };
-    let decided = match bcast_result(comm, packed) {
-        Ok(bytes) if bytes.len() == 16 => {
-            let span_bytes: Option<[u8; 8]> = bytes[0..8].try_into().ok();
-            let n_bytes: Option<[u8; 8]> = bytes[8..16].try_into().ok();
-            span_bytes.zip(n_bytes).map(|(s, n)| {
-                (
-                    u64::from_le_bytes(s) as usize,
-                    u64::from_le_bytes(n) as usize,
-                )
-            })
-        }
-        _ => None,
-    };
-    let Some((span, n)) = decided else {
-        return Ok(None);
-    };
-    let same = tiled_length_matches(path, span, n);
-    if !agree(comm, same) {
-        return Ok(None);
-    }
-    let r = comm.my_frames(n);
-    let lo = r.start.saturating_mul(span);
-    let hi = r.end.saturating_mul(span);
-    let opened = read_span(path, lo, hi);
-    let ok = agree(comm, opened.is_ok());
-    let bytes = match (opened, ok) {
-        (Ok(bytes), true) => bytes,
-        (Err(e), _) => return Err(format!("rank {}: {e}", comm.rank()).into()),
-        (Ok(_), false) => return Err("file open failed on another rank".into()),
-    };
-    let offs: Vec<usize> = (0..r.len()).map(|i| i * span).collect();
-    let frames = parse_ranked(comm, path, &bytes, &offs, r.start, threads, lo)?;
-    Ok(Some(RankFrames {
-        first: r.start,
-        n_total: n,
-        frames,
-    }))
+    // A trailing newline is not another frame.
+    let tail = read_span(file, n * span, len).ok()?;
+    tail.iter()
+        .all(u8::is_ascii_whitespace)
+        .then_some((span, n))
 }
 
 /// Parse the span. The prefix newline count runs only when a frame fails,
 /// because a successful read does not report a file line.
 fn parse_ranked(
     comm: &Comm,
-    path: &Path,
+    file: &File,
     bytes: &[u8],
     offs: &[usize],
     first: usize,
@@ -568,133 +517,147 @@ fn parse_ranked(
     if attempt.is_ok() {
         return attempt;
     }
-    let line_offset = line_offset_before(comm, path, lo)?;
+    let line_offset = line_offset_before(comm, file, lo)?;
     parse_local(comm, bytes, offs, line_offset, first, threads)
 }
 
-fn read_shared(comm: &Comm, path: &Path, threads: Option<usize>) -> Result<RankFrames, BoxErr> {
-    if let Some(done) = read_tiled(comm, path, threads)? {
-        return Ok(done);
-    }
-    // Unequal frames: rank 0 builds the index, then every rank, including
-    // rank 0, reads only its own byte range. The full buffer is not kept
-    // for the parse.
-    let packed = if comm.rank() == 0 {
-        match root_index(path, true) {
-            Ok((_fc, idx)) => Ok(pack_index(&idx)),
-            Err(e) => Err(e),
+/// Rank 0: `[len, span, n, ino]` for `n` frames of `span` bytes,
+/// `[len, 0, offsets.., ino]` for any other file, and nothing when `path` no
+/// longer names `file`.
+fn shared_layout(path: &Path, file: &File, len: u64) -> Result<Vec<u64>, String> {
+    let size = usize::try_from(len).map_err(|_| "the file is too large for this system")?;
+    let mut layout = match tiled_span(file, size) {
+        Some((span, n)) => vec![len, span as u64, n as u64],
+        None => {
+            // The index is of the file that `path` names now.
+            let (_text, idx) = root_index(path, Sidecar::Refresh)?;
+            [&[idx.data_len, 0], &idx.offsets[..]].concat()
         }
+    };
+    let id = |meta: std::fs::Metadata| (meta.dev(), meta.ino());
+    match (file.metadata().map(id), std::fs::metadata(path).map(id)) {
+        (Ok(opened), Ok(named)) if opened == named => layout.push(opened.1),
+        _ => layout.clear(),
+    }
+    Ok(layout)
+}
+
+/// Every rank opens the file and reads its range again when the file was
+/// replaced under one of them, so that no rank keeps a range of the old file.
+///
+/// A client can name the old file for longer than that, and the clients of
+/// some filesystems number the files each in its own way. Rank 0 then reads
+/// for all ranks.
+fn read_shared(comm: &Comm, path: &Path, threads: Option<usize>) -> Result<RankFrames, BoxErr> {
+    let stale = |err: &BoxErr| err.downcast_ref().is_some_and(is_stale);
+    let mut seen = None;
+    let once = || read_shared_once(comm, path, threads, &mut seen);
+    match crate::fsclass::retry_stale(stale, once) {
+        Err(err) if stale(&err) => read_scatter(comm, path, threads, false),
+        read => read,
+    }
+}
+
+/// Whether the inode numbers of `file` here and on rank 0 are those of one
+/// file. `seen` keeps the numbers of the last attempt.
+///
+/// On a disk of this node the next open finds the new file, so numbers that
+/// differ twice in the same way are of two copies, one on each node.
+fn same_file(file: &File, numbers: (u64, u64), seen: &mut Option<(u64, u64)>) -> bool {
+    numbers.0 == numbers.1
+        || seen.replace(numbers) == Some(numbers) && FsClass::of_file(file).maps()
+}
+
+/// Every rank, including rank 0, opens the file once and reads only its
+/// own byte range. ESTALE is an error of all ranks or of none.
+fn read_shared_once(
+    comm: &Comm,
+    path: &Path,
+    threads: Option<usize>,
+    seen: &mut Option<(u64, u64)>,
+) -> Result<RankFrames, BoxErr> {
+    let replaced = || std::io::Error::from(std::io::ErrorKind::StaleNetworkFileHandle);
+    let opened = File::open(path).and_then(|file| file.metadata().map(|meta| (file, meta)));
+    let layout = match &opened {
+        _ if comm.rank() != 0 => Ok(Vec::new()),
+        Ok((file, meta)) => shared_layout(path, file, meta.len()).map(|words| encode_u64s(&words)),
+        Err(e) if is_stale(e) => Ok(Vec::new()),
+        Err(e) => Err(e.to_string()),
+    };
+    let mut words = decode_u64s(&bcast_result(comm, layout)?);
+    let Some(root_ino) = words.pop() else {
+        return Err(replaced().into());
+    };
+    let (data_len, span) = (words[0], words[1] as usize);
+    let n_total = if span > 0 {
+        words[2] as usize
     } else {
-        Ok(Vec::new())
+        words.len() - 2
     };
-    let idx = unpack_index(&bcast_result(comm, packed)?);
-    let r = comm.my_frames(idx.len());
-    let (lo, hi, offs) = block_bytes(&idx, &r);
-    let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let opened = if len == idx.data_len {
-        read_span(path, lo, hi)
+    let r = comm.my_frames(n_total);
+    let (lo, hi, offs) = if span > 0 {
+        let offs = (0..r.len()).map(|i| i * span).collect();
+        (r.start * span, r.end * span, offs)
     } else {
-        Err("file differs from rank 0's copy; use ReadMode::Scatter".to_string())
+        let offsets = words.split_off(2);
+        block_bytes(&FrameIndex { offsets, data_len }, &r)
     };
-    let ok = agree(comm, opened.is_ok());
-    let bytes = match (opened, ok) {
-        (Ok(bytes), true) => bytes,
-        (Err(e), _) => return Err(format!("rank {}: {e}", comm.rank()).into()),
-        (Ok(_), false) => return Err("file open failed on another rank".into()),
+    let held = opened.and_then(|(file, meta)| {
+        if !same_file(&file, (meta.ino(), root_ino), seen) {
+            return Err(replaced());
+        }
+        if meta.len() != data_len {
+            let text = "file differs from rank 0's copy; use ReadMode::Scatter";
+            return Err(std::io::Error::other(text));
+        }
+        let bytes = read_span(&file, lo, hi)?;
+        Ok((file, bytes))
+    });
+    let fresh = !held.as_ref().is_err_and(is_stale);
+    let (file, bytes) = match collective(comm, held, "read") {
+        Err(_) if !agree(comm, fresh) => return Err(replaced().into()),
+        read => read?,
     };
-    let frames = parse_ranked(comm, path, &bytes, &offs, r.start, threads, lo)?;
+    let frames = parse_ranked(comm, &file, &bytes, &offs, r.start, threads, lo)?;
     Ok(RankFrames {
         first: r.start,
-        n_total: idx.len(),
+        n_total,
         frames,
     })
 }
 
-fn flock_wait(fd: std::os::fd::RawFd, op: i32) -> bool {
-    loop {
-        if unsafe { libc::flock(fd, op) } == 0 {
-            return true;
-        }
-        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            return false;
-        }
-    }
-}
-
-/// True when a non-blocking shared lock fails because another holder has
-/// the exclusive lock. A successful lock means `flock` did not see that
-/// holder, so the caller releases it and reports the lock as not coherent.
-fn flock_sees_exclusive(fd: std::os::fd::RawFd) -> bool {
-    loop {
-        if unsafe { libc::flock(fd, libc::LOCK_SH | libc::LOCK_NB) } == 0 {
-            let _ = unsafe { libc::flock(fd, libc::LOCK_UN) };
-            return false;
-        }
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::Interrupted {
-            continue;
-        }
-        return err.kind() == std::io::ErrorKind::WouldBlock;
-    }
-}
-
-/// Block in the kernel until rank 0 has finished the file scan.
+/// Run `scan` on rank 0 while the other ranks sleep.
 ///
-/// The other ranks sleep on a shared file lock while rank 0 holds the
-/// exclusive lock. That lock has to be coherent across the ranks. Where
-/// it is not, rank 0 still scans and every rank then uses the blocking
-/// broadcast.
-fn wait_until_root_scanned(comm: &Comm, path: &Path, scan: impl FnOnce()) {
-    let visible = std::fs::File::open(path).is_ok();
-    if !agree(comm, visible) {
-        if comm.rank() == 0 {
-            scan();
-        }
-        return;
-    }
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(_) => {
-            if comm.rank() == 0 {
-                scan();
-            }
-            return;
-        }
-    };
-    let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
-    let root_holds = if comm.rank() == 0 {
-        flock_wait(fd, libc::LOCK_EX)
-    } else {
-        false
-    };
-    comm.raw().barrier();
-    let sees = if comm.rank() == 0 {
-        root_holds
-    } else {
-        flock_sees_exclusive(fd)
-    };
-    if !agree(comm, sees) {
-        if comm.rank() == 0 {
-            let _ = unsafe { libc::flock(fd, libc::LOCK_UN) };
-            scan();
-        }
-        return;
-    }
+/// A blocking broadcast spins on every other rank, and on a full node that
+/// takes the cores the scan needs.
+/// A file lock would not do: a 9p client asks for a held lock again only
+/// after 30 s, NFS can wait as long, and another program can hold the lock.
+fn wait_until_root_scanned(comm: &Comm, scan: impl FnOnce()) {
     if comm.rank() == 0 {
         scan();
-        let _ = unsafe { libc::flock(fd, libc::LOCK_UN) };
-    } else {
-        flock_wait(fd, libc::LOCK_SH);
-        let _ = unsafe { libc::flock(fd, libc::LOCK_UN) };
+    }
+    let start = std::time::Instant::now();
+    let mut scanned = comm.raw().immediate_barrier();
+    while let Err(pending) = scanned.test() {
+        scanned = pending;
+        std::thread::sleep((start.elapsed() / 8).min(std::time::Duration::from_millis(1)));
     }
 }
 
-fn read_scatter(comm: &Comm, path: &Path, threads: Option<usize>) -> Result<RankFrames, BoxErr> {
+/// In a `small` file rank 0 finds the frames sooner than it could open the
+/// sidecar. The other ranks sleep during a longer scan.
+fn read_scatter(
+    comm: &Comm,
+    path: &Path,
+    threads: Option<usize>,
+    small: bool,
+) -> Result<RankFrames, BoxErr> {
+    let sidecar = if small { Sidecar::Skip } else { Sidecar::Read };
     let p = comm.size();
     let mut root_data = None;
     let mut packed_slot = None;
-    wait_until_root_scanned(comm, path, || {
-        packed_slot = Some(root_index(path, false).and_then(|(fc, idx)| {
+    let mut scan = || {
+        packed_slot = Some(root_index(path, sidecar).and_then(|(fc, idx)| {
             // Scatterv counts are C ints.
             let too_big = (0..p).any(|k| {
                 let (lo, hi, _) = block_bytes(&idx, &block_range(idx.len(), p, k));
@@ -707,7 +670,12 @@ fn read_scatter(comm: &Comm, path: &Path, threads: Option<usize>) -> Result<Rank
             root_data = Some((fc, idx));
             Ok(b)
         }));
-    });
+    };
+    if !small {
+        wait_until_root_scanned(comm, scan);
+    } else if comm.rank() == 0 {
+        scan();
+    }
     let packed = packed_slot.unwrap_or(Ok(Vec::new()));
     let idx = unpack_index(&bcast_result(comm, packed)?);
     let r = comm.my_frames(idx.len());
@@ -868,7 +836,7 @@ mod tests {
             ));
             std::fs::write(&path, vec![b'\n'; at]).unwrap();
             let _ = take_prefix_allocs();
-            let n = line_offset_before(comm, &path, at).unwrap();
+            let n = line_offset_before(comm, &File::open(&path).unwrap(), at).unwrap();
             let sizes = take_prefix_allocs();
             let _ = std::fs::remove_file(&path);
             assert_eq!(n, at as u32);
@@ -878,6 +846,93 @@ mod tests {
                 "shared-mode prefix count allocated a Vec of size lo={at}: {sizes:?}"
             );
         });
+    }
+
+    /// Every rank ends with the frames of the new file, also when only the
+    /// last rank saw the old one go.
+    #[test]
+    fn all_ranks_read_again_when_the_file_is_replaced() {
+        use crate::fsclass::{faulty, replaced};
+        use std::io::ErrorKind::{StaleNetworkFileHandle, TimedOut};
+        let scratch = tempfile::tempdir().unwrap();
+        let frame = |x: u32, pad: usize| {
+            format!(
+                "grid{}\n{{\"con_spec_version\":2}}\n1 1 1\n90 90 90\n0 0\n0 0\n1\n1\n1.0\nH\nCoordinates of Component 1\n{x} 0 0 0 0\n",
+                "x".repeat(pad)
+            )
+        };
+        let text = |x: u32, uneven: usize| (0..8).map(|i| frame(x, i % 2 * uneven)).collect();
+        with_comm(|comm| {
+            let own = scratch.path().join("frames.con");
+            let path = comm.bcast_bytes(0, own.as_os_str().as_encoded_bytes());
+            let path = PathBuf::from(String::from_utf8(path).unwrap());
+            // Equal frames are found without an index, others with one.
+            for uneven in [0, 1] {
+                let (old, new): (String, String) = (text(1, uneven), text(2, uneven));
+                let run = |kind| {
+                    if comm.rank() == 0 {
+                        std::fs::write(&path, &old).unwrap();
+                    }
+                    comm.raw().barrier();
+                    // Rank 0 reads once more, for the layout.
+                    let reads = match comm.rank() {
+                        rank if rank + 1 < comm.size() => usize::MAX / 2,
+                        rank => usize::from(rank == 0),
+                    };
+                    let fault = replaced(&path, new.as_bytes(), reads, kind);
+                    faulty(fault, || read_block(comm, &path, ReadMode::Shared, None))
+                };
+                let read = run(StaleNetworkFileHandle).unwrap();
+                assert_eq!(read.n_total, 8);
+                assert_eq!(read.frames.len(), comm.my_frames(8).len());
+                for frame in &read.frames {
+                    assert_eq!(frame.xyz_at(0)[0], 2.0);
+                }
+                let err = run(TimedOut).err().unwrap().to_string();
+                assert!(err.contains("timed out"), "{err}");
+            }
+        });
+    }
+
+    /// Rank 0 has the new file, and the clients of the other ranks still name
+    /// the old one, of the same length.
+    #[test]
+    fn no_rank_keeps_the_file_that_rank_0_does_not_have() {
+        use crate::fsclass::{FsClass, forced};
+        let scratch = tempfile::tempdir().unwrap();
+        let frame = "grid\n{\"con_spec_version\":2}\n1 1 1\n90 90 90\n0 0\n0 0\n1\n1\n1.0\nH\nCoordinates of Component 1\n";
+        with_comm(|comm| {
+            let path = scratch.path().join("frames.con");
+            let text = format!("{frame}{} 0 0 0 0\n", comm.rank().min(1));
+            std::fs::write(&path, text.repeat(8)).unwrap();
+            let read = |class| {
+                let read = || read_block(comm, &path, ReadMode::Shared, None);
+                let read = forced(class, None, read).unwrap();
+                assert_eq!(
+                    (read.n_total, read.frames.len()),
+                    (8, comm.my_frames(8).len())
+                );
+                read.frames[0].xyz_at(0)[0]
+            };
+            assert_eq!(read(FsClass::Network), 0.0);
+            // On local disks they are copies that the user placed there.
+            assert_eq!(read(FsClass::Local), comm.rank().min(1) as f64);
+        });
+    }
+
+    #[test]
+    fn a_file_with_another_number_is_another_file() {
+        use crate::fsclass::{FsClass, forced};
+        let file = File::open("Cargo.toml").unwrap();
+        let mut seen = None;
+        let mut same =
+            |class, mine, root| forced(class, None, || same_file(&file, (mine, root), &mut seen));
+        assert!(same(FsClass::Network, 7, 7));
+        assert!(!same(FsClass::Network, 7, 8));
+        assert!(!same(FsClass::Network, 7, 8));
+        assert!(!same(FsClass::Local, 6, 8));
+        assert!(!same(FsClass::Local, 7, 8));
+        assert!(same(FsClass::Local, 7, 8));
     }
 
     /// MPI can be initialized once per process. Later tests reuse that
@@ -929,6 +984,111 @@ mod tests {
                 "a successful read counted newlines before the span"
             );
         });
+    }
+
+    /// How often `body` opens `path`, one handle at a time.
+    fn opens_during(path: &Path, body: impl FnOnce()) -> usize {
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(fd >= 0);
+        let mut events = unsafe { File::from_raw_fd(fd) };
+        // Equal neighbours merge into one event. A close keeps opens apart.
+        let mask = libc::IN_OPEN | libc::IN_CLOSE;
+        assert!(unsafe { libc::inotify_add_watch(fd, name.as_ptr(), mask) } >= 0);
+        body();
+        // An event on a watched file is four words, the second is the mask.
+        let mut buf = [0u8; 16 * 64];
+        let n = events.read(&mut buf).unwrap_or(0);
+        buf[..n]
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .filter(|event| event[4..8] == libc::IN_OPEN.to_ne_bytes())
+            .count()
+    }
+
+    #[test]
+    fn a_shared_read_opens_the_file_once() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("equal.con");
+        let text = two_frames().replace("{not-json", "{\"con_spec_version\":2}");
+        std::fs::write(&path, text).unwrap();
+        with_comm(|comm| {
+            let opens = opens_during(&path, || {
+                let got = read_block(comm, &path, ReadMode::Shared, Some(1)).expect("read");
+                assert_eq!(got.n_total, 2);
+            });
+            assert_eq!(opens, 1, "shared read");
+        });
+    }
+
+    #[test]
+    fn a_small_remote_read_does_not_open_the_sidecar() {
+        use crate::fsclass::{FsClass, forced};
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("small.con");
+        let text = two_frames().replace("{not-json", "{\"con_spec_version\":2}");
+        std::fs::write(&path, text).unwrap();
+        let sidecar = crate::frame_index::sidecar_path(&path);
+        std::fs::write(&sidecar, b"stale").unwrap();
+        with_comm(|comm| {
+            let opens = |class, mode| {
+                opens_during(&sidecar, || {
+                    let read = || read_block(comm, &path, mode, Some(1));
+                    assert_eq!(forced(class, None, read).expect("read").n_total, 2);
+                })
+            };
+            assert_eq!(opens(FsClass::Network, ReadMode::Auto), 0);
+            assert_eq!(opens(FsClass::Local, ReadMode::Scatter), 1);
+        });
+    }
+
+    /// Another program can hold a lock on the file for as long as it likes.
+    #[test]
+    fn a_scatter_read_does_not_wait_for_a_file_lock() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("locked.con");
+        let text = two_frames().replace("{not-json", "{\"con_spec_version\":2}");
+        std::fs::write(&path, text).unwrap();
+        let locked = File::open(&path).unwrap();
+        locked.lock().unwrap();
+        let (done, wait) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let in_time = wait.recv_timeout(std::time::Duration::from_secs(10));
+            drop(locked);
+            in_time.is_ok()
+        });
+        with_comm(|comm| {
+            let got = read_block(comm, &path, ReadMode::Scatter, Some(1)).expect("read");
+            assert_eq!(got.n_total, 2);
+        });
+        let _ = done.send(());
+        assert!(holder.join().unwrap(), "the read waited for the lock");
+    }
+
+    #[test]
+    fn auto_sends_a_small_shared_file_through_one_rank() {
+        const MIB: u64 = 1 << 20;
+        use ReadMode::{Scatter, Shared};
+        for (plain, shared_fs, len, ranks, expect) in [
+            (true, true, 8 * MIB - 1, 8, (Scatter, true)),
+            (true, true, 8 * MIB, 8, (Shared, false)),
+            (true, true, 64 * MIB - 1, 4096, (Scatter, true)),
+            (true, true, 64 * MIB, 4096, (Shared, false)),
+            (true, false, 1, 8, (Shared, false)),
+            (false, true, 1, 8, (Scatter, true)),
+            (false, true, 8 * MIB, 8, (Scatter, false)),
+            (false, false, 1, 8, (Scatter, false)),
+        ] {
+            assert_eq!(
+                auto_mode(plain, shared_fs, len, ranks),
+                expect,
+                "plain {plain}, shared {shared_fs}, {len} bytes, {ranks} ranks"
+            );
+        }
     }
 
     /// Collective read of the same file. The owning rank reports line 14.
@@ -1173,6 +1333,22 @@ mod atom_range_tests {
     use super::{frame_coord_span, parse_coord_lines, rank_line_range, slab_atoms};
 
     #[test]
+    fn the_layout_of_a_replaced_file_is_empty() {
+        use std::os::unix::fs::MetadataExt;
+        let scratch = tempfile::tempdir().unwrap();
+        let (path, next) = (scratch.path().join("a.con"), scratch.path().join("b.con"));
+        let frame = "grid\n{\"con_spec_version\":2}\n1 1 1\n90 90 90\n0 0\n0 0\n1\n1\n1.0\nH\nCoordinates of Component 1\n0 0 0 0 0\n";
+        std::fs::write(&path, frame.repeat(3)).unwrap();
+        std::fs::write(&next, frame.repeat(3)).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let meta = file.metadata().unwrap();
+        let layout = || super::shared_layout(&path, &file, meta.len()).unwrap();
+        assert_eq!(layout(), [meta.len(), frame.len() as u64, 3, meta.ino()]);
+        std::fs::rename(&next, &path).unwrap();
+        assert!(layout().is_empty());
+    }
+
+    #[test]
     fn one_frame_splits_across_ranks_without_dropping_a_line() {
         let mut text = String::from(
             "grid\n{\"con_spec_version\":2}\n1 1 1\n90 90 90\n0 0\n0 0\n1\n5\n1.0\nH\nCoordinates of Component 1\n",
@@ -1227,11 +1403,49 @@ mod atom_range_tests {
             .path()
             .join(format!("readcon-tail-{}.con", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
-        let tiled = super::tiled_span(&path);
+        let file = std::fs::File::open(&path).unwrap();
+        let tiled = super::tiled_span(&file, file.metadata().unwrap().len() as usize);
         let _ = std::fs::remove_file(&path);
         let (span, n) = tiled.expect("a trailing newline is not another frame");
         assert_eq!(n, 3);
         assert_eq!(span, frame.len());
+    }
+
+    /// Bytes this thread has passed through `read` calls.
+    fn bytes_read() -> usize {
+        let io = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+        let count = io.lines().find_map(|line| line.strip_prefix("rchar: "));
+        count.unwrap().parse().unwrap()
+    }
+
+    #[test]
+    fn an_unmapped_tiled_span_reads_the_head_and_the_tail() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("long.con");
+        let frame = |atoms: usize| {
+            format!(
+                "grid\n{{\"con_spec_version\":2}}\n1 1 1\n90 90 90\n0 0\n0 0\n1\n{atoms}\n1.0\nH\nCoordinates of Component 1\n{}",
+                "0 0 0 0 0\n".repeat(atoms)
+            )
+        };
+        let (small, wide) = (frame(1), frame(150_000));
+        let count = (8 << 20) / small.len();
+        for (text, limit) in [
+            (small.repeat(count) + "\n", 3 << 20),
+            (small.repeat(count) + "x", 3 << 20),
+            (small.clone() + &frame(2).repeat(count), 3 << 20),
+            (wide.repeat(6), 5 << 20),
+            (wide.clone(), 3 << 20),
+            (small.clone(), 3 << 20),
+        ] {
+            std::fs::write(&path, &text).unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            let before = bytes_read();
+            let got = super::tiled_span_unmapped(&file, text.len());
+            let read = bytes_read() - before;
+            assert_eq!(got, super::tiled_span(&file, text.len()));
+            assert!(read < limit, "read {read} of {} bytes", text.len());
+        }
     }
 
     /// Rank writes keep the parsed coordinates on the atoms.

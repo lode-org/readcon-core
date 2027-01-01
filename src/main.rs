@@ -139,7 +139,8 @@ fn main() {
         println!("\n-> Writing all frames to '{output_fname_str}'...");
         match ConFrameWriter::from_path(output_fname_str) {
             Ok(mut writer) => {
-                if let Err(e) = writer.extend(all_frames.iter()) {
+                let written = writer.extend(all_frames.iter());
+                if let Err(e) = written.and_then(|()| Ok(writer.flush()?)) {
                     eprintln!("Error writing to output file: {e}");
                     process::exit(1);
                 } else {

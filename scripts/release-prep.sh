@@ -73,6 +73,7 @@ git add VERSION Cargo.toml Cargo.lock fuzz/Cargo.lock tests/minimage-link/Cargo.
   include/readcon-core.h include/readcon-core-version.h include/readcon-core.hpp \
   cmake/ fortran/ReadCon/fpm.toml fortran/ReadCon/src/readcon.f90 fortran/README.md \
   julia/ReadCon/Project.toml julia/ReadCon/README.md CITATION.cff codemeta.json .zenodo.json \
+  scripts/cog/codemeta.json.in scripts/cog/zenodo.json.in \
   packaging/wrapdb/readcon-core.wrap \
   packaging/wrapdb/source-date-epoch towncrier.toml readcon_meta.py docs/source docs/orgmode
 # towncrier removes changelog.d with its last fragment, and git add stops

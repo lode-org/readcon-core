@@ -22,7 +22,7 @@
 //! | 8 n   | frame start offsets                    |
 //! | 8     | FNV-1a 64 of every preceding byte      |
 
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::error::ParseError;
@@ -549,14 +549,7 @@ impl Fingerprint {
 
 /// Call `f` on the bytes now at `path`.
 fn with_mapped<T>(path: &Path, f: impl FnOnce(&[u8]) -> T) -> io::Result<T> {
-    let file = std::fs::File::open(path)?;
-    if file.metadata()?.len() == 0 {
-        return Ok(f(&[]));
-    }
-    // SAFETY: as for every mapped reader in this crate, the file must not
-    // be truncated or rewritten while the map is alive.
-    let map = unsafe { memmap2::Mmap::map(&file)? };
-    Ok(f(&map))
+    Ok(f(crate::compression::read_raw(path, true)?.0.as_slice()))
 }
 
 fn fingerprint(path: &Path) -> io::Result<Fingerprint> {
@@ -629,7 +622,7 @@ fn decode(bytes: &[u8], text: &str) -> Option<FrameIndex> {
 
 /// Read the sidecar for `path` if it exists and matches the data file.
 pub fn read_sidecar(path: &Path) -> io::Result<Option<FrameIndex>> {
-    let bytes = match std::fs::read(sidecar_path(path)) {
+    let bytes = match crate::fsclass::read_file(&sidecar_path(path)) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -640,16 +633,7 @@ pub fn read_sidecar(path: &Path) -> io::Result<Option<FrameIndex>> {
 }
 
 fn write_encoded(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let dst = sidecar_path(path);
-    let mut tmp = dst.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, &dst)
+    crate::writer::publish_bytes(&sidecar_path(path), bytes)
 }
 
 /// Write the sidecar for `path` atomically (temp file plus rename).
@@ -691,7 +675,7 @@ pub(crate) fn write_sidecar_known(path: &Path, idx: &FrameIndex, content: u64) -
 /// not read again, and the hash for a write is taken from `text`.
 /// Write errors are ignored, so read-only directories still work.
 pub fn load_or_build(path: &Path, text: &str, write_back: bool) -> Result<FrameIndex, ParseError> {
-    match std::fs::read(sidecar_path(path)) {
+    match crate::fsclass::read_file(&sidecar_path(path)) {
         Ok(bytes) => {
             if let Some(idx) = decode(&bytes, text) {
                 return Ok(idx);
@@ -1302,6 +1286,21 @@ mod tests {
             checked += 1;
         }
         assert!(checked >= 10, "{checked} fixtures");
+    }
+
+    #[test]
+    fn a_failed_sidecar_write_leaves_no_scratch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("two.con");
+        let text = fixture(2);
+        std::fs::write(&path, &text).unwrap();
+        let idx = FrameIndex::scan(&text).unwrap();
+        std::fs::create_dir(sidecar_path(&path)).unwrap();
+        write_sidecar(&path, &idx).unwrap_err();
+        assert_eq!(crate::fsclass::count_names(dir.path()), 2);
+        std::fs::remove_dir(sidecar_path(&path)).unwrap();
+        write_sidecar(&path, &idx).unwrap();
+        assert_eq!(read_sidecar(&path).unwrap(), Some(idx));
     }
 
     #[test]

@@ -1,0 +1,1 @@
+Gzip, zstd, extxyz, and converted files, and those of `ConFrame.write_con`, replace the old file only when they are complete, and are written in place only for a symbolic link, a pipe, a device, a directory that takes no new file, and on Unix a file with several hard links or another owner.

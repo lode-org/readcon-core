@@ -5,6 +5,7 @@ cogapp: https://cog.readthedocs.io/en/latest/
 
 from __future__ import annotations
 
+import datetime
 import os
 import re
 from collections.abc import Iterator
@@ -209,6 +210,71 @@ def heading_re() -> re.Pattern[str]:
 def changelog_headings(text: str) -> list[str]:
     """Return ``vX.Y.Z`` headings, keeping suffixes such as ``-rc1``."""
     return heading_re().findall(text)
+
+
+# The files that name the release date, and the field that holds it. The
+# templates keep a literal date, because .zenodo.json and codemeta.json
+# are rendered from them.
+_RELEASE_DATE_FIELDS = {
+    "CITATION.cff": r'(?m)^(date-released: ")([^"\n]*)(")',
+    "codemeta.json": r'("datePublished": ")([^"\n]*)(")',
+    ".zenodo.json": r'("publication_date": ")([^"\n]*)(")',
+    "scripts/cog/codemeta.json.in": r'("datePublished": ")([^"\n]*)(")',
+    "scripts/cog/zenodo.json.in": r'("publication_date": ")([^"\n]*)(")',
+}
+
+
+def release_date() -> str:
+    """Return the date that CHANGELOG.md gives the version in VERSION."""
+    version = read_version()
+    text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    dates = re.findall(rf"(?m)^## v{re.escape(version)} - (.*)$", text)
+    if len(dates) != 1:
+        raise SystemExit(
+            f"CHANGELOG.md has {len(dates)} dated headings for v{version}, expected 1"
+        )
+    try:
+        parsed = datetime.datetime.strptime(dates[0], "%Y-%m-%d").date().isoformat()
+    except ValueError:
+        parsed = None
+    if parsed != dates[0]:
+        raise SystemExit(
+            f"CHANGELOG.md dates v{version} {dates[0]!r}, expected YYYY-MM-DD"
+        )
+    return dates[0]
+
+
+def named_release_dates() -> dict[str, str]:
+    """Return the release date that each citation file and template names."""
+    named: dict[str, str] = {}
+    for rel, field in _RELEASE_DATE_FIELDS.items():
+        found = re.findall(field, (ROOT / rel).read_text(encoding="utf-8"))
+        if len(found) != 1:
+            raise SystemExit(f"{rel} has {len(found)} release dates, expected 1")
+        named[rel] = found[0][1]
+    return named
+
+
+def write_release_dates() -> None:
+    """Write the changelog date of this version into each file that names it."""
+    date = release_date()
+    for rel, named in named_release_dates().items():
+        if named == date:
+            continue
+        path = ROOT / rel
+        text = path.read_text(encoding="utf-8")
+        updated = re.sub(_RELEASE_DATE_FIELDS[rel], rf"\g<1>{date}\g<3>", text)
+        path.write_text(updated, encoding="utf-8")
+
+
+def release_date_errors() -> list[str]:
+    """Return one line for each file whose date is not the changelog's."""
+    date = release_date()
+    return [
+        f"{rel} has the release date {named}, but CHANGELOG.md has {date}"
+        for rel, named in named_release_dates().items()
+        if named != date
+    ]
 
 
 def emit_changelog_links(cog) -> None:
@@ -480,6 +546,7 @@ def _stamp_ready(old: str) -> None:
         raise SystemExit(
             "docs/orgmode/chemfiles-tutorial.org is missing the install pin"
         )
+    named_release_dates()
 
 
 def validate_version_pins(old: str, new: str) -> None:

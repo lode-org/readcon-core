@@ -259,17 +259,12 @@ fn lattice_cell(lattice: &[u8], frame: usize) -> Result<[f64; 6], ConvertError> 
             frame,
         ));
     }
-    let length = |i: usize| {
-        (values[i] * values[i] + values[i + 1] * values[i + 1] + values[i + 2] * values[i + 2])
-            .sqrt()
-    };
+    let length = |i: usize| rgsafemath_core::blue_norm2(&values[i..i + 3]);
     let la = length(0);
     let lb = length(3);
     let lc = length(6);
-    let dot = |i: usize, j: usize| {
-        values[i] * values[j] + values[i + 1] * values[j + 1] + values[i + 2] * values[j + 2]
-    };
-    let angle = |cos_v: f64| cos_v.clamp(-1.0, 1.0).acos().to_degrees();
+    let dot = |i: usize, j: usize| rgsafemath_core::dot2(&values[i..i + 3], &values[j..j + 3]);
+    let angle = |cos_v: f64| rgsafemath_core::acos_certified(cos_v.clamp(-1.0, 1.0)).to_degrees();
     let gamma = angle(dot(0, 3) / (la * lb));
     let beta = angle(dot(0, 6) / (la * lc));
     let alpha = angle(dot(3, 6) / (lb * lc));
@@ -399,50 +394,19 @@ pub fn scan_extxyz_bytes(bytes: &[u8], workers: usize) -> Result<XyzTables, Conv
 /// This is the body of the Python `read_extxyz` reader. Gzip and zstd input
 /// is decoded first, and a regular file of nonzero length is mapped.
 ///
-/// A regular file is probed with one `read`, and gzip or zstd input is
-/// opened again for the decoder. Anything else, such as a named pipe, is
-/// opened once. The second open of a pipe waits for a new writer, and the
-/// bytes already queued are lost. A pipe is not probed: it is read to the
-/// end and the magic bytes are checked on that buffer, since one `read`
-/// can return a single magic byte.
+/// The path is opened once, so a named pipe is read like a file.
 pub fn scan_extxyz_path(path: &Path, workers: usize) -> Result<XyzTables, ConvertError> {
-    use std::io::Read;
-    let read_failed = |_: std::io::Error| ConvertError::from("read");
-    let mut file = std::fs::File::open(path).map_err(read_failed)?;
-    let meta = file.metadata().map_err(read_failed)?;
-    if !meta.is_file() {
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(read_failed)?;
-        let bytes = crate::compression::inflate_owned(bytes)
-            .map_err(|err| ConvertError::from(err.to_string()))?;
-        return scan_extxyz_bytes(&bytes, workers);
-    }
-    let probe = crate::compression::probe_magic(&mut file, Some(true)).map_err(read_failed)?;
-    let magic = probe.bytes();
-    if !matches!(
-        crate::compression::detect_compression(magic),
-        crate::compression::Compression::None
-    ) {
-        drop(file);
-        let bytes = crate::compression::read_file_bytes(path)
-            .map_err(|err| ConvertError::from(err.to_string()))?;
-        return scan_extxyz_bytes(&bytes, workers);
-    }
-    // A proc file can report size 0 and still return bytes from read;
-    // mapping it fails or yields an empty slice. A regular file with a
-    // size is mapped. Truncating that file while the map is alive is
-    // still a SIGBUS.
-    if meta.len() > 0 {
-        // SAFETY: `file` is a regular file of nonzero length. The
-        // slice is the parse input and is dropped before return.
-        if let Ok(bytes) = unsafe { memmap2::Mmap::map(&file) } {
-            return scan_extxyz_bytes(&bytes, workers);
+    use crate::compression::ByteSource;
+    let (source, _) =
+        crate::compression::read_raw(path, true).map_err(|_| ConvertError::from("read"))?;
+    match source {
+        ByteSource::Map(map) => scan_extxyz_bytes(&map, workers),
+        ByteSource::Buf(bytes) => {
+            let bytes = crate::compression::inflate_owned(bytes)
+                .map_err(|err| ConvertError::from(err.to_string()))?;
+            scan_extxyz_bytes(&bytes, workers)
         }
     }
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(magic);
-    file.read_to_end(&mut bytes).map_err(read_failed)?;
-    scan_extxyz_bytes(&bytes, workers)
 }
 
 /// [`scan_extxyz_bytes`] with the error as its text.
@@ -1460,11 +1424,7 @@ fn fill_stream_frames(
                     ids: local_ids.clone(),
                 }
             };
-            let frames = if n_atoms == 0 {
-                0
-            } else {
-                local_ids.len() / n_atoms
-            };
+            let frames = local_ids.len().checked_div(n_atoms).unwrap_or(0);
             emit_species(batches, worker as u16, frames, &chunk);
         }
     }
@@ -2473,7 +2433,7 @@ fn tables_general(bytes: &[u8]) -> Result<XyzTables, ConvertError> {
 }
 
 pub fn tables_from_extxyz_path(path: &Path) -> Result<XyzTables, ConvertError> {
-    let bytes = fs::read(path).map_err(|_| "read".to_string())?;
+    let bytes = crate::fsclass::read_file(path).map_err(|_| "read".to_string())?;
     tables_from_extxyz_bytes(&bytes)
 }
 
@@ -2521,8 +2481,10 @@ fn cos_sin(degrees: f64) -> (f64, f64) {
     if (degrees - 180.0).abs() < 1e-8 {
         return (-1.0, 0.0);
     }
-    let radians = degrees.to_radians();
-    (radians.cos(), radians.sin())
+    (
+        rgsafemath_core::cos_deg_certified(degrees),
+        rgsafemath_core::sin_deg_certified(degrees),
+    )
 }
 
 pub fn lattice_from_cell(cell: &[f64]) -> Result<[f64; 9], ConvertError> {
@@ -2795,7 +2757,7 @@ pub fn extxyz_path_with_threads(
     }
     if !(workers >= 2 && n_frames == 1 && n_atoms >= 4096) {
         let bytes = extxyz_bytes_with_threads(n_frames, n_atoms, cell, columns, workers)?;
-        return std::fs::write(path, bytes).map_err(|err| err.to_string().into());
+        return store(path, &bytes);
     }
     if cell.len() < 6 {
         return Err("cell".into());
@@ -2824,56 +2786,59 @@ pub fn extxyz_path_with_threads(
     let groups = workers.saturating_mul(4).max(workers);
     let chunk = n_atoms.div_ceil(groups).max(1);
     let nparts = n_atoms.div_ceil(chunk);
-    let mut file = std::fs::File::create(path).map_err(|err| err.to_string())?;
-    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<u8>)>(2);
-    let format_threads = workers.saturating_sub(1).max(1);
-    let next_job = std::sync::atomic::AtomicUsize::new(0);
-    let jobs = &next_job;
-    std::thread::scope(|scope| {
-        for _ in 0..format_threads {
-            let tx = tx.clone();
-            scope.spawn(move || {
-                loop {
-                    let index = jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if index >= nparts {
-                        break;
-                    }
-                    let from = index * chunk;
-                    if from >= n_atoms {
-                        break;
-                    }
-                    let to = (from + chunk).min(n_atoms);
-                    let mut part = Vec::with_capacity((to - from).saturating_mul(64));
-                    for atom in from..to {
-                        for (slot, column) in columns.iter().enumerate() {
-                            if slot > 0 {
-                                part.push(b' ');
-                            }
-                            column.write_fields(atom * column.column_width(), &mut part);
+    replace_file(path, |file| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<u8>)>(2);
+        let format_threads = workers.saturating_sub(1).max(1);
+        let next_job = std::sync::atomic::AtomicUsize::new(0);
+        let jobs = &next_job;
+        std::thread::scope(|scope| {
+            for _ in 0..format_threads {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    loop {
+                        let index = jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if index >= nparts {
+                            break;
                         }
-                        part.push(b'\n');
+                        let from = index * chunk;
+                        if from >= n_atoms {
+                            break;
+                        }
+                        let to = (from + chunk).min(n_atoms);
+                        let mut part = Vec::with_capacity((to - from).saturating_mul(64));
+                        for atom in from..to {
+                            for (slot, column) in columns.iter().enumerate() {
+                                if slot > 0 {
+                                    part.push(b' ');
+                                }
+                                column.write_fields(atom * column.column_width(), &mut part);
+                            }
+                            part.push(b'\n');
+                        }
+                        if tx.send((index, part)).is_err() {
+                            break;
+                        }
                     }
-                    if tx.send((index, part)).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        drop(tx);
-        use std::io::Write;
-        file.write_all(header.as_bytes())
-            .map_err(|err| err.to_string())?;
-        let mut next = 0usize;
-        let mut pending = std::collections::BTreeMap::<usize, Vec<u8>>::new();
-        while next < nparts {
-            let (index, part) = rx.recv().map_err(|_| "write".to_string())?;
-            pending.insert(index, part);
-            while let Some(part) = pending.remove(&next) {
-                file.write_all(&part).map_err(|err| err.to_string())?;
-                next += 1;
+                });
             }
-        }
-        Ok(())
+            drop(tx);
+            // Dropped on an early return, which ends a formatter blocked in `send`.
+            let rx = rx;
+            use std::io::Write;
+            file.write_all(header.as_bytes())
+                .map_err(|err| err.to_string())?;
+            let mut next = 0usize;
+            let mut pending = std::collections::BTreeMap::<usize, Vec<u8>>::new();
+            while next < nparts {
+                let (index, part) = rx.recv().map_err(|_| "write".to_string())?;
+                pending.insert(index, part);
+                while let Some(part) = pending.remove(&next) {
+                    file.write_all(&part).map_err(|err| err.to_string())?;
+                    next += 1;
+                }
+            }
+            Ok(())
+        })
     })
 }
 
@@ -2944,46 +2909,47 @@ fn write_frame_batches(
     let groups = workers.saturating_mul(4).max(workers);
     let chunk = n_frames.div_ceil(groups).max(1);
     let nparts = n_frames.div_ceil(chunk);
-    let mut file = std::fs::File::create(path).map_err(|err| err.to_string())?;
-    let (tx, rx) = std::sync::mpsc::channel::<Result<(usize, Vec<u8>), ConvertError>>();
-    let format_threads = workers.saturating_sub(1).max(1);
-    let next_job = std::sync::atomic::AtomicUsize::new(0);
-    let jobs = &next_job;
-    let props = properties.as_str();
-    std::thread::scope(|scope| {
-        for _ in 0..format_threads {
-            let tx = tx.clone();
-            scope.spawn(move || {
-                loop {
-                    let index = jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if index >= nparts {
-                        break;
+    replace_file(path, |file| {
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(usize, Vec<u8>), ConvertError>>();
+        let format_threads = workers.saturating_sub(1).max(1);
+        let next_job = std::sync::atomic::AtomicUsize::new(0);
+        let jobs = &next_job;
+        let props = properties.as_str();
+        std::thread::scope(|scope| {
+            for _ in 0..format_threads {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    loop {
+                        let index = jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if index >= nparts {
+                            break;
+                        }
+                        let from = index * chunk;
+                        if from >= n_frames {
+                            break;
+                        }
+                        let to = (from + chunk).min(n_frames);
+                        let part = format_extxyz_range(from, to, n_atoms, cell, columns, props);
+                        if tx.send(part.map(|buf| (index, buf))).is_err() {
+                            break;
+                        }
                     }
-                    let from = index * chunk;
-                    if from >= n_frames {
-                        break;
-                    }
-                    let to = (from + chunk).min(n_frames);
-                    let part = format_extxyz_range(from, to, n_atoms, cell, columns, props);
-                    if tx.send(part.map(|buf| (index, buf))).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        drop(tx);
-        use std::io::Write;
-        let mut next = 0usize;
-        let mut pending = std::collections::BTreeMap::<usize, Vec<u8>>::new();
-        while next < nparts {
-            let (index, part) = rx.recv().map_err(|_| "write".to_string())??;
-            pending.insert(index, part);
-            while let Some(part) = pending.remove(&next) {
-                file.write_all(&part).map_err(|err| err.to_string())?;
-                next += 1;
+                });
             }
-        }
-        Ok(())
+            drop(tx);
+            use std::io::Write;
+            let mut next = 0usize;
+            let mut pending = std::collections::BTreeMap::<usize, Vec<u8>>::new();
+            while next < nparts {
+                let (index, part) = rx.recv().map_err(|_| "write".to_string())??;
+                pending.insert(index, part);
+                while let Some(part) = pending.remove(&next) {
+                    file.write_all(&part).map_err(|err| err.to_string())?;
+                    next += 1;
+                }
+            }
+            Ok(())
+        })
     })
 }
 
@@ -3054,17 +3020,57 @@ pub fn tables_to_extxyz_bytes(tables: &XyzTables) -> Result<Vec<u8>, ConvertErro
     extxyz_bytes(tables.n_frames, tables.n_atoms, &tables.cell, &columns)
 }
 
+fn replace_file(
+    path: &Path,
+    write: impl Fn(&mut fs::File) -> Result<(), ConvertError>,
+) -> Result<(), ConvertError> {
+    crate::writer::publish_or_truncate(path, |err| err.to_string().into(), write)
+}
+
+fn store(path: &Path, bytes: &[u8]) -> Result<(), ConvertError> {
+    use std::io::Write;
+    replace_file(path, |file| {
+        Ok(file.write_all(bytes).map_err(|err| err.to_string())?)
+    })
+}
+
 pub fn write_extxyz_path(path: &Path, tables: &XyzTables) -> Result<(), ConvertError> {
     let bytes = tables_to_extxyz_bytes(tables)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|_| "write".to_string())?;
     }
-    fs::write(path, bytes).map_err(|_| "write".into())
+    store(path, &bytes).map_err(|_| "write".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The formatters are still blocked in `send` when the first write fails.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_disk_ends_a_threaded_extxyz_write() {
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let n_atoms = 100_000;
+            let pos = XyzColumn {
+                name: "pos".into(),
+                kind: b'R',
+                width: 3,
+                text: Vec::new(),
+                real: vec![0.5; 3 * n_atoms],
+            };
+            let cell = [10.0, 10.0, 10.0, 90.0, 90.0, 90.0];
+            let full = std::path::Path::new("/dev/full");
+            done.send(
+                extxyz_path_with_threads(full, 1, n_atoms, &cell, &[&pos], 8)
+                    .map_err(|err| err.to_string()),
+            )
+        });
+        let limit = std::time::Duration::from_secs(60);
+        let result = wait.recv_timeout(limit).expect("the write returns");
+        assert!(result.unwrap_err().contains("No space left"));
+    }
 
     fn expanded_species(tables: &XyzTables) -> Vec<String> {
         if let Some(symbol) = &tables.uniform_species {

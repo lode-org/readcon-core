@@ -8,6 +8,10 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicI32, Ordering};
+
+use crate::fsclass::FsClass;
 
 /// Failure from [`ConFrameWriter`]. I/O stays distinct from format errors
 /// so `InvalidUnits` and `InvalidCount` remain distinguishable (CON-error.1).
@@ -592,7 +596,8 @@ impl<W: Write> ConFrameWriter<W> {
     ///
     /// The wide path does this on its own when a spare physical core is
     /// free. Tests turn it on for short frames so an odd atom count still
-    /// takes the mapping, including on a runner with no spare core.
+    /// takes the mapping, including on a runner with no spare core. A file
+    /// on a network filesystem is never mapped.
     pub fn map_rows(mut self, on: bool) -> Self {
         self.force_map = on;
         self
@@ -1363,7 +1368,8 @@ impl<W: Write> ConFrameWriter<W> {
                 out.file.write_all(&self.scratch)?;
                 self.scratch.clear();
             }
-            out.file.flush()?;
+            // Closing a duplicate can take the only report of a late error.
+            crate::fsclass::settle(&out.file)?;
             out.armed = false;
         } else if self.scratch.len() >= 64 * 1024 {
             // BufWriter would copy this frame through an 8 KiB buffer.
@@ -2696,16 +2702,14 @@ fn side_copy_workers(workers: usize) -> bool {
 /// a normal tmpfs and `huge=within_size`, so this does not pre-fault.
 /// `MADV_HUGEPAGE` is a no-op unless the mount (or `shmem_enabled=advise`)
 /// is willing to use huge pages.
-pub(crate) fn advise_shared_store(file: &File, ptr: *mut u8, len: usize) {
+pub(crate) fn advise_shared_store(file: &File, map: &memmap2::MmapMut) {
     #[cfg(all(target_os = "linux", not(miri)))]
-    if len >= 2 * 1024 * 1024 && mount_requests_huge(file) {
-        unsafe {
-            let _ = libc::madvise(ptr.cast::<libc::c_void>(), len, libc::MADV_HUGEPAGE);
-        }
+    if map.len() >= 2 * 1024 * 1024 && mount_requests_huge(file) {
+        let _ = map.advise(memmap2::Advice::HugePage);
     }
     #[cfg(any(not(target_os = "linux"), miri))]
     {
-        let _ = (file, ptr, len);
+        let _ = (file, map);
     }
 }
 
@@ -2744,20 +2748,7 @@ fn mount_requests_huge(file: &File) -> bool {
 }
 
 pub(crate) fn file_is_tmpfs(file: &File) -> bool {
-    // tmpfs is a Linux filesystem. Miri has no `fstatfs`. Treating the
-    // file as a normal one only changes how many ranges the pipeline formats.
-    #[cfg(all(not(miri), target_os = "linux"))]
-    {
-        use std::os::fd::AsRawFd;
-        let mut stat = unsafe { std::mem::zeroed::<libc::statfs>() };
-        let rc = unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) };
-        rc == 0 && stat.f_type == 0x01021994
-    }
-    #[cfg(any(miri, not(target_os = "linux")))]
-    {
-        let _ = file;
-        false
-    }
+    FsClass::of_file(file) == FsClass::Tmpfs
 }
 
 /// One ordered `pwrite` overlapping the format.
@@ -2775,7 +2766,8 @@ fn stream_coord_pipeline(
     spec_version: u32,
     want_vel: bool,
 ) -> Result<Vec<u8>, WriteError> {
-    let workers = workers.max(2).min(atoms.len().max(1));
+    // One thread writes, so a component of one atom still needs a second.
+    let workers = workers.max(2);
     let formatters = workers - 1;
     // Smaller ranges on tmpfs: the first range is one core's worth of
     // work, and the single writer starts while the rest are formatted.
@@ -2790,7 +2782,7 @@ fn stream_coord_pipeline(
     let chunk = atoms.len().div_ceil(groups).max(1);
     let nparts = atoms.len().div_ceil(chunk);
     let base = file.stream_position().map_err(WriteError::Io)?;
-    let out = file.try_clone().map_err(WriteError::Io)?;
+    let out = &*file;
     let next = std::sync::atomic::AtomicUsize::new(0);
     let bad_ids = std::sync::atomic::AtomicBool::new(false);
     let slots: Vec<MotionSlot> = (0..nparts).map(|_| std::sync::Mutex::new(None)).collect();
@@ -2862,7 +2854,7 @@ fn stream_coord_pipeline(
                     }
                     std::hint::spin_loop();
                 };
-                pwrite_full(&out, &coord, offset).map_err(WriteError::Io)?;
+                pwrite_full(out, &coord, offset).map_err(WriteError::Io)?;
                 offset = offset.checked_add(coord.len() as u64).ok_or_else(|| {
                     WriteError::Io(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -2931,10 +2923,11 @@ fn stream_coord_rows(
 ) -> Result<Vec<u8>, WriteError> {
     // Spare cores copy into a shared mapping while later ranges format.
     // With no spare core, one thread `pwrite`s finished ranges in order
-    // and the others keep formatting. `map_rows` still forces the mapping.
+    // and the others keep formatting. `map_rows` still forces the mapping,
+    // except on a filesystem that must not be mapped.
     let workers = workers.max(1).min(atoms.len().max(1));
     let side_copies = side_copy_workers(workers);
-    if !side_copies && !force_map {
+    if !((side_copies || force_map) && FsClass::of_file(file).maps()) {
         return stream_coord_pipeline(file, atoms, coords, workers, prec, spec_version, want_vel);
     }
     let groups = if side_copies {
@@ -2958,14 +2951,11 @@ fn stream_coord_rows(
             "coordinate block is too large",
         ))
     })?;
-    let mut map = {
-        file.set_len(reserve_end).map_err(WriteError::Io)?;
-        Some(unsafe { memmap2::MmapMut::map_mut(&*file).map_err(WriteError::Io)? })
+    file.set_len(reserve_end).map_err(WriteError::Io)?;
+    let Ok(mut map) = (unsafe { memmap2::MmapMut::map_mut(&*file) }) else {
+        return stream_coord_pipeline(file, atoms, coords, workers, prec, spec_version, want_vel);
     };
-    let dest_base = map
-        .as_mut()
-        .map(|mapping| mapping.as_mut_ptr() as usize + base as usize)
-        .unwrap_or(0);
+    let dest_base = map.as_mut_ptr() as usize + base as usize;
     let lengths: Vec<std::sync::atomic::AtomicU64> = (0..nparts)
         .map(|_| std::sync::atomic::AtomicU64::new(0))
         .collect();
@@ -3439,7 +3429,9 @@ pub fn binding_rewrite_frame(frame: &ConFrame) -> Result<ConFrame, crate::error:
 impl ConFrameWriter<File> {
     /// Creates a new `ConFrameWriter` that writes to a file at the given path.
     ///
-    /// This is a convenience function that creates the file and wraps it.
+    /// The file is truncated now and grows with each frame, so other programs
+    /// can follow it, and a writer that is dropped early leaves the frames
+    /// written so far. [`write_frame_refs_to_path`] replaces a file in one step.
     pub fn from_path<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let file = File::create(path)?;
         Ok(Self::new(file))
@@ -3551,17 +3543,6 @@ pub fn write_frames_to_vec_with_threads(
     write_frame_refs_with_threads(&refs, workers, precision, canonical)
 }
 
-/// Write `frames` to `path`.
-///
-/// Each worker formats a contiguous run. A prefix sum of those lengths
-/// is the file offset, and each run is written with `pwrite` at that
-/// offset. The bytes match [`write_frame_refs_with_threads`].
-///
-/// The destination is replaced only after every byte is stored. On Linux
-/// the store is an unnamed file (`O_TMPFILE`), so a killed writer leaves
-/// neither a partial destination nor a scratch name. A named
-/// `.readcon-write-*.tmp` is used only where `O_TMPFILE` is unavailable,
-/// and that name is removed if the write fails.
 fn destination_dir(path: &Path) -> std::path::PathBuf {
     match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
@@ -3569,28 +3550,66 @@ fn destination_dir(path: &Path) -> std::path::PathBuf {
     }
 }
 
-fn scratch_name(dir: &Path) -> std::path::PathBuf {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `.readcon-write-<pid>-<random>.tmp`.
+///
+/// The 64 random bits keep apart two nodes that share the directory, and the
+/// pid a forked child that inherited the generator.
+pub(crate) fn scratch_name(dir: &Path) -> std::path::PathBuf {
+    use std::hash::{BuildHasher, Hasher};
+    let random = std::hash::RandomState::new().build_hasher().finish();
     dir.join(format!(
-        ".readcon-write-{}-{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ".readcon-write-{}-{random:016x}.tmp",
+        std::process::id()
     ))
+}
+
+/// Create `path`, or fail and leave alone the file that has that name.
+///
+/// A client that may read the file reads each page that a write covers only
+/// in part, so `read` is for a file that will be mapped.
+fn create_scratch(path: &Path, read: bool) -> io::Result<File> {
+    let mut open = OpenOptions::new();
+    open.read(read).write(true).create_new(true).open(path)
+}
+
+/// Give `file` the group and permission bits of the file at `dest` that it
+/// replaces.
+///
+/// The owner can always read and write it, since the ranks of a job open it by
+/// name. A filesystem that refuses the change keeps the mode of a new file.
+fn keep_mode(file: &File, dest: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
+        if let Ok(old) = std::fs::metadata(dest)
+            && old.is_file()
+            && let Ok(new) = file.metadata()
+        {
+            let mut mode = old.permissions().mode() & 0o777 | 0o600;
+            if new.gid() != old.gid() && fchown(file, None, Some(old.gid())).is_err() {
+                // Those bits were for another group. Allow what others may do.
+                mode &= !0o070 | (mode & 0o007) << 3;
+            }
+            if new.permissions().mode() & 0o777 != mode {
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (file, dest);
 }
 
 /// A file that is not the destination until [`Unpublished::commit`].
 struct Unpublished {
     file: File,
+    class: FsClass,
+    /// The name of `file` until it is published, if it has one.
     scratch: Option<std::path::PathBuf>,
-    committed: bool,
 }
 
 impl Drop for Unpublished {
     fn drop(&mut self) {
-        if self.committed {
-            return;
-        }
-        if let Some(path) = self.scratch.take() {
+        if let Some(path) = &self.scratch {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -3599,102 +3618,104 @@ impl Drop for Unpublished {
 impl Unpublished {
     fn create(dest: &Path) -> io::Result<Self> {
         let dir = destination_dir(dest);
-        if let Some(file) = open_unnamed(&dir) {
-            return Ok(Self {
-                file,
-                scratch: None,
-                committed: false,
-            });
+        // An SMB server deletes an unnamed file when it is closed, also after
+        // the file was linked and has taken the place of `dest`.
+        let remote = crate::fsclass::known_remote(&dir);
+        if !remote && let Some(file) = open_unnamed(&dir) {
+            let class = FsClass::of_file(&file);
+            if class != FsClass::Network {
+                keep_mode(&file, dest);
+                return Ok(Self {
+                    file,
+                    class,
+                    scratch: None,
+                });
+            }
         }
-        let scratch = scratch_name(&dir);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&scratch)?;
-        Ok(Self {
-            file,
-            scratch: Some(scratch),
-            committed: false,
-        })
+        Self::named(dest, !remote)
     }
 
-    fn duplicate(&self) -> io::Result<File> {
-        self.file.try_clone()
+    fn named(dest: &Path, read: bool) -> io::Result<Self> {
+        let scratch = scratch_name(&destination_dir(dest));
+        let mut file = create_scratch(&scratch, read)?;
+        keep_mode(&file, dest);
+        let class = FsClass::of_file(&file);
+        // Only now the first file on a server is known to be remote.
+        if read
+            && class == FsClass::Network
+            && let Ok(again) = OpenOptions::new().write(true).open(&scratch)
+        {
+            file = again;
+        }
+        Ok(Self {
+            file,
+            class,
+            scratch: Some(scratch),
+        })
     }
 
     /// Give other processes a name for this inode. [`Self::commit`] publishes
     /// that name, so a ranked write does not grow a second publisher.
+    #[cfg(feature = "mpi")]
     fn expose(&mut self, dest: &Path) -> io::Result<std::path::PathBuf> {
         if let Some(path) = &self.scratch {
             return Ok(path.clone());
         }
-        // Only Linux `O_TMPFILE` leaves the inode unnamed. macOS and Windows
-        // already stored a scratch path in `create`, and `commit` renames it.
-        #[cfg(target_os = "linux")]
-        {
-            let scratch = scratch_name(&destination_dir(dest));
-            link_fd(&self.file, &scratch)?;
-            self.scratch = Some(scratch.clone());
-            Ok(scratch)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = dest;
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "an unnamed store has no directory entry to expose",
-            ))
-        }
+        let path = scratch_name(&destination_dir(dest));
+        link_unnamed(&self.file, &path, None)?;
+        self.scratch = Some(path.clone());
+        Ok(path)
     }
 
+    /// Replace `dest` with this file. A failure removes the scratch name.
     fn commit(mut self, dest: &Path) -> io::Result<()> {
-        if let Some(scratch) = self.scratch.take() {
-            match std::fs::rename(&scratch, dest) {
-                Ok(()) => {
-                    self.committed = true;
-                    Ok(())
-                }
-                Err(err) => {
-                    let _ = std::fs::remove_file(&scratch);
-                    Err(err)
-                }
-            }
-        } else {
-            // Link and rename in a child. A kill of this process does not
-            // stop that child, so the scratch name does not outlive the publish.
-            publish_unnamed(&self.file, dest)?;
-            self.committed = true;
-            Ok(())
+        crate::fsclass::settle_as(self.class, &self.file)?;
+        if let Some(scratch) = &self.scratch {
+            rename_over(scratch, dest)?;
+        } else if link_unnamed(&self.file, dest, None).is_err() {
+            // `dest` exists, so this file needs a name that can replace it.
+            let scratch = scratch_name(&destination_dir(dest));
+            link_unnamed(&self.file, &scratch, Some(dest))?;
         }
+        self.scratch = None;
+        Ok(())
     }
 }
 
-#[cfg(target_os = "linux")]
-fn link_fd(file: &File, scratch: &Path) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    let proc = std::ffi::CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "proc fd"))?;
-    let scratch_c = std::ffi::CString::new(scratch.as_os_str().as_encoded_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "scratch"))?;
-    let linked = unsafe {
-        libc::linkat(
-            libc::AT_FDCWD,
-            proc.as_ptr(),
-            libc::AT_FDCWD,
-            scratch_c.as_ptr(),
-            libc::AT_SYMLINK_FOLLOW,
-        )
-    };
-    if linked == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+/// Rename `from` to `dest`, which other nodes may be replacing or reading.
+///
+/// An NFS client then returns ETXTBSY, and an SMB server EACCES, for a short
+/// time. The last error is the one that counts.
+fn rename_over(from: &Path, dest: &Path) -> io::Result<()> {
+    retry_busy(|| std::fs::rename(from, dest), std::thread::sleep)
+}
+
+fn retry_busy(
+    mut rename: impl FnMut() -> io::Result<()>,
+    mut wait: impl FnMut(std::time::Duration),
+) -> io::Result<()> {
+    use io::ErrorKind::{ExecutableFileBusy, PermissionDenied};
+    for millis in [1, 10, 100] {
+        match rename() {
+            Err(err) if matches!(err.kind(), ExecutableFileBusy | PermissionDenied) => {
+                wait(std::time::Duration::from_millis(millis));
+            }
+            done => return done,
+        }
     }
+    rename()
+}
+
+/// Replace `dest` with `bytes` by way of a named scratch, so without the
+/// child process that publishes an unnamed one.
+pub(crate) fn publish_bytes(dest: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut staged = Unpublished::named(dest, false)?;
+    staged.file.write_all(bytes)?;
+    staged.commit(dest)
 }
 
 /// A file other ranks can open, published by [`Unpublished::commit`].
+#[cfg(feature = "mpi")]
 pub(crate) struct SharedStore {
     staged: Unpublished,
     path: std::path::PathBuf,
@@ -3704,21 +3725,32 @@ pub(crate) struct SharedStore {
 ///
 /// Rank 0 calls this. The returned path is the inode the other ranks open.
 /// [`commit_shared_store`] is the only publish.
+#[cfg(feature = "mpi")]
 pub(crate) fn begin_shared_store(dest: &Path, len: u64) -> io::Result<SharedStore> {
     if let Some(parent) = dest.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         let _ = std::fs::create_dir_all(parent);
     }
     let mut staged = Unpublished::create(dest)?;
-    allocate_len(&staged.file, len)?;
+    // A server would need one more request, and the commit asks it anyway
+    // whether the bytes fit.
+    if staged.class != FsClass::Network {
+        allocate_len(&staged.file, len)?;
+    }
     let path = staged.expose(dest)?;
     Ok(SharedStore { staged, path })
 }
 
+#[cfg(feature = "mpi")]
 pub(crate) fn commit_shared_store(store: SharedStore, dest: &Path) -> io::Result<()> {
     store.staged.commit(dest)
 }
 
+#[cfg(feature = "mpi")]
 impl SharedStore {
+    pub(crate) fn file(&self) -> &File {
+        &self.staged.file
+    }
+
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
@@ -3784,7 +3816,10 @@ fn reserve_len(file: &File, total: u64) -> io::Result<()> {
 #[cfg(all(not(miri), any(target_os = "linux", target_os = "android")))]
 fn reserve_blocks(file: &File, total: u64) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    let rc = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, total as libc::off_t) };
+    // `off_t` has 32 bits on some systems. `set_len` takes any length.
+    let total =
+        libc::off_t::try_from(total).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let rc = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, total) };
     if rc == 0 {
         Ok(())
     } else {
@@ -3873,24 +3908,6 @@ pub(crate) enum RankedStore {
     MpiIo,
 }
 
-const LUSTRE_SUPER_MAGIC: u32 = 0x0BD0_0BD0;
-const GPFS_SUPER_MAGIC: u32 = 0x4750_4653;
-const BEEGFS_SUPER_MAGIC: u32 = 0x1983_0326;
-const PANFS_SUPER_MAGIC: u32 = 0xAAD7_AAEA;
-
-/// Per-rank `pwrite` on a local filesystem. Lustre, GPFS, BeeGFS, and
-/// PanFS use collective MPI-IO into the same preallocated scratch.
-/// A sign-extended 32-bit `statfs` word still matches on the low 32 bits.
-/// `READCON_RANKED_WRITE=sequential` is the rank-0 gather.
-pub(crate) fn ranked_store_for_magic(magic: i64) -> RankedStore {
-    match magic as u32 {
-        LUSTRE_SUPER_MAGIC | GPFS_SUPER_MAGIC | BEEGFS_SUPER_MAGIC | PANFS_SUPER_MAGIC => {
-            RankedStore::MpiIo
-        }
-        _ => RankedStore::Parallel,
-    }
-}
-
 /// `READCON_RANKED_WRITE=parallel`, `sequential`, or `mpiio`.
 /// Anything else is an error.
 pub(crate) fn ranked_store_override(value: &str) -> Result<RankedStore, String> {
@@ -3904,46 +3921,13 @@ pub(crate) fn ranked_store_override(value: &str) -> Result<RankedStore, String> 
     }
 }
 
-fn filesystem_magic(file: &File) -> Option<i64> {
-    #[cfg(all(target_os = "linux", not(miri)))]
-    {
-        use std::os::fd::AsRawFd;
-        let mut stat = unsafe { std::mem::zeroed::<libc::statfs>() };
-        let rc = unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) };
-        if rc == 0 {
-            // `__fsword_t` is `long`: already `i64` on LP64, `i32` on 32-bit.
-            #[cfg(target_pointer_width = "64")]
-            {
-                return Some(stat.f_type);
-            }
-            #[cfg(target_pointer_width = "32")]
-            {
-                return Some(stat.f_type as i64);
-            }
-        }
-        None
-    }
-    #[cfg(any(not(target_os = "linux"), miri))]
-    {
-        let _ = file;
-        None
-    }
-}
-
-pub(crate) fn choose_ranked_store(file: &File) -> Result<RankedStore, String> {
-    if let Ok(value) = std::env::var("READCON_RANKED_WRITE") {
-        return ranked_store_override(&value);
-    }
-    Ok(ranked_store_for_magic(filesystem_magic(file).unwrap_or(0)))
-}
-
 /// In-process form of a ranked write.
 ///
 /// `slices` are the rank-ordered byte ranges. `rewrite == false` is the
-/// default: one fresh file, published by [`commit_shared_store`], and no
-/// `.rewrite` sibling. The same `statfs` choice as the ranked MPI store
-/// applies, and `READCON_RANKED_WRITE` overrides it. One process already
-/// holds every slice, so both choices pwrite those slices at their offsets.
+/// default: one fresh file, published by one rename, and no
+/// `.rewrite` sibling. One process already holds every slice, so it pwrites
+/// them at their offsets on every filesystem, and `READCON_RANKED_WRITE` is
+/// only checked.
 /// `rewrite == true` fills `path.rewrite` and renames it over `path`.
 /// `keep_spare` parks the previous inode at that name.
 pub fn publish_ranked_slices(
@@ -3954,176 +3938,236 @@ pub fn publish_ranked_slices(
 ) -> io::Result<()> {
     let total: u64 = slices.iter().map(|slice| slice.len() as u64).sum();
     if rewrite {
-        let spare = prepare_rewrite_spare(path)?;
-        {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&spare)?;
-            if file.metadata()?.len() != total {
-                file.set_len(total)?;
-            }
-            write_slices_at(&file, slices)?;
-        }
-        return publish_rewrite(&spare, path, keep_spare);
+        return fill_spare(
+            path,
+            keep_spare,
+            |err| err,
+            |file| {
+                if file.metadata()?.len() != total {
+                    file.set_len(total)?;
+                }
+                write_slices_at(file, slices)
+            },
+        );
     }
-    let store = begin_shared_store(path, total)?;
-    {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(store.path())?;
-        match choose_ranked_store(&file)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?
-        {
-            RankedStore::Parallel | RankedStore::Sequential | RankedStore::MpiIo => {
-                write_slices_at(&file, slices)?
-            }
-        }
+    if let Ok(value) = std::env::var("READCON_RANKED_WRITE") {
+        ranked_store_override(&value)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
     }
-    commit_shared_store(store, path)
+    let _ = std::fs::create_dir_all(destination_dir(path));
+    let staged = Unpublished::named(path, false)?;
+    allocate_len(&staged.file, total)?;
+    write_slices_at(&staged.file, slices)?;
+    staged.commit(path)
 }
 
 fn write_slices_at(file: &File, slices: &[&[u8]]) -> io::Result<()> {
     let mut offset = 0u64;
     for slice in slices {
-        if !slice.is_empty() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::FileExt;
-                let mut at = 0usize;
-                while at < slice.len() {
-                    let n = file.write_at(&slice[at..], offset + at as u64)?;
-                    if n == 0 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "ranked slice wrote no bytes",
-                        ));
-                    }
-                    at += n;
-                }
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::FileExt;
-                let mut at = 0usize;
-                while at < slice.len() {
-                    let n = file.seek_write(&slice[at..], offset + at as u64)?;
-                    if n == 0 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "ranked slice wrote no bytes",
-                        ));
-                    }
-                    at += n;
-                }
-            }
-            #[cfg(not(any(unix, windows)))]
-            {
-                let _ = (file, slice, offset);
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "ranked slices require pwrite",
-                ));
-            }
-        }
+        pwrite_full(file, slice, offset)?;
         offset += slice.len() as u64;
     }
     Ok(())
 }
 
-fn publish_unnamed(file: &File, dest: &Path) -> io::Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        let scratch = scratch_name(&destination_dir(dest));
-        let proc = std::ffi::CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "proc fd"))?;
-        let scratch_c = std::ffi::CString::new(scratch.as_os_str().as_encoded_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "scratch"))?;
-        let dest_c = std::ffi::CString::new(dest.as_os_str().as_encoded_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "dest"))?;
-        #[cfg(tsan_run)]
-        {
-            // TSan cannot safely continue in a child of this multithreaded
-            // CPython process: its inherited runtime exits with code 66.
-            // Exercise the same link-and-rename publication in the parent.
-            let linked = unsafe {
-                libc::linkat(
-                    libc::AT_FDCWD,
-                    proc.as_ptr(),
-                    libc::AT_FDCWD,
-                    scratch_c.as_ptr(),
-                    libc::AT_SYMLINK_FOLLOW,
-                )
-            };
-            if linked != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let renamed = unsafe { libc::rename(scratch_c.as_ptr(), dest_c.as_ptr()) };
-            if renamed != 0 {
-                let error = io::Error::last_os_error();
-                let _ = std::fs::remove_file(&scratch);
-                return Err(error);
-            }
-            return Ok(());
+/// Name the unnamed inode of `file` `scratch`, and with `dest` rename that
+/// name onto it. A failure leaves no name behind.
+///
+/// The two steps run in a child process, which a kill of this process does
+/// not stop, so the scratch name does not outlive the publish. They share
+/// memory, so an out-of-memory kill or, before Linux 5.16, a core dump can.
+#[cfg(target_os = "linux")]
+fn link_unnamed(file: &File, scratch: &Path, dest: Option<&Path>) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    let c_path = |path: &Path| CString::new(path.as_os_str().as_encoded_bytes());
+    let from = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+    let name = c_path(scratch)?;
+    let dest = dest.map(c_path).transpose()?;
+    // Only system calls: a child of a threaded process may not allocate.
+    let run = || unsafe {
+        let errno = || *libc::__errno_location();
+        let (cwd, follow) = (libc::AT_FDCWD, libc::AT_SYMLINK_FOLLOW);
+        if libc::linkat(cwd, from.as_ptr(), cwd, name.as_ptr(), follow) != 0 {
+            return errno();
         }
+        if let Some(dest) = &dest
+            && libc::rename(name.as_ptr(), dest.as_ptr()) != 0
+        {
+            let code = errno();
+            libc::unlink(name.as_ptr());
+            return code;
+        }
+        0
+    };
+    // TSan cannot continue in a child of a threaded process.
+    let code = if dest.is_none() || cfg!(tsan_run) {
+        run()
+    } else {
+        in_child(run).inspect_err(|_| {
+            let _ = std::fs::remove_file(scratch);
+        })?
+    };
+    match code {
+        0 => Ok(()),
+        code => Err(io::Error::from_raw_os_error(code)),
+    }
+}
 
-        #[cfg(not(tsan_run))]
-        {
-            let pid = unsafe { libc::fork() };
-            if pid < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if pid == 0 {
-                let linked = unsafe {
-                    libc::linkat(
-                        libc::AT_FDCWD,
-                        proc.as_ptr(),
-                        libc::AT_FDCWD,
-                        scratch_c.as_ptr(),
-                        libc::AT_SYMLINK_FOLLOW,
-                    )
-                };
-                if linked != 0 {
-                    unsafe { libc::_exit(1) };
-                }
-                let renamed = unsafe { libc::rename(scratch_c.as_ptr(), dest_c.as_ptr()) };
-                unsafe { libc::_exit(if renamed == 0 { 0 } else { 1 }) };
-            }
-            let mut status = 0;
-            loop {
-                let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
-                if waited >= 0 {
-                    break;
-                }
-                let err = io::Error::last_os_error();
-                if err.kind() != io::ErrorKind::Interrupted {
-                    return Err(err);
-                }
-            }
-            // The child has finished, so a leftover scratch is this publish's
-            // name and not a concurrent writer's.
-            let published = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
-            if !published {
-                if scratch.exists() {
-                    let _ = std::fs::remove_file(&scratch);
-                }
-                return Err(io::Error::other("publish did not replace the destination"));
-            }
-            Ok(())
+/// Only Linux has unnamed files.
+#[cfg(not(target_os = "linux"))]
+fn link_unnamed(_: &File, _: &Path, _: Option<&Path>) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Whether a child may use the memory of this process.
+///
+/// ASan and MSan do not know the stack of such a child. glibc before 2.24
+/// clears the thread id that the child shares with its caller.
+#[cfg(target_os = "linux")]
+fn child_may_share_memory() -> bool {
+    #[cfg(target_env = "gnu")]
+    {
+        // SAFETY: glibc returns a constant string.
+        let version = unsafe { std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()) };
+        let minor = version.to_str().ok().and_then(|text| {
+            let minor = text.strip_prefix("2.")?.split('.').next()?;
+            minor.parse::<u32>().ok()
+        });
+        if minor.is_none_or(|minor| minor < 24) {
+            return false;
         }
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (file, dest);
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "unnamed publish",
-        ))
+    !cfg!(any(asan_run, msan_run))
+}
+
+/// A number in a page that a forked child shares with its parent.
+#[cfg(target_os = "linux")]
+struct SharedCode(*mut libc::c_void);
+
+#[cfg(target_os = "linux")]
+impl SharedCode {
+    const LEN: usize = size_of::<AtomicI32>();
+
+    fn new(code: i32) -> Option<Self> {
+        let access = libc::PROT_READ | libc::PROT_WRITE;
+        let flags = libc::MAP_SHARED | libc::MAP_ANONYMOUS;
+        let page = unsafe { libc::mmap(std::ptr::null_mut(), Self::LEN, access, flags, -1, 0) };
+        (page != libc::MAP_FAILED).then(|| {
+            let shared = Self(page);
+            shared.code().store(code, Ordering::Release);
+            shared
+        })
     }
+
+    fn code(&self) -> &AtomicI32 {
+        // SAFETY: the page is mapped until the drop, and starts with zeros.
+        unsafe { &*self.0.cast() }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SharedCode {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.0, Self::LEN) };
+    }
+}
+
+/// A child process that leaves its result in memory.
+///
+/// Its exit status is not used, because another wait of this program can take
+/// it: a wait for any child finds a forked one, and with `__WALL` or
+/// `__WCLONE` also one that shares memory. A pipe would do as well, but a
+/// process that another thread forks can keep its write end open, and then a
+/// read waits for a helper that was killed.
+#[cfg(target_os = "linux")]
+struct Child<'a> {
+    pid: libc::pid_t,
+    own: &'a AtomicI32,
+    /// Used instead of `own` by a forked child.
+    page: Option<SharedCode>,
+}
+
+#[cfg(target_os = "linux")]
+impl Child<'_> {
+    /// What a child that has not finished has left.
+    const NOTHING: i32 = -1;
+
+    /// Start a child that leaves what `run` returns in `own`, which holds
+    /// [`Self::NOTHING`]. `run` may only make system calls.
+    ///
+    /// `fork` copies the page tables, which takes longer than the rest of a
+    /// small write. This child uses the memory of its parent, as in
+    /// `posix_spawn`, and is forked only where that is refused.
+    ///
+    /// The child that shares memory sends no `SIGCHLD` when it exits, so the
+    /// program is not told of a child that it did not start.
+    fn start<'a, F: Fn() -> i32>(run: &F, own: &'a AtomicI32) -> io::Result<Child<'a>> {
+        extern "C" fn enter<F: Fn() -> i32>(job: *mut libc::c_void) -> libc::c_int {
+            // SAFETY: `job` is a local of `start`, which waits.
+            unsafe {
+                let (run, own) = &*job.cast::<(&F, &AtomicI32)>();
+                own.store(run(), Ordering::Release);
+                libc::_exit(0)
+            }
+        }
+        let mut stack = Vec::<u128>::with_capacity(4096);
+        let mut job = (run, own);
+        let mut page = None;
+        // SAFETY: `CLONE_VFORK` stops this thread until the child has exited,
+        // so `run`, the stack and errno have one user at a time. The stack
+        // grows down on every Linux target of Rust. No signal handler can run
+        // on it, since all signals are blocked. A kill of this process leaves
+        // the memory mapped until the child exits.
+        unsafe {
+            let mut all = std::mem::zeroed::<libc::sigset_t>();
+            let mut old = std::mem::zeroed::<libc::sigset_t>();
+            libc::sigfillset(&mut all);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut old);
+            let mut pid = -1;
+            if child_may_share_memory() {
+                let top = stack.as_mut_ptr().add(stack.capacity());
+                let flags = libc::CLONE_VM | libc::CLONE_VFORK;
+                pid = libc::clone(enter::<F>, top.cast(), flags, (&raw mut job).cast());
+            }
+            if pid < 0 {
+                page = SharedCode::new(Self::NOTHING);
+                if let Some(page) = &page {
+                    pid = libc::fork();
+                    if pid == 0 {
+                        page.code().store(run(), Ordering::Release);
+                        libc::_exit(0);
+                    }
+                }
+            }
+            let started = match pid {
+                0.. => Ok(Child { pid, own, page }),
+                _ => Err(io::Error::last_os_error()),
+            };
+            libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+            started
+        }
+    }
+
+    /// The result, once the child has exited.
+    fn wait(self) -> io::Result<i32> {
+        // `ECHILD` says that the child has exited and another wait took it.
+        while unsafe { libc::waitpid(self.pid, std::ptr::null_mut(), libc::__WALL) } < 0
+            && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+        {}
+        let left = self.page.as_ref().map_or(self.own, SharedCode::code);
+        match left.load(Ordering::Acquire) {
+            Self::NOTHING => Err(io::Error::other("the publishing process was killed")),
+            code => Ok(code),
+        }
+    }
+}
+
+/// The errno, or 0, that `run` returns in a child process.
+#[cfg(target_os = "linux")]
+fn in_child(run: impl Fn() -> i32) -> io::Result<i32> {
+    let own = AtomicI32::new(Child::NOTHING);
+    Child::start(&run, &own)?.wait()
 }
 
 fn open_unnamed(dir: &Path) -> Option<File> {
@@ -4132,7 +4176,7 @@ fn open_unnamed(dir: &Path) -> Option<File> {
         use std::os::fd::FromRawFd;
         let bytes = dir.as_os_str().as_encoded_bytes();
         let c_dir = std::ffi::CString::new(bytes).ok()?;
-        let fd = unsafe { libc::open(c_dir.as_ptr(), libc::O_TMPFILE | libc::O_RDWR, 0o600) };
+        let fd = unsafe { libc::open(c_dir.as_ptr(), libc::O_TMPFILE | libc::O_RDWR, 0o666) };
         if fd < 0 {
             return None;
         }
@@ -4145,10 +4189,8 @@ fn open_unnamed(dir: &Path) -> Option<File> {
     }
 }
 
-fn begin_unpublished(path: &Path) -> Result<(Unpublished, File), WriteError> {
-    let staged = Unpublished::create(path).map_err(WriteError::Io)?;
-    let file = staged.duplicate().map_err(WriteError::Io)?;
-    Ok((staged, file))
+fn begin_unpublished(path: &Path) -> Result<Unpublished, WriteError> {
+    Unpublished::create(path).map_err(WriteError::Io)
 }
 
 fn finish_unpublished(
@@ -4163,16 +4205,65 @@ fn finish_unpublished(
 }
 
 /// Replace `dest` with the bytes `write` stores, or leave `dest` untouched.
-pub(crate) fn publish_new<E>(
+/// Returns what `write` returns.
+pub(crate) fn publish_new<T, E>(
     dest: &Path,
     map_io: impl Fn(io::Error) -> E,
-    write: impl FnOnce(&mut File) -> Result<(), E>,
+    write: impl FnOnce(&mut File) -> Result<T, E>,
+) -> Result<T, E> {
+    let mut staged = Unpublished::create(dest).map_err(&map_io)?;
+    let done = write(&mut staged.file)?;
+    staged.commit(dest).map_err(map_io)?;
+    Ok(done)
+}
+
+/// [`publish_new`] for a file that was always written in place.
+///
+/// It still is where a rename does not do: `dest` is a link, a device or a
+/// pipe, has other names, another owner or no write permission, or its
+/// directory takes no new file. A failed write then leaves part of the text.
+pub(crate) fn publish_or_truncate<E>(
+    dest: &Path,
+    map_io: impl Fn(io::Error) -> E,
+    write: impl Fn(&mut File) -> Result<(), E>,
 ) -> Result<(), E> {
-    let staged = Unpublished::create(dest).map_err(&map_io)?;
-    let mut file = staged.duplicate().map_err(&map_io)?;
+    if can_replace(dest) {
+        match Unpublished::create(dest) {
+            Ok(mut staged) => {
+                write(&mut staged.file)?;
+                match staged.commit(dest) {
+                    // A file can be a mount point of its own.
+                    Err(err) if err.kind() == io::ErrorKind::ResourceBusy => {}
+                    done => return done.map_err(map_io),
+                }
+            }
+            Err(err) => match err.kind() {
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {}
+                _ => return Err(map_io(err)),
+            },
+        }
+    }
+    let mut file = File::create(dest).map_err(&map_io)?;
     write(&mut file)?;
-    drop(file);
-    staged.commit(dest).map_err(map_io)
+    crate::fsclass::settle(&file).map_err(map_io)
+}
+
+/// Whether a new file at `dest` can stand for the one that is there, if any.
+fn can_replace(dest: &Path) -> bool {
+    let old = match std::fs::symlink_metadata(dest) {
+        Ok(old) => old,
+        Err(err) => return err.kind() == io::ErrorKind::NotFound,
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: the call has no conditions and cannot fail.
+        if old.nlink() != 1 || old.uid() != unsafe { libc::geteuid() } {
+            return false;
+        }
+    }
+    // The open asks for the permission. It would block on a pipe.
+    old.is_file() && OpenOptions::new().write(true).open(dest).is_ok()
 }
 
 fn mass_runs(masses: &[f64]) -> (Vec<usize>, Vec<f64>) {
@@ -4645,6 +4736,12 @@ pub(crate) fn format_binding_columns(
 /// formats its coordinate lines on those workers. `precision` is the decimal
 /// count, or the writer default when `None`. `canonical` selects the
 /// canonical header. `bind` writes each frame through [`ConFrameWriter::write_frame_bound`].
+///
+/// On Linux the store is an unnamed file (`O_TMPFILE`), so a killed writer
+/// leaves neither a partial destination nor a scratch name. A named
+/// `.readcon-write-*.tmp` is used on a remote filesystem and where `O_TMPFILE`
+/// is unavailable, and that name is removed if the write fails. A symbolic link at `path` is
+/// replaced and not followed.
 pub fn write_frame_refs_to_path(
     path: &std::path::Path,
     frames: &[&ConFrame],
@@ -4671,8 +4768,8 @@ pub fn write_frame_refs_to_path(
         .parallel_atoms(workers);
         // Replace the destination only after the frame is complete. Opening
         // it first destroyed a file the serial writer would have left alone.
-        let (staged, file) = begin_unpublished(path)?;
-        writer.stream_file = Some(file);
+        let staged = begin_unpublished(path)?;
+        writer.stream_file = Some(staged.file.try_clone().map_err(WriteError::Io)?);
         let result = if bind {
             writer.write_frame_bound(frames[0])
         } else {
@@ -4682,15 +4779,15 @@ pub fn write_frame_refs_to_path(
         return finish_unpublished(staged, path, result);
     }
     let parts = formatted_parts(frames, workers, precision, canonical, bind)?;
-    let (staged, mut file) = begin_unpublished(path)?;
+    let mut staged = begin_unpublished(path)?;
     let result = if parts.len() == 1 {
         // One wide frame is already formatted in parallel row runs and
         // joined. A single write matches the disk; slicing it into pwrite
         // calls spent the gain on a second pass over the file.
-        file.write_all(&parts[0]).map_err(WriteError::Io)
+        staged.file.write_all(&parts[0]).map_err(WriteError::Io)
     } else {
         let slices: Vec<&[u8]> = parts.iter().map(|part| part.as_slice()).collect();
-        pwrite_borrowed(&file, &slices).map_err(WriteError::Io)
+        pwrite_borrowed(&staged.file, &slices).map_err(WriteError::Io)
     };
     finish_unpublished(staged, path, result)
 }
@@ -4713,14 +4810,39 @@ pub(crate) fn rewrite_names(path: &Path) -> io::Result<(std::path::PathBuf, std:
 /// The spare is the inode the next rewrite overwrites. A crash during the
 /// name swap leaves that inode under the hold name; adopt it so the pages
 /// are not thrown away.
-pub(crate) fn prepare_rewrite_spare(path: &Path) -> io::Result<std::path::PathBuf> {
+pub(crate) fn open_rewrite_spare(path: &Path) -> io::Result<(std::path::PathBuf, File)> {
     let (spare, hold) = rewrite_names(path)?;
-    if !spare.exists() && hold.exists() {
-        std::fs::rename(&hold, &spare)?;
-    } else if hold.exists() {
-        std::fs::remove_file(&hold)?;
+    if hold.exists() {
+        if spare.exists() {
+            std::fs::remove_file(&hold)?;
+        } else {
+            std::fs::rename(&hold, &spare)?;
+        }
     }
-    Ok(spare)
+    let mut open = OpenOptions::new();
+    open.read(true).write(true).create(true).truncate(false);
+    let file = open.open(&spare)?;
+    keep_mode(&file, path);
+    Ok((spare, file))
+}
+
+/// Replace `path` with the spare after `store` has filled it. Without
+/// `keep_spare` a failure removes the spare too, since it may be what fills
+/// the disk.
+fn fill_spare<E>(
+    path: &Path,
+    keep_spare: bool,
+    map_io: impl Fn(io::Error) -> E,
+    store: impl FnOnce(&File) -> Result<(), E>,
+) -> Result<(), E> {
+    let (spare, file) = open_rewrite_spare(path).map_err(&map_io)?;
+    let stored = store(&file).and_then(|()| crate::fsclass::settle(&file).map_err(&map_io));
+    drop(file);
+    if stored.is_err() && !keep_spare {
+        let _ = std::fs::remove_file(&spare);
+    }
+    stored?;
+    publish_rewrite(&spare, path, keep_spare).map_err(map_io)
 }
 
 /// Publish `spare` as `path`.
@@ -4737,7 +4859,7 @@ pub(crate) fn publish_rewrite(spare: &Path, path: &Path, keep_spare: bool) -> io
         if hold.exists() {
             std::fs::remove_file(&hold)?;
         }
-        std::fs::rename(spare, path)?;
+        rename_over(spare, path)?;
         return Ok(());
     }
     if path.exists() {
@@ -4746,7 +4868,7 @@ pub(crate) fn publish_rewrite(spare: &Path, path: &Path, keep_spare: bool) -> io
         }
         std::fs::hard_link(path, &hold)?;
     }
-    std::fs::rename(spare, path)?;
+    rename_over(spare, path)?;
     if hold.exists() {
         std::fs::rename(&hold, spare)?;
     }
@@ -4754,7 +4876,7 @@ pub(crate) fn publish_rewrite(spare: &Path, path: &Path, keep_spare: bool) -> io
 }
 
 fn finish_open_length(file: &File) -> io::Result<()> {
-    let mut file = file.try_clone()?;
+    let mut file = file;
     let end = file.stream_position()?;
     file.set_len(end)
 }
@@ -4771,15 +4893,12 @@ fn store_frames_in(
     canonical: bool,
     bind: bool,
 ) -> Result<(), WriteError> {
-    file.try_clone()
-        .and_then(|mut file| file.seek(SeekFrom::Start(0)).map(|_| ()))
-        .map_err(WriteError::Io)?;
+    let mut out = file;
+    out.seek(SeekFrom::Start(0)).map_err(WriteError::Io)?;
     if workers < 2 {
         let mut writer = match precision {
-            Some(precision) => {
-                ConFrameWriter::with_precision(file.try_clone().map_err(WriteError::Io)?, precision)
-            }
-            None => ConFrameWriter::new(file.try_clone().map_err(WriteError::Io)?),
+            Some(precision) => ConFrameWriter::with_precision(file, precision),
+            None => ConFrameWriter::new(file),
         }
         .canonical(canonical);
         write_group(&mut writer, frames, bind)
@@ -4862,6 +4981,24 @@ fn store_pipeline_in(
             result => return result,
         }
     }
+    let mut out = file;
+    out.seek(SeekFrom::Start(0)).map_err(WriteError::Io)?;
+    pipe_groups(file, frames, workers, precision, canonical, bind)?;
+    finish_open_length(file).map_err(WriteError::Io)
+}
+
+/// Format groups of frames on `workers` threads and write them in order here.
+fn pipe_groups(
+    mut file: &File,
+    frames: &[&ConFrame],
+    workers: usize,
+    precision: Option<usize>,
+    canonical: bool,
+    bind: bool,
+) -> Result<(), WriteError> {
+    // Several groups per worker so the first one finishes early and the
+    // copy overlaps the rest. Uniform frames skip the weight scan;
+    // a mixed trajectory is packed by byte weight.
     let groups = workers.saturating_mul(4).max(workers);
     let ranges = group_frame_ranges(frames, groups);
     let pieces: Vec<&[&ConFrame]> = ranges
@@ -4869,9 +5006,11 @@ fn store_pipeline_in(
         .map(|&(start, end)| &frames[start..end])
         .collect();
     let format_threads = pipeline_format_threads(workers).min(pieces.len().max(1));
+    // Depth 2 keeps the copy on the caller's core. A deep queue lets
+    // every group finish first and the copy becomes a second pass.
     let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Result<Vec<u8>, WriteError>)>(2);
     let next_job = std::sync::atomic::AtomicUsize::new(0);
-    let result = std::thread::scope(|scope| -> Result<(), WriteError> {
+    std::thread::scope(|scope| {
         for _ in 0..format_threads {
             let tx = tx.clone();
             let pieces = &pieces;
@@ -4890,8 +5029,8 @@ fn store_pipeline_in(
             });
         }
         drop(tx);
-        let mut out = file.try_clone().map_err(WriteError::Io)?;
-        out.seek(SeekFrom::Start(0)).map_err(WriteError::Io)?;
+        // Dropped on an early return, which ends a formatter blocked in `send`.
+        let rx = rx;
         let mut next = 0usize;
         let mut pending = BTreeMap::<usize, Vec<u8>>::new();
         while next < pieces.len() {
@@ -4900,15 +5039,12 @@ fn store_pipeline_in(
                 .map_err(|err| WriteError::Io(io::Error::other(err.to_string())))?;
             pending.insert(index, part?);
             while let Some(part) = pending.remove(&next) {
-                out.write_all(&part).map_err(WriteError::Io)?;
+                file.write_all(&part).map_err(WriteError::Io)?;
                 next += 1;
             }
         }
-        out.flush().map_err(WriteError::Io)?;
-        Ok(())
-    });
-    result?;
-    finish_open_length(file).map_err(WriteError::Io)
+        file.flush().map_err(WriteError::Io)
+    })
 }
 
 /// Rewrite `path` with `frames` for a workload that keeps this trajectory name.
@@ -4931,17 +5067,9 @@ pub fn rewrite_frame_refs_to_path(
     keep_spare: bool,
 ) -> Result<(), WriteError> {
     check_frames_cell_finite(frames)?;
-    let spare = prepare_rewrite_spare(path).map_err(WriteError::Io)?;
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&spare)
-        .map_err(WriteError::Io)?;
-    store_frames_in(&file, frames, workers, precision, canonical, bind)?;
-    drop(file);
-    publish_rewrite(&spare, path, keep_spare).map_err(WriteError::Io)
+    fill_spare(path, keep_spare, WriteError::Io, |file| {
+        store_frames_in(file, frames, workers, precision, canonical, bind)
+    })
 }
 
 /// [`write_frames_to_vec_with_threads`] over borrowed frames.
@@ -5687,6 +5815,53 @@ pub(crate) fn format_group_into(
     Ok(())
 }
 
+/// Map `len` bytes at `offset`. The caller then writes to the file if the
+/// system refuses, as it can for want of address space or of map entries.
+///
+/// # Safety
+/// No other handle shortens the file or stores into these bytes meanwhile.
+pub(crate) unsafe fn map_span(file: &File, offset: u64, len: u64) -> io::Result<memmap2::MmapMut> {
+    let len = usize::try_from(len).map_err(io::Error::other)?;
+    // `memmap2` rounds the offset down to a page of this system.
+    unsafe {
+        memmap2::MmapOptions::new()
+            .offset(offset)
+            .len(len)
+            .map_mut(file)
+    }
+}
+
+/// Text one worker holds before it writes it to a file it may not map.
+const PWRITE_PACKED_BYTES: usize = if cfg!(test) { 16 << 10 } else { 4 << 20 };
+
+/// Write `group` at `offset`, a few mebibytes of whole frames at a time.
+fn pwrite_packed(
+    file: &File,
+    group: &[&ConFrame],
+    lengths: &[usize],
+    mut offset: u64,
+    precision: Option<usize>,
+    canonical: bool,
+    bind: bool,
+) -> Result<(), WriteError> {
+    let mut text = Vec::new();
+    let mut start = 0;
+    while start < group.len() {
+        let mut end = start + 1;
+        let mut len = lengths[start];
+        while end < group.len() && len + lengths[end] <= PWRITE_PACKED_BYTES {
+            len += lengths[end];
+            end += 1;
+        }
+        text.resize(len, 0);
+        format_group_into(&group[start..end], &mut text, precision, canonical, bind)?;
+        pwrite_full(file, &text, offset).map_err(WriteError::Io)?;
+        offset += len as u64;
+        start = end;
+    }
+    Ok(())
+}
+
 /// Format each group straight into its slice of `file`.
 fn place_packed(
     file: &File,
@@ -5705,54 +5880,42 @@ fn place_packed(
     if total == 0 {
         return Ok(());
     }
+    let class = FsClass::of_file(file);
+    let workers = if class == FsClass::Ordered {
+        1
+    } else {
+        workers
+    };
     let ranges = pack_frames_by_weight(lengths, workers);
-    let mut prefix = vec![0usize; lengths.len() + 1];
+    let mut prefix = vec![0u64; lengths.len() + 1];
     for (index, len) in lengths.iter().enumerate() {
-        prefix[index + 1] = prefix[index] + len;
+        prefix[index + 1] = prefix[index] + *len as u64;
     }
-    // Miri writes through `pwrite`. A real file is one mapping, and each
-    // worker fills its own range.
-    if cfg!(miri) {
-        let mut parts = Vec::with_capacity(ranges.len());
-        for &(start, end) in &ranges {
-            let part = format_group_bytes(&frames[start..end], 1, precision, canonical, bind)?;
-            if part.len() != prefix[end] - prefix[start] {
-                return Err(packed_drift());
-            }
-            parts.push(part);
-        }
-        return store_disjoint_parts(file, &parts).map_err(WriteError::Io);
-    }
+    let maps = class.maps();
     // One mapping per worker, dropped on that worker. Tearing down a single
     // 184 MB map was a serial tail after the formatters had finished.
     std::thread::scope(|scope| {
         let mut guards = Vec::with_capacity(ranges.len());
         for (thread, &(start, end)) in ranges.iter().enumerate() {
             let offset = prefix[start];
-            let span = prefix[end] - prefix[start];
+            let span = prefix[end] - offset;
             let piece = &frames[start..end];
-            let cloned = file.try_clone().map_err(WriteError::Io)?;
             guards.push(scope.spawn(move || -> Result<(), WriteError> {
                 pin_writer_worker(thread);
                 if span == 0 {
                     return Ok(());
                 }
-                let page = 4096usize;
-                let map_off = offset & !(page - 1);
-                let delta = offset - map_off;
-                let map_len = delta + span;
-                let mut map = unsafe {
-                    memmap2::MmapOptions::new()
-                        .offset(map_off as u64)
-                        .len(map_len)
-                        .map_mut(&cloned)
-                        .map_err(WriteError::Io)?
+                // SAFETY: the bytes of this group belong to this worker, and
+                // the file is not shortened while the scope runs.
+                let map = maps.then(|| unsafe { map_span(file, offset, span) });
+                let Some(Ok(mut map)) = map else {
+                    let lengths = &lengths[start..end];
+                    return pwrite_packed(file, piece, lengths, offset, precision, canonical, bind);
                 };
-                advise_shared_store(&cloned, map.as_mut_ptr(), map.len());
-                let dest = &mut map[delta..delta + span];
+                advise_shared_store(file, &map);
                 // A reused L2 buffer plus a plain or non-temporal copy was
                 // slower here than spelling straight into the fresh pages.
-                format_group_into(piece, dest, precision, canonical, bind)?;
+                format_group_into(piece, &mut map, precision, canonical, bind)?;
                 drop(map);
                 Ok(())
             }));
@@ -5785,17 +5948,25 @@ fn write_serial_frames(
     if frames.len() >= 2
         && let Some(lengths) = cached_packed_lengths(frames, 1, precision, canonical, bind)
     {
-        let (staged, file) = begin_unpublished(path)?;
-        let result = place_packed(&file, frames, &lengths, 1, precision, canonical, bind);
+        let staged = begin_unpublished(path)?;
+        let result = place_packed(
+            &staged.file,
+            frames,
+            &lengths,
+            1,
+            precision,
+            canonical,
+            bind,
+        );
         match result {
             Err(err) if is_packed_drift(&err) => invalidate_packed_lengths(),
             result => return finish_unpublished(staged, path, result),
         }
     }
-    let (staged, file) = begin_unpublished(path)?;
+    let staged = begin_unpublished(path)?;
     let mut writer = match precision {
-        Some(precision) => ConFrameWriter::with_precision(file, precision),
-        None => ConFrameWriter::new(file),
+        Some(precision) => ConFrameWriter::with_precision(&staged.file, precision),
+        None => ConFrameWriter::new(&staged.file),
     }
     .canonical(canonical);
     let result =
@@ -5836,8 +6007,8 @@ fn pipeline_frame_groups(
         for part in parts {
             formatted.push(part?);
         }
-        let (staged, file) = begin_unpublished(path)?;
-        let result = store_disjoint_parts(&file, &formatted).map_err(WriteError::Io);
+        let staged = begin_unpublished(path)?;
+        let result = store_disjoint_parts(&staged.file, &formatted).map_err(WriteError::Io);
         return finish_unpublished(staged, path, result);
     }
     // Eight workers fill the machine, so a repeat write formats straight
@@ -5850,63 +6021,23 @@ fn pipeline_frame_groups(
     if heavy
         && let Some(lengths) = cached_packed_lengths(frames, workers, precision, canonical, bind)
     {
-        let (staged, file) = begin_unpublished(path)?;
-        let result = place_packed(&file, frames, &lengths, workers, precision, canonical, bind);
+        let staged = begin_unpublished(path)?;
+        let result = place_packed(
+            &staged.file,
+            frames,
+            &lengths,
+            workers,
+            precision,
+            canonical,
+            bind,
+        );
         match result {
             Err(err) if is_packed_drift(&err) => invalidate_packed_lengths(),
             result => return finish_unpublished(staged, path, result),
         }
     }
-    // Several groups per worker so the first one finishes early and the
-    // copy overlaps the rest. Uniform frames skip the weight scan;
-    // a mixed trajectory is packed by byte weight.
-    let groups = workers.saturating_mul(4).max(workers);
-    let ranges = group_frame_ranges(frames, groups);
-    let pieces: Vec<&[&ConFrame]> = ranges
-        .iter()
-        .map(|&(start, end)| &frames[start..end])
-        .collect();
-    let format_threads = pipeline_format_threads(workers).min(pieces.len().max(1));
-    // Depth 2 keeps the copy on the caller's core. A deep queue lets
-    // every group finish first and the copy becomes a second pass.
-    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Result<Vec<u8>, WriteError>)>(2);
-    let next_job = std::sync::atomic::AtomicUsize::new(0);
-    let (staged, file) = begin_unpublished(path)?;
-    let result = std::thread::scope(|scope| {
-        for _ in 0..format_threads {
-            let tx = tx.clone();
-            let pieces = &pieces;
-            let next_job = &next_job;
-            scope.spawn(move || {
-                loop {
-                    let index = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if index >= pieces.len() {
-                        break;
-                    }
-                    let message = format_group_bytes(pieces[index], 1, precision, canonical, bind);
-                    if tx.send((index, message)).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        drop(tx);
-        let mut file = file;
-        let mut next = 0usize;
-        let mut pending = BTreeMap::<usize, Vec<u8>>::new();
-        while next < pieces.len() {
-            let (index, part) = rx
-                .recv()
-                .map_err(|err| WriteError::Io(io::Error::other(err.to_string())))?;
-            pending.insert(index, part?);
-            while let Some(part) = pending.remove(&next) {
-                file.write_all(&part).map_err(WriteError::Io)?;
-                next += 1;
-            }
-        }
-        file.flush().map_err(WriteError::Io)?;
-        Ok(())
-    });
+    let staged = begin_unpublished(path)?;
+    let result = pipe_groups(&staged.file, frames, workers, precision, canonical, bind);
     finish_unpublished(staged, path, result)
 }
 
@@ -6201,36 +6332,19 @@ fn store_disjoint_parts(file: &File, parts: &[Vec<u8>]) -> io::Result<()> {
     if total == 0 {
         return Ok(());
     }
-    if file_is_tmpfs(file) {
-        store_mapped_parts(file, parts, &offsets)
-    } else {
-        std::thread::scope(|scope| {
-            let mut guards = Vec::new();
-            for (part, at) in parts.iter().zip(offsets) {
-                let cloned = file.try_clone()?;
-                guards.push(scope.spawn(move || pwrite_full(&cloned, part, at)));
-            }
-            for guard in guards {
-                guard
-                    .join()
-                    .unwrap_or_else(|_| Err(io::Error::other("pwrite worker")))?;
-            }
-            Ok(())
-        })
+    let class = FsClass::of_file(file);
+    // SAFETY: the file has `total` bytes and only this call writes them.
+    if class == FsClass::Tmpfs
+        && let Ok(map) = unsafe { map_span(file, 0, total) }
+    {
+        store_mapped_parts(map, parts, &offsets);
+        return Ok(());
     }
+    let slices: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+    pwrite_parts(file, class, &slices)
 }
 
-fn store_mapped_parts(file: &File, parts: &[Vec<u8>], offsets: &[u64]) -> io::Result<()> {
-    let total = offsets
-        .last()
-        .copied()
-        .unwrap_or(0)
-        .saturating_add(parts.last().map(|part| part.len() as u64).unwrap_or(0));
-    let mut map = unsafe {
-        memmap2::MmapOptions::new()
-            .len(total as usize)
-            .map_mut(file)?
-    };
+fn store_mapped_parts(mut map: memmap2::MmapMut, parts: &[Vec<u8>], offsets: &[u64]) {
     let base = map.as_mut_ptr() as usize;
     std::thread::scope(|scope| {
         for (part, at) in parts.iter().zip(offsets) {
@@ -6249,7 +6363,6 @@ fn store_mapped_parts(file: &File, parts: &[Vec<u8>], offsets: &[u64]) -> io::Re
             });
         }
     });
-    Ok(())
 }
 
 fn write_group<W: Write>(
@@ -6343,19 +6456,23 @@ fn formatted_parts(
     }
 }
 
-fn pwrite_borrowed(file: &File, parts: &[&[u8]]) -> io::Result<()> {
-    let mut offset = 0u64;
-    let mut offsets = Vec::with_capacity(parts.len());
-    for part in parts {
-        offsets.push(offset);
-        offset += part.len() as u64;
+pub(crate) fn pwrite_borrowed(file: &File, parts: &[&[u8]]) -> io::Result<()> {
+    file.set_len(parts.iter().map(|part| part.len() as u64).sum())?;
+    pwrite_parts(file, FsClass::of_file(file), parts)
+}
+
+/// Write `parts` one after the other in the file, each on its own thread if
+/// `class` allows that.
+fn pwrite_parts(file: &File, class: FsClass, parts: &[&[u8]]) -> io::Result<()> {
+    if class == FsClass::Ordered {
+        return write_slices_at(file, parts);
     }
-    file.set_len(offset)?;
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
-        for (part, at) in parts.iter().zip(offsets) {
-            let file = file.try_clone()?;
-            handles.push(scope.spawn(move || pwrite_full(&file, part, at)));
+        let mut at = 0u64;
+        for part in parts {
+            handles.push(scope.spawn(move || pwrite_full(file, part, at)));
+            at += part.len() as u64;
         }
         for handle in handles {
             handle
@@ -6366,55 +6483,61 @@ fn pwrite_borrowed(file: &File, parts: &[&[u8]]) -> io::Result<()> {
     })
 }
 
-fn pwrite_full(file: &File, buf: &[u8], mut offset: u64) -> io::Result<()> {
-    if buf.is_empty() {
-        return Ok(());
-    }
-    // Miri can seek and write. `pwrite` keeps the caller's offset on a
-    // normal build; the clone does the same under Miri.
-    #[cfg(miri)]
+/// Store all of `buf` at `offset`. The cursor of a Unix file does not move.
+pub(crate) fn pwrite_full(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+    #[cfg(all(test, unix))]
+    note_pwrite(file, offset);
+    // Miri has no positioned write.
+    #[cfg(any(miri, not(any(unix, windows))))]
     {
-        use std::io::{Seek, SeekFrom, Write};
-        let mut out = file.try_clone()?;
+        let mut out = file;
         out.seek(SeekFrom::Start(offset))?;
-        out.write_all(buf)?;
-        return Ok(());
+        out.write_all(buf)
     }
-    #[cfg(all(not(miri), unix))]
+    #[cfg(all(unix, not(miri)))]
     {
-        use std::os::unix::io::AsRawFd;
-        let fd = file.as_raw_fd();
-        let mut written = 0usize;
-        while written < buf.len() {
-            let n = unsafe {
-                libc::pwrite(
-                    fd,
-                    buf[written..].as_ptr() as *const libc::c_void,
-                    buf.len() - written,
-                    offset as libc::off_t,
-                )
-            };
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err);
-            }
-            if n == 0 {
-                return Err(io::Error::new(io::ErrorKind::WriteZero, "pwrite"));
-            }
-            written += n as usize;
-            offset += n as u64;
-        }
-        Ok(())
+        std::os::unix::fs::FileExt::write_all_at(file, buf, offset)
     }
-    #[cfg(all(not(miri), windows))]
+    #[cfg(all(windows, not(miri)))]
     {
         use std::os::windows::fs::FileExt;
-        file.seek_write(buf, offset)?;
-        Ok(())
+        write_all_with(buf, offset, |rest, at| file.seek_write(rest, at))
     }
+}
+
+/// Device and inode, offset, and thread of a [`pwrite_full`].
+#[cfg(all(test, unix))]
+type Pwrite = ((u64, u64), u64, std::thread::ThreadId);
+#[cfg(all(test, unix))]
+static PWRITES: std::sync::Mutex<Vec<Pwrite>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(all(test, unix))]
+fn note_pwrite(file: &File, offset: u64) {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata().unwrap();
+    let thread = std::thread::current().id();
+    let note = ((meta.dev(), meta.ino()), offset, thread);
+    PWRITES.lock().unwrap().push(note);
+}
+
+/// Repeat a positioned `write` until all of `buf` is stored. Windows has no
+/// `write_all_at`.
+#[cfg(any(windows, test))]
+fn write_all_with(
+    buf: &[u8],
+    offset: u64,
+    write: impl Fn(&[u8], u64) -> io::Result<usize>,
+) -> io::Result<()> {
+    let mut at = 0;
+    while at < buf.len() {
+        match write(&buf[at..], offset + at as u64) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => at += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 /// Serializes `frames` to a CON string. No file is created.
@@ -6907,6 +7030,849 @@ mod publish_on_every_host {
             .filter(|name| name.starts_with(".readcon-write-") || name.ends_with(".rewrite"))
             .collect();
         assert!(names.is_empty(), "scratch left behind: {names:?}");
+    }
+}
+
+#[cfg(test)]
+mod publish_tests {
+    use super::*;
+    use crate::fsclass::forced;
+    #[cfg(unix)]
+    use std::path::PathBuf;
+
+    #[cfg(unix)]
+    pub(super) fn scratches(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains(".readcon-write-"))
+            .collect()
+    }
+
+    #[test]
+    fn names_in_one_process_differ() {
+        let dir = Path::new("dir");
+        assert_ne!(scratch_name(dir), scratch_name(dir));
+    }
+
+    #[test]
+    fn a_scratch_name_in_use_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let taken = dir.path().join("taken");
+        std::fs::write(&taken, b"keep").unwrap();
+        let err = create_scratch(&taken, true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        #[cfg(target_os = "linux")]
+        if let Some(file) = open_unnamed(dir.path()) {
+            let dest = dir.path().join("dest");
+            for dest in [None, Some(dest.as_path())] {
+                let err = link_unnamed(&file, &taken, dest).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+            }
+            assert!(!dest.exists());
+        }
+        assert_eq!(std::fs::read(&taken).unwrap(), b"keep");
+    }
+
+    /// How often `body` does something in `mask` to a scratch name in `dir`.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    fn scratch_events(dir: &Path, mask: u32, body: impl FnOnce()) -> usize {
+        use std::os::fd::FromRawFd;
+        let name = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(unsafe { libc::inotify_add_watch(fd, name.as_ptr(), mask) } >= 0);
+        let mut events = unsafe { File::from_raw_fd(fd) };
+        body();
+        let mut seen = [0u8; 4096];
+        let n = events.read(&mut seen).unwrap_or(0);
+        let mark = b".readcon-write-";
+        seen[..n].windows(mark.len()).filter(|w| w == mark).count()
+    }
+
+    /// Closing a second descriptor can take the only report of a failed
+    /// writeback, so the staged one is the only one.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn slices_are_stored_through_the_staged_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        // The close keeps two opens from being reported as one, and the only
+        // one has the final name.
+        let mask = libc::IN_OPEN | libc::IN_CLOSE_WRITE;
+        let events = scratch_events(dir.path(), mask, || {
+            let out = dir.path().join("out");
+            publish_ranked_slices(&out, &[b"ab", b"c"], false, false).unwrap();
+        });
+        assert_eq!(events, 1);
+    }
+
+    /// The first publish links the file under its name. The second replaces it.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn a_new_file_needs_no_scratch_name() {
+        let dir = tempfile::tempdir().unwrap();
+        if open_unnamed(dir.path()).is_none() {
+            return;
+        }
+        let path = dir.path().join("out.con");
+        for text in [b"new", b"old"] {
+            let events = scratch_events(dir.path(), libc::IN_CREATE, || {
+                publish_new(&path, |err| err, |file| file.write_all(text)).unwrap();
+            });
+            assert_eq!(events, usize::from(text == b"old"));
+            assert_eq!(std::fs::read(&path).unwrap(), text);
+        }
+        assert!(scratches(dir.path()).is_empty());
+    }
+
+    #[cfg(all(target_os = "linux", not(any(miri, tsan_run))))]
+    fn blocked_signals() -> [bool; 2] {
+        unsafe {
+            let mut set = std::mem::zeroed::<libc::sigset_t>();
+            libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &mut set);
+            [libc::SIGINT, libc::SIGCHLD].map(|signal| libc::sigismember(&set, signal) == 1)
+        }
+    }
+
+    /// What `in_child` returns, and whether its child wrote to this memory.
+    #[cfg(all(target_os = "linux", not(any(miri, tsan_run))))]
+    fn run_in_child() -> (i32, bool) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let parent = std::process::id();
+        let shared = AtomicU32::new(parent);
+        let before = blocked_signals();
+        let code = in_child(|| {
+            shared.store(unsafe { libc::getpid() } as u32, Ordering::Relaxed);
+            if blocked_signals() == [true; 2] {
+                libc::ENOSPC
+            } else {
+                0
+            }
+        });
+        assert_eq!(blocked_signals(), before);
+        (code.unwrap(), shared.into_inner() != parent)
+    }
+
+    #[cfg(all(target_os = "linux", not(any(miri, tsan_run))))]
+    #[test]
+    fn a_child_uses_the_memory_of_its_parent() {
+        assert_eq!(run_in_child(), (libc::ENOSPC, child_may_share_memory()));
+    }
+
+    /// Run `body` where a `clone` that shares memory is refused, as in some
+    /// sandboxes. `None` where such a filter cannot be installed.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        not(any(miri, tsan_run))
+    ))]
+    fn without_clone<T: Send + 'static>(body: fn() -> T) -> Option<T> {
+        let step = |code: u32, k: u32, jt, jf| libc::sock_filter {
+            code: code as u16,
+            jt,
+            jf,
+            k,
+        };
+        // The filter ends with the thread that installs it.
+        let thread = std::thread::spawn(move || {
+            let (load, ret) = (libc::BPF_LD | libc::BPF_ABS, libc::BPF_RET);
+            // `seccomp_data` starts with the call and has its first argument at 16.
+            let mut filter = [
+                step(load, 0, 0, 0),
+                step(libc::BPF_JMP | libc::BPF_JEQ, libc::SYS_clone as u32, 0, 3),
+                step(load, 16, 0, 0),
+                step(libc::BPF_JMP | libc::BPF_JSET, libc::CLONE_VM as u32, 0, 1),
+                step(ret, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32, 0, 0),
+                step(ret, libc::SECCOMP_RET_ALLOW, 0, 0),
+            ];
+            let program = libc::sock_fprog {
+                len: filter.len() as u16,
+                filter: filter.as_mut_ptr(),
+            };
+            let (own, mode) = (libc::PR_SET_NO_NEW_PRIVS, libc::SECCOMP_MODE_FILTER);
+            let refused = unsafe {
+                libc::prctl(own, 1, 0, 0, 0) == 0
+                    && libc::prctl(libc::PR_SET_SECCOMP, mode, &program) == 0
+            };
+            refused.then(body)
+        });
+        thread.join().unwrap()
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        not(any(miri, tsan_run))
+    ))]
+    #[test]
+    fn a_child_is_forked_where_clone_is_refused() {
+        if let Some(ran) = without_clone(run_in_child) {
+            assert_eq!(ran, (libc::ENOSPC, false));
+        }
+    }
+
+    /// Another wait takes the child first, as one for any child can. The
+    /// destination was already replaced then, so an error would be wrong.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        not(any(miri, tsan_run))
+    ))]
+    #[test]
+    fn a_child_that_another_wait_took_still_reports() {
+        fn check() {
+            let die = || unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+            let runs: [(&dyn Fn() -> i32, _); _] = [
+                (&|| libc::ENOSPC, Some(libc::ENOSPC)),
+                (&|| 0, Some(0)),
+                (&die, None),
+            ];
+            for (run, expect) in runs {
+                for taken in [false, true] {
+                    let own = AtomicI32::new(Child::NOTHING);
+                    let child = Child::start(&run, &own).unwrap();
+                    if taken {
+                        let null = std::ptr::null_mut();
+                        let pid = unsafe { libc::waitpid(child.pid, null, libc::__WALL) };
+                        assert_eq!(pid, child.pid);
+                    }
+                    assert_eq!(child.wait().ok(), expect);
+                }
+            }
+        }
+        check();
+        without_clone(check);
+    }
+
+    /// The parent is killed while its child waits. The child then goes on and
+    /// reads the parent's memory.
+    #[cfg(all(target_os = "linux", not(any(miri, tsan_run))))]
+    #[test]
+    fn a_child_outlives_a_killed_parent() {
+        use std::os::fd::AsRawFd;
+        let (mut started, tell_started) = std::io::pipe().unwrap();
+        let (wait, mut go_on) = std::io::pipe().unwrap();
+        let (mut finished, tell_finished) = std::io::pipe().unwrap();
+        let text = vec![b'x'; 8192];
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            let text = text.clone();
+            let _ = in_child(|| unsafe {
+                let mut byte = 0u8;
+                libc::write(tell_started.as_raw_fd(), text.as_ptr().cast(), 1);
+                libc::read(wait.as_raw_fd(), (&raw mut byte).cast(), 1);
+                libc::write(tell_finished.as_raw_fd(), text.as_ptr().cast(), text.len());
+                0
+            });
+            unsafe { libc::_exit(0) };
+        }
+        let mut seen = vec![0u8; text.len()];
+        started.read_exact(&mut seen[..1]).unwrap();
+        let mut status = 0;
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, &mut status, 0);
+        }
+        assert!(libc::WIFSIGNALED(status));
+        go_on.write_all(b"g").unwrap();
+        finished.read_exact(&mut seen).unwrap();
+        assert_eq!(seen, text);
+    }
+
+    /// A wait for any child, as in the `SIGCHLD` handler of an event loop,
+    /// does not collect the child, nor does the kernel where the signal is
+    /// ignored. A forked child has no such protection. Each case runs in a
+    /// process of its own, so the other tests keep their children.
+    #[cfg(all(target_os = "linux", not(any(miri, tsan_run))))]
+    #[test]
+    fn a_child_is_left_for_its_own_parent_to_collect() {
+        if !run_in_child().1 {
+            return;
+        }
+        for (handler, flags) in [
+            (libc::SIG_DFL, 0),
+            (libc::SIG_IGN, 0),
+            (libc::SIG_DFL, libc::SA_NOCLDWAIT),
+        ] {
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0);
+            let mut status = 0;
+            unsafe {
+                if pid == 0 {
+                    let mut action = std::mem::zeroed::<libc::sigaction>();
+                    action.sa_sigaction = handler;
+                    action.sa_flags = flags;
+                    let set = libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut());
+                    let mut info = std::mem::zeroed();
+                    let own = AtomicI32::new(Child::NOTHING);
+                    let taken = Child::start(&|| 0, &own).is_err()
+                        || libc::waitid(libc::P_ALL, 0, &mut info, libc::WEXITED) == 0;
+                    let code = in_child(|| libc::ENOSPC).ok();
+                    let failed = set != 0 || taken || code != Some(libc::ENOSPC);
+                    libc::_exit(i32::from(failed));
+                }
+                assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            }
+            assert!(libc::WIFEXITED(status));
+            assert_eq!(libc::WEXITSTATUS(status), 0, "{handler} {flags}");
+        }
+    }
+
+    /// `write` stores one byte, then is interrupted, then stores the rest.
+    #[test]
+    fn a_short_or_interrupted_write_goes_on() {
+        let stored = std::cell::RefCell::new(Vec::new());
+        let calls = std::cell::Cell::new(0);
+        write_all_with(b"abcde", 7, |rest, at| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let n = if calls.get() == 1 { 1 } else { rest.len() };
+            stored.borrow_mut().push((at, rest[..n].to_vec()));
+            Ok(n)
+        })
+        .unwrap();
+        assert_eq!(
+            *stored.borrow(),
+            [(7, b"a".to_vec()), (8, b"bcde".to_vec())]
+        );
+        let full = write_all_with(b"a", 0, |_, _| Ok(0)).unwrap_err();
+        assert_eq!(full.kind(), io::ErrorKind::WriteZero);
+    }
+
+    fn store(dest: &Path) -> io::Result<()> {
+        publish_or_truncate(dest, |err| err, |file| file.write_all(b"new"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_with_one_name_is_replaced() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        store(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        std::fs::write(&path, b"previous").unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o640)).unwrap();
+        let mut reader = File::open(&path).unwrap();
+        store(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o640);
+        let mut seen = Vec::new();
+        reader.read_to_end(&mut seen).unwrap();
+        assert_eq!(seen, b"previous");
+        assert_eq!(scratches(dir.path()), Vec::<PathBuf>::new());
+    }
+
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn a_file_that_a_rename_would_change_is_written_in_place() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let old = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"previous").unwrap();
+            path
+        };
+        let number = |path: &Path| std::fs::metadata(path).unwrap().ino();
+
+        let (target, missing) = (old("target"), dir.path().join("missing"));
+        let link = dir.path().join("link");
+        for target in [&target, &missing] {
+            symlink(target, &link).unwrap();
+            store(&link).unwrap();
+            assert!(link.is_symlink());
+            assert_eq!(std::fs::read(target).unwrap(), b"new");
+            std::fs::remove_file(&link).unwrap();
+        }
+
+        let (path, other) = (old("name"), dir.path().join("other"));
+        std::fs::hard_link(&path, &other).unwrap();
+        store(&path).unwrap();
+        assert_eq!(std::fs::read(&other).unwrap(), b"new");
+        assert_eq!(number(&path), number(&other));
+
+        let full = store(Path::new("/dev/full")).unwrap_err();
+        assert_eq!(full.raw_os_error(), Some(libc::ENOSPC));
+
+        let pipe = dir.path().join("pipe");
+        let name = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let reader = std::thread::spawn({
+            let pipe = pipe.clone();
+            move || std::fs::read(pipe).unwrap()
+        });
+        store(&pipe).unwrap();
+        assert_eq!(reader.join().unwrap(), b"new");
+
+        // Permissions do not stop root.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
+        };
+        let shut = dir.path().join("shut");
+        std::fs::create_dir(&shut).unwrap();
+        let (path, fixed) = (old("shut/out"), old("fixed"));
+        let before = number(&path);
+        mode(&shut, 0o500);
+        mode(&fixed, 0o400);
+        let (written, refused) = (store(&path), store(&fixed));
+        mode(&shut, 0o700);
+        written.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(number(&path), before);
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&fixed).unwrap(), b"previous");
+        assert_eq!(scratches(dir.path()), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_rename_that_is_refused_for_a_moment_is_tried_again() {
+        use io::ErrorKind::{ExecutableFileBusy, NotFound, PermissionDenied};
+        let run = |refusals: usize, kind: io::ErrorKind| {
+            let (mut calls, mut waits) = (0, 0);
+            let rename = || {
+                calls += 1;
+                if calls <= refusals {
+                    Err(kind.into())
+                } else {
+                    Ok(())
+                }
+            };
+            let done = retry_busy(rename, |_| waits += 1);
+            (done.is_ok(), calls, waits)
+        };
+        assert_eq!(run(0, PermissionDenied), (true, 1, 0));
+        assert_eq!(run(3, PermissionDenied), (true, 4, 3));
+        assert_eq!(run(3, ExecutableFileBusy), (true, 4, 3));
+        assert_eq!(run(9, PermissionDenied), (false, 4, 3));
+        assert_eq!(run(1, NotFound), (false, 1, 0));
+    }
+
+    #[test]
+    fn a_remote_file_has_a_name_before_it_is_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.con");
+        let named = |class| {
+            forced(class, None, || Unpublished::create(&path))
+                .unwrap()
+                .scratch
+                .is_some()
+        };
+        assert!(named(FsClass::Network));
+        assert_eq!(
+            [FsClass::Local, FsClass::Parallel].map(named),
+            [open_unnamed(dir.path()).is_none(); 2]
+        );
+    }
+
+    /// A client reads a page that a write covers in part only for a file
+    /// that is open for reading too.
+    #[test]
+    fn a_remote_store_is_open_for_writing_only() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.con");
+        let reads = |class| {
+            let staged = forced(class, None, || Unpublished::create(&path)).unwrap();
+            (&staged.file).read(&mut [0]).is_ok()
+        };
+        assert!(!reads(FsClass::Network));
+        assert!(reads(FsClass::Local));
+        // Nothing is known of the filesystem of the first file.
+        let first = forced(FsClass::Network, None, || Unpublished::named(&path, true));
+        assert!((&first.unwrap().file).read(&mut [0]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_publish_returns_its_errno() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.con");
+        std::fs::create_dir(&path).unwrap();
+        let err = publish_new(&path, |err| err, |file| file.write_all(b"new")).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EISDIR), "{err}");
+        assert_eq!(scratches(dir.path()), Vec::<PathBuf>::new());
+    }
+
+    /// An unnamed and a named scratch both take the umask.
+    #[cfg(unix)]
+    #[test]
+    fn a_published_file_has_the_mode_of_a_created_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |name: &str| {
+            let meta = std::fs::metadata(dir.path().join(name)).unwrap();
+            meta.permissions().mode() & 0o777
+        };
+        File::create(dir.path().join("created")).unwrap();
+        publish_new(&dir.path().join("unnamed"), |err| err, |_| Ok(())).unwrap();
+        publish_bytes(&dir.path().join("named"), b"").unwrap();
+        assert_eq!(mode("unnamed"), mode("created"));
+        assert_eq!(mode("named"), mode("created"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_file_keeps_its_mode() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private.con");
+        let link = dir.path().join("link.con");
+        let create = |mode| {
+            let _ = std::fs::remove_file(&path);
+            File::create(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let slices = |rewrite| publish_ranked_slices(&path, &[b"new"], rewrite, true);
+        let writes: [(&str, &dyn Fn() -> io::Result<()>); _] = [
+            ("unnamed", &|| publish_new(&path, |err| err, |_| Ok(()))),
+            ("named", &|| publish_bytes(&path, b"new")),
+            ("ranked", &|| slices(false)),
+            ("new spare", &|| slices(true)),
+            ("parked spare", &|| slices(true)),
+        ];
+        for (label, write) in writes {
+            for kept in [0o640, 0o600] {
+                create(kept);
+                write().unwrap();
+                assert_eq!(mode(&path), kept, "{label}");
+            }
+        }
+        create(0o400);
+        publish_bytes(&path, b"new").unwrap();
+        assert_eq!(mode(&path), 0o600);
+        symlink(&path, &link).unwrap();
+        publish_bytes(&link, b"new").unwrap();
+        assert_eq!(mode(&link), 0o600);
+    }
+
+    /// The group of a project directory is often not the first one of its user.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_replaced_file_keeps_its_group() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("project.con");
+        File::create(&path).unwrap();
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let groups = status.lines().find_map(|line| line.strip_prefix("Groups:"));
+        let own = std::fs::metadata(&path).unwrap().gid();
+        let other = groups
+            .unwrap()
+            .split_whitespace()
+            .map(|gid| gid.parse().unwrap())
+            .find(|&gid: &u32| gid != own && chown(&path, None, Some(gid)).is_ok());
+        // A user with one group cannot make such a file.
+        let Some(other) = other else { return };
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        publish_bytes(&path, b"new").unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!((meta.gid(), meta.mode() & 0o777), (other, 0o640));
+    }
+
+    /// The formatters are still blocked in `send` when the first write fails.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_disk_ends_a_threaded_write() {
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let text = include_str!("../resources/test/tiny_cuh2.con");
+            let frame = crate::iterators::ConFrameIterator::new(text)
+                .next()
+                .unwrap()
+                .unwrap();
+            let frames = vec![&frame; 200];
+            let full = File::options().write(true).open("/dev/full").unwrap();
+            done.send(pipe_groups(&full, &frames, 8, None, false, false))
+        });
+        let limit = std::time::Duration::from_secs(60);
+        match wait.recv_timeout(limit).expect("the write returns") {
+            Err(WriteError::Io(err)) => assert_eq!(err.raw_os_error(), Some(libc::ENOSPC)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The hold name has the old spare after a crash between two renames.
+    #[test]
+    fn a_rewrite_uses_a_spare_and_then_a_held_one() {
+        for (spare, hold, text) in [
+            (None, None, ""),
+            (Some("spare"), None, "spare"),
+            (None, Some("hold"), "hold"),
+            (Some("spare"), Some("hold"), "spare"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("out");
+            let (spare_name, hold_name) = rewrite_names(&path).unwrap();
+            for (name, old) in [(&spare_name, spare), (&hold_name, hold)] {
+                if let Some(old) = old {
+                    std::fs::write(name, old).unwrap();
+                }
+            }
+            let (opened, _file) = open_rewrite_spare(&path).unwrap();
+            assert_eq!(std::fs::read_to_string(opened).unwrap(), text);
+            assert!(!hold_name.exists());
+        }
+    }
+}
+
+/// Every write path with a filesystem that must not be mapped, or a map
+/// that the system refuses.
+#[cfg(test)]
+mod network_files {
+    #[cfg(unix)]
+    use super::publish_tests::scratches;
+    use super::*;
+    use crate::fsclass::forced;
+
+    fn frame(n: usize) -> ConFrame {
+        let mut builder = ConFrameBuilder::new([10.0; 3], [90.0; 3]);
+        for i in 0..n {
+            let x = i as f64 / 97.0;
+            builder.add_atom("Cu", x, x + 0.1, -x, [false; 3], i as u64, 63.546);
+        }
+        builder.build().unwrap()
+    }
+
+    /// `pwrite` works on a handle without read access and a shared map
+    /// fails with `EACCES`.
+    fn write_only(path: &Path) -> File {
+        File::create(path).unwrap()
+    }
+
+    #[test]
+    fn packed_frames_are_written_without_a_map() {
+        let dir = tempfile::tempdir().unwrap();
+        // The first three frames share one buffer. The last is longer than
+        // that buffer.
+        let frames = [150, 1, 7, 600].map(frame);
+        let refs: Vec<&ConFrame> = frames.iter().collect();
+        let texts: Vec<Vec<u8>> = refs
+            .iter()
+            .map(|frame| format_group_bytes(&[frame], 1, None, false, false).unwrap())
+            .collect();
+        let lengths: Vec<usize> = texts.iter().map(Vec::len).collect();
+        assert!(lengths[..3].iter().sum::<usize>() < PWRITE_PACKED_BYTES);
+        assert!(lengths[3] > PWRITE_PACKED_BYTES);
+        for (class, workers) in [
+            (FsClass::Network, 1),
+            (FsClass::Network, 3),
+            (FsClass::Local, 3),
+        ] {
+            let path = dir.path().join("packed.con");
+            let file = write_only(&path);
+            forced(class, None, || {
+                place_packed(&file, &refs, &lengths, workers, None, false, false).unwrap();
+            });
+            assert!(std::fs::read(&path).unwrap() == texts.concat(), "{workers}");
+        }
+        // A stale price is still reported as drift.
+        let mut stale = lengths.clone();
+        stale[1] += 1;
+        let file = write_only(&dir.path().join("stale.con"));
+        let err = forced(FsClass::Network, None, || {
+            place_packed(&file, &refs, &stale, 1, None, false, false).unwrap_err()
+        });
+        assert!(is_packed_drift(&err), "{err}");
+    }
+
+    /// One atom leaves one worker, and the pipeline needs a thread to
+    /// format beside the one that writes.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn coordinate_rows_are_written_without_a_map() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in [1, 2, 3, 4097] {
+            let frame = frame(n);
+            let serial = write_frames_to_vec(std::slice::from_ref(&frame)).unwrap();
+            for (class, workers) in [
+                (FsClass::Network, 1),
+                (FsClass::Network, 2),
+                (FsClass::Network, 8),
+                (FsClass::Local, 2),
+                (FsClass::Local, 8),
+            ] {
+                let path = dir.path().join("rows.con");
+                let mut writer = ConFrameWriter::new(Vec::<u8>::new())
+                    .parallel_atoms(workers)
+                    .map_rows(true)
+                    .mapped_file(write_only(&path));
+                forced(class, None, || {
+                    writer.write_frame(&frame).unwrap();
+                });
+                drop(writer);
+                let got = std::fs::read(&path).unwrap();
+                assert!(got == serial, "n={n} workers={workers}");
+            }
+        }
+    }
+
+    #[test]
+    fn parts_are_stored_without_a_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("parts");
+        let file = write_only(&path);
+        let parts = [b"ab".to_vec(), Vec::new(), b"cde".to_vec()];
+        forced(FsClass::Tmpfs, None, || store_disjoint_parts(&file, &parts)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"abcde");
+    }
+
+    /// The OrangeFS client drops a range when the next write is before it.
+    #[cfg(unix)]
+    #[test]
+    fn an_ordered_file_is_written_from_front_to_back() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let frames: Vec<ConFrame> = (0..8).map(|_| frame(200)).collect();
+        let refs: Vec<&ConFrame> = frames.iter().collect();
+        let lengths = packed_frame_lengths(&refs, 4, None, false, false).unwrap();
+        let text = format_group_bytes(&refs, 1, None, false, false).unwrap();
+        let check = |label: &str, want: &[u8], write: &dyn Fn(&File) -> io::Result<()>| {
+            let threads = |class| {
+                let _ = std::fs::remove_file(&path);
+                let file = write_only(&path);
+                let meta = file.metadata().unwrap();
+                let id = (meta.dev(), meta.ino());
+                let take = || -> Vec<_> {
+                    let mut noted = PWRITES.lock().unwrap();
+                    noted.extract_if(.., |note| note.0 == id).collect()
+                };
+                // A removed file of another test may have had this inode.
+                take();
+                forced(class, None, || write(&file)).unwrap();
+                assert!(std::fs::read(&path).unwrap() == want, "{label}");
+                let mine = take();
+                let sorted = mine.is_sorted_by_key(|note| note.1);
+                let threads: std::collections::HashSet<_> =
+                    mine.iter().map(|note| note.2).collect();
+                (sorted, threads.len())
+            };
+            assert!(threads(FsClass::Parallel).1 > 1, "{label}");
+            let (sorted, threads) = threads(FsClass::Ordered);
+            assert!(sorted && threads <= 1, "{label}");
+        };
+        check("groups", &text, &|file| {
+            place_packed(file, &refs, &lengths, 4, None, false, false).map_err(io::Error::other)
+        });
+        let parts: Vec<Vec<u8>> = text.chunks(5000).map(<[u8]>::to_vec).collect();
+        check("parts", &text, &|file| store_disjoint_parts(file, &parts));
+        let slices: Vec<&[u8]> = text.chunks(5000).collect();
+        check("slices", &text, &|file| pwrite_borrowed(file, &slices));
+        // A CON-bin writer splits frames that start with one title.
+        let one = String::from_utf8(text[..lengths[0]].to_vec()).unwrap();
+        let titled = format!("title{one}").repeat(8);
+        let columns = |file: &File, threads| {
+            let mut file = file.try_clone()?;
+            crate::conbin::write_conbin_body(&mut file, &titled, false, 4096, threads)
+                .map(drop)
+                .map_err(io::Error::other)
+        };
+        columns(&write_only(&path), 1).unwrap();
+        let conbin = std::fs::read(&path).unwrap();
+        check("columns", &conbin, &|file| columns(file, 4));
+    }
+
+    /// A quota error that arrives when the data is stored keeps the
+    /// previous file.
+    #[cfg(unix)]
+    #[test]
+    fn a_late_write_error_is_returned_before_the_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.con");
+        std::fs::write(&path, b"keep").unwrap();
+        let frame = frame(3);
+        let check = |label: &str, write: &dyn Fn() -> io::Result<()>| {
+            let err = forced(FsClass::Network, Some(libc::EDQUOT), write).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::EDQUOT), "{label}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"keep", "{label}");
+            assert_eq!(crate::fsclass::count_names(dir.path()), 1, "{label}");
+        };
+        let io_error = |err: WriteError| match err {
+            WriteError::Io(err) => err,
+            other => panic!("{other}"),
+        };
+        check("bytes", &|| publish_bytes(&path, b"new"));
+        check("frames", &|| {
+            write_frame_refs_to_path(&path, &[&frame], 1, None, false, false).map_err(io_error)
+        });
+        check("shared store", &|| {
+            publish_ranked_slices(&path, &[b"new"], false, false)
+        });
+        check("slices into the spare", &|| {
+            publish_ranked_slices(&path, &[b"new"], true, false)
+        });
+        check("frames into the spare", &|| {
+            rewrite_frame_refs_to_path(&path, &[&frame], 1, None, false, false, false)
+                .map_err(io_error)
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_late_error_of_a_direct_writer_is_returned() {
+        use crate::extxyz_scan::{extxyz_path_with_threads, tables_from_extxyz_bytes};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let source = dir.path().join("in.con");
+        std::fs::write(&source, write_frames_to_vec(&[frame(2)]).unwrap()).unwrap();
+        let frames = |count: usize, atoms: usize| {
+            let frame = format!(
+                "{atoms}\nLattice=\"9 0 0 0 9 0 0 0 9\" Properties=species:S:1:pos:R:3 pbc=\"T T T\"\n{}",
+                "Cu 0.5 1.5 2.5\n".repeat(atoms)
+            );
+            tables_from_extxyz_bytes(frame.repeat(count).as_bytes()).unwrap()
+        };
+        let extxyz = |count, atoms, workers| {
+            let tables = frames(count, atoms);
+            let pos = tables.columns.iter().find(|c| c.name == "pos").unwrap();
+            let mut pos = pos.clone();
+            pos.real.clone_from(&tables.positions);
+            extxyz_path_with_threads(&path, count, atoms, &tables.cell, &[&pos], workers).is_ok()
+        };
+        let writers: [(&str, &dyn Fn() -> bool); _] = [
+            ("gzip", &|| {
+                crate::compression::write_gzip_members_n(&path, b"text", 1).is_ok()
+            }),
+            #[cfg(feature = "zstd")]
+            ("zstd", &|| {
+                crate::compression::write_zstd_members_n(&path, b"text", 1).is_ok()
+            }),
+            ("conversion", &|| {
+                crate::convert::convert_path_to_con(&source, &path).is_ok()
+            }),
+            ("extxyz tables", &|| {
+                crate::extxyz_scan::write_extxyz_path(&path, &frames(1, 2)).is_ok()
+            }),
+            ("extxyz serial", &|| extxyz(1, 2, 1)),
+            ("extxyz frames", &|| extxyz(4, 2, 2)),
+            ("extxyz atoms", &|| extxyz(1, 4096, 2)),
+        ];
+        for (label, write) in writers {
+            assert!(forced(FsClass::Network, None, write), "{label}");
+            let old = std::fs::read(&path).unwrap();
+            assert!(!old.is_empty(), "{label}");
+            std::fs::write(&path, b"old").unwrap();
+            assert!(!forced(FsClass::Network, Some(libc::EIO), write), "{label}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"old", "{label}");
+            assert_eq!(scratches(dir.path()), Vec::<std::path::PathBuf>::new());
+            assert!(forced(FsClass::Network, None, write), "{label}");
+            assert!(std::fs::read(&path).unwrap() == old, "{label}");
+        }
+        // These rows go to a file that the caller has opened.
+        let rows = || {
+            ConFrameWriter::new(Vec::<u8>::new())
+                .mapped_file(File::create(&path).unwrap())
+                .write_frame(&frame(2))
+                .is_ok()
+        };
+        assert!(forced(FsClass::Network, None, rows));
+        assert!(!forced(FsClass::Network, Some(libc::EIO), rows));
     }
 }
 

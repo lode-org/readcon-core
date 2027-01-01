@@ -335,6 +335,10 @@ fn parse_expr(s: &str) -> Result<(f64, Dimension), ParseError> {
     Ok((factor, dim))
 }
 
+fn is_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte > 127
+}
+
 fn parse_atom(s: &str) -> Result<(f64, Dimension, usize), ParseError> {
     let bytes = s.as_bytes();
     if bytes.is_empty() {
@@ -363,9 +367,7 @@ fn parse_atom(s: &str) -> Result<(f64, Dimension, usize), ParseError> {
     }
     // identifier [ ^ number ]
     let mut j = 0;
-    while j < bytes.len()
-        && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] > 127)
-    {
+    while j < bytes.len() && is_name_byte(bytes[j]) {
         j += 1;
     }
     if j == 0 {
@@ -409,7 +411,7 @@ fn apply_power(f: f64, d: Dimension, rest: &str) -> Result<(f64, Dimension, usiz
         if neg {
             p = -p;
         }
-        return Ok((f.powf(p), d.pow(p), k));
+        return Ok((rgsafemath_core::pow_certified(f, p), d.pow(p), k));
     }
     Ok((f, d, 0))
 }
@@ -619,14 +621,43 @@ pub const NATURAL_TIME_UNIT: &str = "(u*Å^2/eV)^0.5";
 /// as an alias of [`NATURAL_TIME_UNIT`], not as the spelling a new frame uses.
 pub const HISTORICAL_NATURAL_TIME: &str = "(amu*angstrom^2/eV)^0.5";
 
-fn is_natural_time(compact: &str) -> bool {
-    compact == NATURAL_TIME_UNIT || compact == HISTORICAL_NATURAL_TIME
+/// Any spelling of CON-units.5, with every alias of CON-units.16 for the mass,
+/// the length, and the energy.
+/// Whitespace around the unit, and ASCII spaces and tabs inside it, are ignored.
+pub fn is_natural_time_spelling(unit: &str) -> bool {
+    let unit = unit.trim();
+    if unit == NATURAL_TIME_UNIT || unit == HISTORICAL_NATURAL_TIME {
+        return true;
+    }
+    if !unit.starts_with('(') {
+        return false;
+    }
+    // The longest spelling, `(dalton*angstrom^2/eV)^0.5`, has 26 bytes.
+    let mut compact = [0; 26];
+    let mut len = 0;
+    for byte in unit.bytes().filter(|b| !matches!(b, b' ' | b'\t')) {
+        let Some(slot) = compact.get_mut(len) else {
+            return false;
+        };
+        *slot = byte;
+        len += 1;
+    }
+    matches!(
+        std::str::from_utf8(&compact[..len]).map(natural_time_names),
+        Ok(Some(["amu" | "u", "angstrom", "eV"]))
+    )
 }
 
-/// Both spellings of CON-units.5, ignoring ASCII spaces and tabs.
-pub fn is_natural_time_spelling(unit: &str) -> bool {
-    let compact: String = unit.chars().filter(|c| !c.is_whitespace()).collect();
-    is_natural_time(&compact)
+/// The preferred names in `(mass*length^2/energy)^0.5`.
+fn natural_time_names(compact: &str) -> Option<[&'static str; 3]> {
+    let inner = compact.strip_prefix('(')?.strip_suffix(")^0.5")?;
+    let (mass, rest) = inner.split_once('*')?;
+    let (length, energy) = rest.split_once("^2/")?;
+    Some([
+        preferred_atom(mass)?,
+        preferred_atom(length)?,
+        preferred_atom(energy)?,
+    ])
 }
 
 pub fn default_v3_units_json() -> serde_json::Value {
@@ -678,9 +709,7 @@ pub fn canonicalize_unit_expression_for_version(
     if trimmed.is_empty() {
         return Err(ParseError::ValidationError("empty unit".into()));
     }
-    let _ = unit_conversion_factor_for_version(spec_version, trimmed, trimmed)?;
-    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-    if is_natural_time(&compact) {
+    if is_natural_time_spelling(trimmed) {
         return Ok(if spec_version >= 4 {
             NATURAL_TIME_UNIT
         } else {
@@ -688,6 +717,8 @@ pub fn canonicalize_unit_expression_for_version(
         }
         .to_string());
     }
+    let _ = unit_conversion_factor_for_version(spec_version, trimmed, trimmed)?;
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
     let mut out = String::new();
     let bytes = compact.as_bytes();
     let mut i = 0;
@@ -710,7 +741,7 @@ pub fn canonicalize_unit_expression_for_version(
             continue;
         }
         let start = i;
-        while i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] > 127) {
+        while i < bytes.len() && is_name_byte(bytes[i]) {
             i += 1;
         }
         if start == i {
@@ -721,17 +752,7 @@ pub fn canonicalize_unit_expression_for_version(
         let atom = &compact[start..i];
         out.push_str(preferred_atom(atom).unwrap_or(atom));
     }
-    let rendered = out.split_whitespace().collect::<Vec<_>>().join(" ");
-    let rendered_compact: String = rendered.chars().filter(|c| !c.is_whitespace()).collect();
-    if is_natural_time(&rendered_compact) {
-        return Ok(if spec_version >= 4 {
-            NATURAL_TIME_UNIT
-        } else {
-            HISTORICAL_NATURAL_TIME
-        }
-        .to_string());
-    }
-    Ok(rendered)
+    Ok(out.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 /// CON-units.21. `units.velocity` does not replace the time the version rules assign.
@@ -947,5 +968,86 @@ mod tests {
             canonicalize_unit_expression(mixed).unwrap(),
             NATURAL_TIME_UNIT
         );
+    }
+
+    #[test]
+    fn every_base_unit_is_canonicalized_to_the_same_value() {
+        for BaseUnit { name, value } in BASE_UNITS {
+            let preferred = canonicalize_unit_expression(name).unwrap();
+            let (factor, _) = parse_unit_expression(&preferred).unwrap();
+            assert_eq!(factor.to_bits(), value.si_factor.to_bits(), "{name}");
+            assert_eq!(canonicalize_unit_expression(&preferred).unwrap(), preferred);
+        }
+        for (unit, preferred) in [("a0", "bohr"), ("ev/a0^2", "eV / bohr^2")] {
+            assert_eq!(canonicalize_unit_expression(unit).unwrap(), preferred);
+        }
+    }
+
+    /// CON-units.5 and CON-units.16: each alias of the mass, the length, and
+    /// the energy spells the same natural unit.
+    #[test]
+    fn natural_time_is_pinned_for_every_alias() {
+        for mass in ["amu", "AMU", "u", "Da", "dalton"] {
+            for length in ["A", "Å", "å", "angstrom", "Angstrom"] {
+                for energy in ["eV", "ev"] {
+                    for unit in [
+                        format!("({mass}*{length}^2/{energy})^0.5"),
+                        format!("\n( {mass} * {length} ^ 2 /\t{energy} ) ^ 0.5 "),
+                    ] {
+                        for major in 1..=4 {
+                            let pinned = match major {
+                                4 => NATURAL_TIME_UNIT,
+                                _ => HISTORICAL_NATURAL_TIME,
+                            };
+                            let canonical = canonicalize_unit_expression_for_version(major, &unit);
+                            assert_eq!(canonical.unwrap(), pinned, "major {major}: {unit}");
+                        }
+                        assert!(is_natural_time_spelling(&unit), "{unit}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// CON-units.16: `da` and `a` are not the dalton and the angstrom.
+    #[test]
+    fn natural_time_look_alikes_are_not_pinned() {
+        for unit in [
+            "(u*angstrom^2/eV)^0.25",
+            "(u*angstrom^2/eV)^-0.5",
+            "(u*angstrom^2/eV)",
+            "(u*angstrom^3/eV)^0.5",
+            "(u*angstrom/eV)^0.5",
+            "(kg*angstrom^2/eV)^0.5",
+            "(da*angstrom^2/eV)^0.5",
+            "(u*nm^2/eV)^0.5",
+            "(u*bohr^2/eV)^0.5",
+            "(u*a^2/eV)^0.5",
+            "(u*angstrom^2/meV)^0.5",
+            "(u*angstrom^2/MeV)^0.5",
+            "(u*angstrom^2/hartree)^0.5",
+            "(u*angstrom^2/eV)^0.5*mol",
+            "(dalton*angstrom^2/eV)^0.5/1",
+            "(u*angstrom^2/eV\n)^0.5",
+        ] {
+            assert!(!is_natural_time_spelling(unit), "{unit}");
+        }
+    }
+
+    /// CON-units.15: another spelling of the assigned unit does not replace it.
+    #[test]
+    fn velocity_time_override_accepts_every_natural_spelling() {
+        let mut metadata = serde_json::Map::new();
+        let stored = "(u * angstrom^2 / eV) ^0.5";
+        metadata.insert("units".into(), serde_json::json!({ "time": stored }));
+        for same in [
+            NATURAL_TIME_UNIT,
+            HISTORICAL_NATURAL_TIME,
+            "(Da*Å^2/eV)^0.5",
+        ] {
+            let unit = velocity_file_time_unit(4, &metadata, Some(same));
+            assert_eq!(unit.unwrap(), stored, "{same}");
+        }
+        assert!(velocity_file_time_unit(4, &metadata, Some("fs")).is_err());
     }
 }

@@ -22,14 +22,21 @@ pub fn boxl_angles_to_edges33(boxl: &[f64; 3], angles: &[f64; 3]) -> [f64; 9] {
     if ortho {
         return boxl_to_edges33(boxl);
     }
-    let deg = |a: f64| a * std::f64::consts::PI / 180.0;
     let (lx, ly, lz) = (boxl[0], boxl[1], boxl[2]);
-    let (alpha, beta, gamma) = (deg(angles[0]), deg(angles[1]), deg(angles[2]));
+    let tri =
+        rgsafemath_core::triclinic_cell_certified(lx, ly, lz, angles[0], angles[1], angles[2]);
+    if tri.h.iter().all(|v| v.is_finite()) {
+        return tri.h;
+    }
+    let cos_a = rgsafemath_core::cos_deg_certified(angles[0]);
+    let cos_b = rgsafemath_core::cos_deg_certified(angles[1]);
+    let cos_g = rgsafemath_core::cos_deg_certified(angles[2]);
+    let sin_g = rgsafemath_core::sin_deg_certified(angles[2]);
     let ax = lx;
-    let bx = ly * gamma.cos();
-    let by = ly * gamma.sin();
-    let cx = lz * beta.cos();
-    let cy = lz * (alpha.cos() - beta.cos() * gamma.cos()) / gamma.sin();
+    let bx = ly * cos_g;
+    let by = ly * sin_g;
+    let cx = lz * cos_b;
+    let cy = lz * (cos_a - cos_b * cos_g) / sin_g;
     let cz = (lz * lz - cx * cx - cy * cy).max(0.0).sqrt();
     [ax, 0.0, 0.0, bx, by, 0.0, cx, cy, cz]
 }

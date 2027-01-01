@@ -457,6 +457,12 @@ impl FrameMeta {
         self.map.get().is_some()
     }
 
+    /// How many values hold the line, the cached copies of it included.
+    #[cfg(test)]
+    pub(crate) fn line_references(&self) -> usize {
+        std::sync::Arc::strong_count(&self.raw)
+    }
+
     fn with_map<R>(&self, f: impl FnOnce(&BTreeMap<String, serde_json::Value>) -> R) -> R {
         if let Some(map) = self.map.get() {
             return f(map);
@@ -465,30 +471,23 @@ impl FrameMeta {
         // the frame kept about a kilobyte for every frame the caller still
         // held. The line is usually the same across a trajectory, so a few
         // shared parses answer the repeat lookups.
-        META_LINE_CACHE.with(|cell| {
-            let mut cache = cell.borrow_mut();
-            if let Some(index) = cache.iter().position(|entry| {
-                std::sync::Arc::ptr_eq(&entry.raw, &self.raw) || *entry.raw == *self.raw
-            }) {
-                if index != 0 {
-                    let entry = cache.remove(index);
-                    cache.insert(0, entry);
-                }
-                return f(&cache[0].map);
+        let Some(mut cache) = free_meta_cache() else {
+            return f(&metadata_map_from_line(&self.raw));
+        };
+        let found = cache.iter().position(|entry| {
+            std::sync::Arc::ptr_eq(&entry.raw, &self.raw) || *entry.raw == *self.raw
+        });
+        match found {
+            Some(0) => {}
+            Some(index) => cache[..=index].rotate_right(1),
+            None => {
+                let map = metadata_map_from_line(&self.raw);
+                cache.truncate(META_LINE_CACHE_CAP - 1);
+                let raw = std::sync::Arc::clone(&self.raw);
+                cache.insert(0, ParsedMetaLine { raw, map });
             }
-            let parsed = metadata_map_from_line(&self.raw);
-            if cache.len() == META_LINE_CACHE_CAP {
-                cache.pop();
-            }
-            cache.insert(
-                0,
-                ParsedMetaLine {
-                    raw: std::sync::Arc::clone(&self.raw),
-                    map: parsed,
-                },
-            );
-            f(&cache[0].map)
-        })
+        }
+        f(&cache[0].map)
     }
 
     pub fn get(&self, key: &str) -> Option<&serde_json::Value> {
@@ -663,20 +662,31 @@ struct ParsedMetaLine {
 
 const META_LINE_CACHE_CAP: usize = 4;
 
-std::thread_local! {
-    // Native builds keep the bounded cache alive until process exit.
-    // Free-threaded CPython can tear worker TLS down while libc is still
-    // running other TLS destructors; dropping the cached Arcs there produces
-    // a TSan-visible libc TLS-dtor race. At most four parsed lines remain
-    // per exited thread. Miri does not run those destructors concurrently,
-    // and it reports the retained lines as leaks, so under Miri the cache
-    // is an ordinary thread-local and drops with the thread.
-    #[cfg(not(miri))]
-    static META_LINE_CACHE: std::mem::ManuallyDrop<std::cell::RefCell<Vec<ParsedMetaLine>>> =
-        const { std::mem::ManuallyDrop::new(std::cell::RefCell::new(Vec::new())) };
-    #[cfg(miri)]
-    static META_LINE_CACHE: std::cell::RefCell<Vec<ParsedMetaLine>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+/// Parsed lines of one shard, on its own pair of cache lines.
+#[repr(align(128))]
+struct MetaShard(std::sync::Mutex<Vec<ParsedMetaLine>>);
+
+/// Parsed lines for all threads. A cache of each thread would stay behind
+/// when the thread ends, or be dropped while libc runs other destructors.
+static META_LINE_CACHE: [MetaShard; 16] =
+    [const { MetaShard(std::sync::Mutex::new(Vec::new())) }; 16];
+
+/// The shard of this thread, or another one that no thread is using.
+fn free_meta_cache() -> Option<std::sync::MutexGuard<'static, Vec<ParsedMetaLine>>> {
+    static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    std::thread_local! {
+        static HOME: usize = THREADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let home = HOME.with(|home| *home);
+    (0..META_LINE_CACHE.len()).find_map(|step| {
+        let shard = &META_LINE_CACHE[(home + step) % META_LINE_CACHE.len()];
+        match shard.0.try_lock() {
+            Ok(cache) => Some(cache),
+            // The lines are whole also after a panic in a lookup.
+            Err(std::sync::TryLockError::Poisoned(cache)) => Some(cache.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    })
 }
 
 pub(crate) fn metadata_map_from_line(line: &str) -> BTreeMap<String, serde_json::Value> {
@@ -2791,19 +2801,16 @@ impl AtomDatum {
 /// A vector of length zero has no direction. The angles at it are 90, so
 /// lines 3-4 are finite for a cell that is open along an axis.
 pub fn lengths_and_angles(vecs: [[f64; 3]; 3]) -> ([f64; 3], [f64; 3]) {
-    fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-    }
     fn len(v: [f64; 3]) -> f64 {
-        dot(v, v).sqrt()
+        rgsafemath_core::blue_norm2(&v)
     }
     fn angle_deg(a: [f64; 3], b: [f64; 3]) -> f64 {
         let norm = len(a) * len(b);
         if norm == 0.0 {
             return 90.0;
         }
-        let cosine = (dot(a, b) / norm).clamp(-1.0, 1.0);
-        cosine.acos().to_degrees()
+        let cosine = (rgsafemath_core::dot2(&a, &b) / norm).clamp(-1.0, 1.0);
+        rgsafemath_core::acos_certified(cosine).to_degrees()
     }
     let a = vecs[0];
     let b = vecs[1];
@@ -2943,10 +2950,10 @@ pub fn cell_cz_squared(angles_deg: [f64; 3]) -> f64 {
     let alpha = angles_deg[0].to_radians();
     let beta = angles_deg[1].to_radians();
     let gamma = angles_deg[2].to_radians();
-    let cos_alpha = alpha.cos();
-    let cos_beta = beta.cos();
-    let cos_gamma = gamma.cos();
-    let sin_gamma = gamma.sin();
+    let cos_alpha = rgsafemath_core::cos_certified(alpha);
+    let cos_beta = rgsafemath_core::cos_certified(beta);
+    let cos_gamma = rgsafemath_core::cos_certified(gamma);
+    let sin_gamma = rgsafemath_core::sin_certified(gamma);
     let product = cos_beta * cos_gamma;
     let cy = (cos_alpha - product) / sin_gamma;
     let cos_beta_sq = cos_beta * cos_beta;
@@ -3046,11 +3053,12 @@ pub fn cell_vectors(lengths: [f64; 3], angles_deg: [f64; 3]) -> [[f64; 3]; 3] {
     let alpha = angles_deg[0].to_radians();
     let beta = angles_deg[1].to_radians();
     let gamma = angles_deg[2].to_radians();
-    let cos_beta = beta.cos();
-    let cos_gamma = gamma.cos();
-    let sin_gamma = gamma.sin();
+    let cos_alpha = rgsafemath_core::cos_certified(alpha);
+    let cos_beta = rgsafemath_core::cos_certified(beta);
+    let cos_gamma = rgsafemath_core::cos_certified(gamma);
+    let sin_gamma = rgsafemath_core::sin_certified(gamma);
     let product = cos_beta * cos_gamma;
-    let cy = (alpha.cos() - product) / sin_gamma;
+    let cy = (cos_alpha - product) / sin_gamma;
     let cz = require_real_cell(angles_deg).unwrap_or(f64::NAN);
     [
         [a_len, 0.0, 0.0],
@@ -6382,8 +6390,32 @@ mod tests {
         })
     }
 
-    /// A successful write fills the per-thread metadata line cache. The
-    /// cache must not be reported as a leak when the thread ends.
+    #[test]
+    fn ended_threads_leave_a_bounded_number_of_lines() {
+        let meta = FrameMeta::from_line("{\"ids_persistent\":true}");
+        for _ in 0..100 {
+            std::thread::scope(|scope| {
+                scope.spawn(|| assert!(meta.ids_persistent_flag().unwrap()));
+            });
+        }
+        assert!(meta.line_references() <= 1 + META_LINE_CACHE.len());
+    }
+
+    /// A lookup inside a lookup takes another shard, and one that finds every
+    /// shard in use parses the line.
+    #[test]
+    fn a_lookup_does_not_wait_for_another_one() {
+        fn nested(depth: usize) {
+            if depth < 2 * META_LINE_CACHE.len() {
+                FrameMeta::from_line(format!("{{\"n\":{depth}}}")).with_map(|map| {
+                    assert_eq!(map["n"], depth);
+                    nested(depth + 1);
+                });
+            }
+        }
+        nested(0);
+    }
+
     #[test]
     fn a_written_frame_releases_the_metadata_line_cache() {
         let frame = crate::iterators::ConFrameIterator::new(&uniform_frame_text(1))

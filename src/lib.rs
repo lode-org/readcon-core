@@ -12,6 +12,7 @@
 // `static_system_alloc` remains an explicit override for the C static archive
 // and existing users, although system allocation is now the library default.
 #![allow(unexpected_cfgs)]
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 #[cfg(all(
     feature = "mimalloc-allocator",
     not(any(asan_run, tsan_run, miri)),
@@ -72,6 +73,7 @@ mod fast_dec;
 #[cfg(feature = "capi")]
 pub mod ffi;
 pub mod frame_index;
+mod fsclass;
 #[cfg(feature = "grammar")]
 pub mod grammar;
 pub mod helpers;

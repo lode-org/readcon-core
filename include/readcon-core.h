@@ -755,13 +755,11 @@ void rkr_clear_error(void);
  * Creates a new iterator for a .con / .convel path, including transparent
  * gzip (`.con.gz`) and zstd (`.con.zst`, requires the `zstd` feature).
  *
- * The bytes come from [`crate::compression::read_bytes_owned`]. A named
- * pipe is opened once. The probe reads until four bytes or the end of
- * the pipe, and those bytes stay in front of the rest of that handle.
- * Gzip or zstd on a pipe is inflated from that handle. A second open
- * would lose the probed bytes, and once the writer has closed it waits
- * for a new writer. A regular file is probed with one `read`, and gzip
- * or zstd is opened again for the decoder.
+ * The path is opened once, since a second open of a named pipe loses the
+ * bytes already read. A plain file over 128 MiB that is not mapped, such as
+ * one on a network filesystem, is parsed as it is read. A read of it can
+ * then fail in any later call, with `RKR_STATUS_IO_ERROR`, and its iterator
+ * yields no frame after an error.
  *
  * Returns NULL when the path cannot be read or decompressed. A byte that
  * is not UTF-8 is reported when the parser reaches it, and the iterator
@@ -2133,7 +2131,8 @@ struct RKRConFrameWriter *create_writer_zstd_with_precision_c(const char *filena
 
 /**
  * Reads the first frame from a .con file.
- * Uses `read_to_string` for small files (< 64 KiB) and mmap for larger ones.
+ * Maps an uncompressed file of 64 KiB or more on a local filesystem, and
+ * reads any other file into memory.
  * Stops after the first frame rather than parsing the entire file.
  * The caller OWNS the returned handle and MUST call `free_rkr_frame`.
  * Returns NULL on error.
@@ -2144,7 +2143,7 @@ struct RKRConFrameWriter *create_writer_zstd_with_precision_c(const char *filena
 struct RKRConFrame *rkr_read_first_frame(const char *filename_c);
 
 /**
- * Reads all frames from a .con file using mmap.
+ * Reads all frames from a .con file.
  * Returns an array of frame handles and sets `num_frames` to the count.
  * The caller OWNS both the array and each frame handle.
  * Free frames with `free_rkr_frame` and the array with `free_rkr_frame_array`.
