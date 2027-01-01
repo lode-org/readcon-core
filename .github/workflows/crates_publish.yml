@@ -26,6 +26,14 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
 
+      # The cxx upload refuses a tag without this hash, and a version that is
+      # out on a registry cannot be tagged again.
+      - name: Refuse a tag without a recorded cxx wrap hash
+        if: github.event_name == 'push'
+        env:
+          CHECK_WRAP_HASH_SKIP_ARCHIVE: "1"
+        run: bash scripts/check_wrap_hash.sh
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@fb7dfc7c8b9dca345b1e79d24cccb47b5bbd5de6 # 1.91.1
 

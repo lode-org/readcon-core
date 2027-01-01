@@ -520,6 +520,11 @@ It does not write the towncrier heading or refresh the exported pins.
 headings. ``cog.toml`` sets ``disable_changelog = true`` and its
 ``pre_bump_hooks`` call ``bump-version.sh``, so a ``cog bump`` commit already
 contains the heading and the compare links.
+The second hook, ``scripts/record-cxx-wrap.sh``, records the hash of the cxx
+tarball in that commit, because ``cog bump`` tags it right away.
+After a bare ``scripts/bump-version.sh``, run that script before the commit.
+A ``v*`` tag whose wrap file says ``unrecorded`` is refused before anything goes
+to crates.io or PyPI.
 CMake reads ``VERSION`` and sets ``CMAKE_CONFIGURE_DEPENDS``. Meson passes
 ``files('VERSION')`` to ``project()``
 (`https://mesonbuild.com/Reference-manual_functions.html#project <https://mesonbuild.com/Reference-manual_functions.html#project>`_).
