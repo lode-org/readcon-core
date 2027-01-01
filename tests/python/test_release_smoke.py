@@ -66,6 +66,40 @@ class TagPin(unittest.TestCase):
         self.assertIn("v1.2.3", str(caught.exception))
         self.assertIn("9.9.9", str(caught.exception))
 
+    def test_unrecorded_tag_takes_the_worktree_hash_of_the_same_version(self) -> None:
+        smoke = load(SMOKE, "check_release_smoke_unrecorded")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._commit_tag(root, "unrecorded")
+            with self.assertRaises(smoke.SmokeError) as caught:
+                smoke.pin_at_tag(root, "v1.2.3")
+            self.assertIn("unrecorded", str(caught.exception))
+
+            wrap = root / "packaging" / "wrapdb" / "readcon-core.wrap"
+            wrap.write_text(
+                wrap.read_text(encoding="utf-8").replace("unrecorded", "d" * 64),
+                encoding="utf-8",
+            )
+            self.assertEqual(smoke.pin_at_tag(root, "v1.2.3"), ("1.2.3", "d" * 64))
+
+            (root / "VERSION").write_text("1.2.4\n", encoding="utf-8")
+            with self.assertRaises(smoke.SmokeError) as caught:
+                smoke.pin_at_tag(root, "v1.2.3")
+            self.assertIn("unrecorded", str(caught.exception))
+
+    def test_malformed_tag_hash_is_refused(self) -> None:
+        smoke = load(SMOKE, "check_release_smoke_malformed")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._commit_tag(root, "abc")
+            wrap = root / "packaging" / "wrapdb" / "readcon-core.wrap"
+            wrap.write_text(
+                wrap.read_text(encoding="utf-8").replace("= abc", "= " + "d" * 64),
+                encoding="utf-8",
+            )
+            with self.assertRaises(smoke.SmokeError):
+                smoke.pin_at_tag(root, "v1.2.3")
+
     def _commit_tag(self, root: Path, digest: str, wrap_version: str = "1.2.3") -> None:
         subprocess.run(["git", "init"], cwd=root, check=True)
         subprocess.run(

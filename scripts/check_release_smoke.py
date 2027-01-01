@@ -13,7 +13,9 @@ archives.
 
 The wrap pin and ``VERSION`` are read with ``git show <tag>:path``. The
 checked-out branch head is a later tree and its wrap describes the next
-unreleased archive, not the tarball attached to the tag.
+unreleased archive, not the tarball attached to the tag. The one exception is
+a tag whose wrap says ``unrecorded``: the checked-out wrap counts when it
+names the same version.
 """
 
 from __future__ import annotations
@@ -97,8 +99,8 @@ def tag_version(tag: str) -> str:
     return tag[1:]
 
 
-def wrap_pin(text: str) -> tuple[str, str]:
-    """Return ``(version, source_hash)`` from a wrap file body."""
+def wrap_fields(text: str) -> tuple[str, str]:
+    """Return ``(version, source_hash)``; the hash is not checked."""
     fields = {}
     for line in text.splitlines():
         if "=" not in line or line.strip().startswith("["):
@@ -113,10 +115,15 @@ def wrap_pin(text: str) -> tuple[str, str]:
         versions.update(found)
     if len(versions) != 1:
         raise SmokeError("wrap version fields disagree: " + ", ".join(sorted(versions)))
-    source_hash = fields.get("source_hash", "")
+    return versions.pop(), fields.get("source_hash", "")
+
+
+def wrap_pin(text: str) -> tuple[str, str]:
+    """Return ``(version, source_hash)`` from a wrap file body."""
+    version, source_hash = wrap_fields(text)
     if not re.fullmatch(r"[0-9a-f]{64}", source_hash):
         raise SmokeError(f"wrap source_hash is not 64 hex digits: {source_hash!r}")
-    return versions.pop(), source_hash
+    return version, source_hash
 
 
 def pin_at_tag(root: Path, tag: str) -> tuple[str, str]:
@@ -124,15 +131,22 @@ def pin_at_tag(root: Path, tag: str) -> tuple[str, str]:
 
     The tag name, ``VERSION``, and the wrap filename must name that same
     release. A tag that still has the old sha256 sidecar must match the
-    wrap. A branch head's wrap is not consulted.
+    wrap. A branch head's wrap is consulted only for a tag that says
+    ``unrecorded``, and only when the branch head is the same version.
     """
     version = tag_version(tag)
     tagged = git_show(root, tag, "VERSION").strip()
     if tagged != version:
         raise SmokeError(f"tag {tag} and VERSION {tagged} at that tag disagree")
-    wrap_version, source_hash = wrap_pin(
-        git_show(root, tag, "packaging/wrapdb/readcon-core.wrap")
-    )
+    wrap = "packaging/wrapdb/readcon-core.wrap"
+    text = git_show(root, tag, wrap)
+    if (
+        wrap_fields(text) == (version, "unrecorded")
+        and (root / "VERSION").read_text(encoding="utf-8").strip() == version
+    ):
+        print(f"tag {tag} has no recorded cxx hash; using the checked-out wrap")
+        text = (root / wrap).read_text(encoding="utf-8")
+    wrap_version, source_hash = wrap_pin(text)
     if wrap_version != version:
         raise SmokeError(f"tag {tag} and wrap version {wrap_version} disagree")
     sidecar_show = subprocess.run(
