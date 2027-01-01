@@ -137,8 +137,8 @@ def pin_at_tag(root: Path, tag: str) -> tuple[str, str]:
     """Version and cxx hash recorded on ``tag``.
 
     The tag name, ``VERSION``, and the wrap filename must name that same
-    release. A tag that still has the old sha256 sidecar must match the
-    wrap. A branch head's wrap is consulted only for a tag that says
+    release. A tag that still has the old sha256 sidecar must match its
+    own wrap. A branch head's wrap is consulted only for a tag that says
     ``unrecorded``, and only when the branch head is the same version.
     """
     version = tag_version(tag)
@@ -147,8 +147,9 @@ def pin_at_tag(root: Path, tag: str) -> tuple[str, str]:
         raise SmokeError(f"tag {tag} and VERSION {tagged} at that tag disagree")
     wrap = "packaging/wrapdb/readcon-core.wrap"
     text = git_show(root, tag, wrap)
+    tag_wrap_version, tag_hash = wrap_fields(text)
     if (
-        wrap_fields(text) == (version, "unrecorded")
+        (tag_wrap_version, tag_hash) == (version, "unrecorded")
         and (root / "VERSION").read_text(encoding="utf-8").strip() == version
     ):
         print(f"tag {tag} has no recorded cxx hash; using the checked-out wrap")
@@ -164,9 +165,9 @@ def pin_at_tag(root: Path, tag: str) -> tuple[str, str]:
     )
     if sidecar_show.returncode == 0:
         sidecar = sidecar_show.stdout.split()[-1].strip()
-        if sidecar != source_hash:
+        if sidecar != tag_hash:
             raise SmokeError(
-                f"tag {tag} wrap source_hash {source_hash} and sha256 sidecar {sidecar} disagree"
+                f"tag {tag} wrap source_hash {tag_hash} and sha256 sidecar {sidecar} disagree"
             )
     print(f"tag {tag} wrap {source_hash}")
     return version, source_hash
