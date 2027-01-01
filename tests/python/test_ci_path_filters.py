@@ -32,10 +32,12 @@ PYTHON_INPUTS = (
     ".github/workflows/release.yml",
     ".github/workflows/dist_backfill.yml",
     ".github/workflows/cxx_tarball.yml",
+    ".github/workflows/crates_publish.yml",
     ".github/workflows/c_lib_tarball.yml",
     ".github/workflows/ci_julia.yml",
     ".github/workflows/python_wheels.yml",
     "requirements-version.txt",
+    "cog.toml",
     ".github/workflows/ci_cxx.yml",
     ".github/workflows/build_test.yml",
 )

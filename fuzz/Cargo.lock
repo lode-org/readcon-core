@@ -593,6 +593,7 @@ dependencies = [
  "pest",
  "pest_derive",
  "rayon",
+ "rgsafemath-core",
  "rustc-hash",
  "ryu",
  "serde",
@@ -612,6 +613,12 @@ dependencies = [
  "serde_json",
  "tempfile",
 ]
+
+[[package]]
+name = "rgsafemath-core"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43ec77f7911ad9d06700d6acd963b703a9636a9fc014779504ad89495042a2ef"
 
 [[package]]
 name = "rustc-hash"
