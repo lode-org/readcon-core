@@ -98,7 +98,7 @@ pub fn frame_fmax(frame: &ConFrame) -> Option<f64> {
     let mut m = None;
     for a in &frame.atom_data {
         if let Some(f) = a.force() {
-            let mag = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
+            let mag = rgsafemath_core::blue_norm2(&f);
             if mag.is_finite() {
                 m = Some(m.map_or(mag, |cur: f64| cur.max(mag)));
             }
@@ -114,27 +114,23 @@ pub fn frame_total_mass(frame: &ConFrame) -> Option<f64> {
         return None;
     }
     let n = h.masses_per_type.len().min(h.natms_per_type.len());
-    let mut m = 0.0f64;
+    let mut acc = rgsafemath_core::ReproAcc::new();
     for i in 0..n {
         let mi = h.masses_per_type[i];
         let ni = h.natms_per_type[i] as f64;
         if !mi.is_finite() || !ni.is_finite() {
             return None;
         }
-        m += mi * ni;
+        acc.add_prod(mi, ni);
     }
+    let m = acc.finalize();
     m.is_finite().then_some(m)
-}
-
-fn scalar_triple(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
-    a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
-        + a[2] * (b[0] * c[1] - b[1] * c[0])
 }
 
 /// Cell volume: prefer lattice determinant; else triclinic from `boxl` + `angles` (degrees).
 pub fn frame_cell_volume(frame: &ConFrame) -> Option<f64> {
     if let Some(lv) = frame.header.lattice_vectors() {
-        let det = scalar_triple(lv[0], lv[1], lv[2]).abs();
+        let det = rgsafemath_core::cell_geometry_certified(&lv, 0.0).volume;
         return det.is_finite().then_some(det);
     }
     let [a, b, c] = frame.header.boxl;
@@ -145,22 +141,11 @@ pub fn frame_cell_volume(frame: &ConFrame) -> Option<f64> {
     {
         return None;
     }
-    let ar = alpha.to_radians();
-    let br = beta.to_radians();
-    let gr = gamma.to_radians();
-    let ca = ar.cos();
-    let cb = br.cos();
-    let cg = gr.cos();
-    let sg = gr.sin();
-    if sg.abs() < 1e-15 {
+    if rgsafemath_core::sin_deg_certified(gamma).abs() < 1e-15 {
         return None;
     }
-    let t = 1.0 - ca * ca - cb * cb - cg * cg + 2.0 * ca * cb * cg;
-    if t <= 0.0 {
-        return None;
-    }
-    let v = a * b * c * t.sqrt();
-    v.is_finite().then_some(v)
+    let v = rgsafemath_core::triclinic_cell_certified(a, b, c, alpha, beta, gamma).volume;
+    (v.is_finite() && v > 0.0).then_some(v)
 }
 
 /// True if forces are declared or any atom carries force data.

@@ -47,7 +47,8 @@ fn unit(a: [f64; 3]) -> [f64; 3] {
 }
 
 fn rot_z(v: [f64; 3], deg: f64) -> [f64; 3] {
-    let (s, c) = deg.to_radians().sin_cos();
+    let s = rgsafemath_core::sin_deg_certified(deg);
+    let c = rgsafemath_core::cos_deg_certified(deg);
     [c * v[0] - s * v[1], s * v[0] + c * v[1], v[2]]
 }
 

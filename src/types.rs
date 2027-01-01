@@ -2801,19 +2801,16 @@ impl AtomDatum {
 /// A vector of length zero has no direction. The angles at it are 90, so
 /// lines 3-4 are finite for a cell that is open along an axis.
 pub fn lengths_and_angles(vecs: [[f64; 3]; 3]) -> ([f64; 3], [f64; 3]) {
-    fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-    }
     fn len(v: [f64; 3]) -> f64 {
-        dot(v, v).sqrt()
+        rgsafemath_core::blue_norm2(&v)
     }
     fn angle_deg(a: [f64; 3], b: [f64; 3]) -> f64 {
         let norm = len(a) * len(b);
         if norm == 0.0 {
             return 90.0;
         }
-        let cosine = (dot(a, b) / norm).clamp(-1.0, 1.0);
-        cosine.acos().to_degrees()
+        let cosine = (rgsafemath_core::dot2(&a, &b) / norm).clamp(-1.0, 1.0);
+        rgsafemath_core::acos_certified(cosine).to_degrees()
     }
     let a = vecs[0];
     let b = vecs[1];
@@ -2953,10 +2950,10 @@ pub fn cell_cz_squared(angles_deg: [f64; 3]) -> f64 {
     let alpha = angles_deg[0].to_radians();
     let beta = angles_deg[1].to_radians();
     let gamma = angles_deg[2].to_radians();
-    let cos_alpha = alpha.cos();
-    let cos_beta = beta.cos();
-    let cos_gamma = gamma.cos();
-    let sin_gamma = gamma.sin();
+    let cos_alpha = rgsafemath_core::cos_certified(alpha);
+    let cos_beta = rgsafemath_core::cos_certified(beta);
+    let cos_gamma = rgsafemath_core::cos_certified(gamma);
+    let sin_gamma = rgsafemath_core::sin_certified(gamma);
     let product = cos_beta * cos_gamma;
     let cy = (cos_alpha - product) / sin_gamma;
     let cos_beta_sq = cos_beta * cos_beta;
@@ -3056,11 +3053,12 @@ pub fn cell_vectors(lengths: [f64; 3], angles_deg: [f64; 3]) -> [[f64; 3]; 3] {
     let alpha = angles_deg[0].to_radians();
     let beta = angles_deg[1].to_radians();
     let gamma = angles_deg[2].to_radians();
-    let cos_beta = beta.cos();
-    let cos_gamma = gamma.cos();
-    let sin_gamma = gamma.sin();
+    let cos_alpha = rgsafemath_core::cos_certified(alpha);
+    let cos_beta = rgsafemath_core::cos_certified(beta);
+    let cos_gamma = rgsafemath_core::cos_certified(gamma);
+    let sin_gamma = rgsafemath_core::sin_certified(gamma);
     let product = cos_beta * cos_gamma;
-    let cy = (alpha.cos() - product) / sin_gamma;
+    let cy = (cos_alpha - product) / sin_gamma;
     let cz = require_real_cell(angles_deg).unwrap_or(f64::NAN);
     [
         [a_len, 0.0, 0.0],

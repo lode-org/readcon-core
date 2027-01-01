@@ -411,7 +411,7 @@ fn apply_power(f: f64, d: Dimension, rest: &str) -> Result<(f64, Dimension, usiz
         if neg {
             p = -p;
         }
-        return Ok((f.powf(p), d.pow(p), k));
+        return Ok((rgsafemath_core::pow_certified(f, p), d.pow(p), k));
     }
     Ok((f, d, 0))
 }

@@ -702,7 +702,7 @@ fn plain_sum(path: &Path) -> Result<f64, ParseError> {
         ));
     }
     let data = unsafe { std::slice::from_raw_parts(ptr.cast::<f64>(), bytes.len() / 8) };
-    Ok(data.iter().copied().sum())
+    Ok(rgsafemath_core::repro_sum(data))
 }
 
 #[cfg(target_os = "linux")]
@@ -772,29 +772,30 @@ fn sequential_resident_sum(
             }
         });
         let mut worker_panicked = false;
-        let slots = std::sync::Arc::new(std::sync::Mutex::new(vec![0.0f64; pieces.len()]));
         let mut handles = Vec::with_capacity(threads);
         for _ in 0..threads {
             let rx = std::sync::Arc::clone(&rx);
-            let slots = std::sync::Arc::clone(&slots);
             let pieces = pieces.clone();
             handles.push(scope.spawn(move || {
+                let mut acc = rgsafemath_core::ReproAcc::new();
                 loop {
                     let msg = rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
                     let Ok(index) = msg else { break };
                     let (off, n) = pieces[index];
                     let part = sum_range(base, off, off + n, payload.offset, payload.end);
-                    slots.lock().unwrap_or_else(|p| p.into_inner())[index] = part;
+                    acc.merge(&part);
                 }
+                acc
             }));
         }
+        let mut total = rgsafemath_core::ReproAcc::new();
         for handle in handles {
-            if handle.join().is_err() {
-                worker_panicked = true;
+            match handle.join() {
+                Ok(part) => total.merge(&part),
+                Err(_) => worker_panicked = true,
             }
         }
-        let slots = slots.lock().unwrap_or_else(|p| p.into_inner());
-        (slots.iter().copied().sum::<f64>(), worker_panicked)
+        (total.finalize(), worker_panicked)
     });
     if let Ok(err) = err_rx.try_recv() {
         return Err(ParseError::ValidationError(err));
@@ -870,21 +871,21 @@ fn split_stream_sum(path: &Path, threads: usize, limits: &QueueLimits) -> Result
                     Ok(part) => part,
                     Err(err) => {
                         let _ = err_tx.send(err);
-                        0.0
+                        rgsafemath_core::ReproAcc::new()
                     }
                 }
             }));
         }
         drop(err_tx);
         let mut worker_panicked = false;
-        let mut total = 0.0f64;
+        let mut total = rgsafemath_core::ReproAcc::new();
         for handle in handles {
             match handle.join() {
-                Ok(part) => total += part,
+                Ok(part) => total.merge(&part),
                 Err(_) => worker_panicked = true,
             }
         }
-        (total, worker_panicked)
+        (total.finalize(), worker_panicked)
     });
     if let Ok(err) = err_rx.try_recv() {
         return Err(ParseError::ValidationError(err));
@@ -910,7 +911,7 @@ struct SpanGeom {
 }
 
 #[cfg(target_os = "linux")]
-fn stream_one_span(path: &Path, geom: SpanGeom) -> Result<f64, String> {
+fn stream_one_span(path: &Path, geom: SpanGeom) -> Result<rgsafemath_core::ReproAcc, String> {
     let SpanGeom {
         base,
         span,
@@ -926,7 +927,7 @@ fn stream_one_span(path: &Path, geom: SpanGeom) -> Result<f64, String> {
     let depth = depth.max(1);
     let mut next_submit = 0usize;
     let mut next_sum = 0usize;
-    let mut acc = 0.0f64;
+    let mut acc = rgsafemath_core::ReproAcc::new();
     while next_sum < pieces.len() {
         while next_submit < pieces.len() && next_submit - next_sum < depth {
             let (off, n) = pieces[next_submit];
@@ -935,7 +936,7 @@ fn stream_one_span(path: &Path, geom: SpanGeom) -> Result<f64, String> {
         }
         let (off, n) = pieces[next_sum];
         wait_resident(base, off, n, page)?;
-        acc += sum_range(base, off, off + n, payload_off, payload_end);
+        acc.merge(&sum_range(base, off, off + n, payload_off, payload_end));
         next_sum += 1;
     }
     Ok(acc)
@@ -949,23 +950,20 @@ fn sum_pieces_in_order(
     threads: usize,
     pieces: &[(usize, usize)],
 ) -> f64 {
-    let mut slots = vec![0.0f64; pieces.len()];
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut total = rgsafemath_core::ReproAcc::new();
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(threads);
         for _ in 0..threads {
             handles.push(scope.spawn(|| {
-                let mut local = Vec::new();
+                let mut local = rgsafemath_core::ReproAcc::new();
                 loop {
                     let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if index >= pieces.len() {
                         break;
                     }
                     let (off, n) = pieces[index];
-                    local.push((
-                        index,
-                        sum_range(base, off, off + n, payload_off, payload_end),
-                    ));
+                    local.merge(&sum_range(base, off, off + n, payload_off, payload_end));
                 }
                 local
             }));
@@ -974,12 +972,10 @@ fn sum_pieces_in_order(
             let local = handle
                 .join()
                 .unwrap_or_else(|err| std::panic::resume_unwind(err));
-            for (index, part) in local {
-                slots[index] = part;
-            }
+            total.merge(&local);
         }
     });
-    slots.iter().copied().sum()
+    total.finalize()
 }
 
 #[cfg(target_os = "linux")]
@@ -1091,17 +1087,21 @@ fn open_map(path: &Path) -> Result<memmap2::Mmap, ParseError> {
 }
 
 #[cfg(target_os = "linux")]
-fn sum_range(base: usize, start: usize, end: usize, payload_off: usize, payload_end: usize) -> f64 {
+fn sum_range(
+    base: usize,
+    start: usize,
+    end: usize,
+    payload_off: usize,
+    payload_end: usize,
+) -> rgsafemath_core::ReproAcc {
     let from = start.max(payload_off);
     let to = end.min(payload_end);
+    let mut acc = rgsafemath_core::ReproAcc::new();
     if to <= from {
-        return 0.0;
+        return acc;
     }
     let data = unsafe { std::slice::from_raw_parts((base + from) as *const f64, (to - from) / 8) };
-    let mut acc = 0.0f64;
-    for &value in data {
-        acc += value;
-    }
+    acc.add_slice(data);
     acc
 }
 
