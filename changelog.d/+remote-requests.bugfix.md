@@ -1,1 +1,0 @@
-A write to NFS or SMB makes fewer requests: the class of a filesystem is not asked for again while a process stays on it, a large write no longer reads pages of the file it creates, and a ranked write opens and syncs that file once.

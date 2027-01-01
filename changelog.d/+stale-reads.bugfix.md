@@ -1,1 +1,0 @@
-CON-bin, extxyz, PDB and ranked shared-mode reads start again when another node replaced the file and the read fails with `ESTALE`; the ranks of a shared-mode read open the file again when one of them has the old one, and a CON-bin read takes its header and its columns from one open file.
