@@ -32,6 +32,7 @@ exclude_patterns = [
     # Pre-generated rust:* directive pages need sphinxcontrib-rust, which CI
     # does not install; the Rust API link points at docs.rs instead.
     "crates/**",
+    "_extra",
 ]
 
 # Mermaid nodes on their own light plate (matches the static SVG figures);
