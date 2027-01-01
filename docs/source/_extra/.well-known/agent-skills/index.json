@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schemas.agentskills.io/discovery/0.2.0/schema.json",
+  "skills": [
+    {
+      "name": "readcon-core-docs",
+      "type": "skill-md",
+      "description": "Look up readcon-core CON/convel format specs, Python/C/C++/Fortran/Julia/Rust bindings, and chemfiles conversion guides.",
+      "url": "https://lode-org.github.io/readcon-core/.well-known/agent-skills/readcon-core-docs/SKILL.md",
+      "digest": "sha256:6eebca85a8b34b3f68c34d4a854b6f27965170e71f9432acd157642283938206"
+    }
+  ]
+}
