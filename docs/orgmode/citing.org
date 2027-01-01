@@ -1,0 +1,14 @@
+#+title: Citing readcon-core
+#+options: toc:nil num:nil ^:nil
+
+Report the release that read or wrote the CON checkpoints. For a build
+from source, give the commit as well. A reader can then identify the
+parser and writer used for the coordinates, cell and constraints.
+
+The [[https://doi.org/10.5281/zenodo.18753567][software archive]] lists the releases. The concept DOI identifies
+the project. Use the DOI of the release for the calculation.
+
+#+begin_export rst
+:download:`Citation metadata <../../CITATION.cff>` and
+:download:`bibliography <references.bib>`.
+#+end_export

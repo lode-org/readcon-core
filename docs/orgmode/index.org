@@ -136,6 +136,7 @@ Full matrix (Julia, C/Fortran, packages): :doc:`getting-started`.
    :maxdepth: 1
    :caption: Project meta
 
+   citing
    contributing
    changelog
    issue-status

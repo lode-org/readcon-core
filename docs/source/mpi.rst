@@ -211,6 +211,34 @@ mpi4py; ``readcon.has_mpi_support()`` reports it.
 ``comm`` is converted with ``comm.py2f()``.
 ``read_all_frames`` takes the same ``comm`` and ``mode`` keywords.
 
+MPI ranks and threads under Slurm
+---------------------------------
+
+On four nodes with 32 physical cores each, run four ranks per node
+and give each rank eight cores. The global Rayon pool then has eight
+threads per rank. Restrict OpenMP and BLAS to one thread so nested
+calls stay within the allocation.
+
+.. code:: bash
+
+    #!/usr/bin/env bash
+    #SBATCH --nodes=4
+    #SBATCH --ntasks-per-node=4
+    #SBATCH --cpus-per-task=8
+    #SBATCH --mem=32G
+    #SBATCH --time=01:00:00
+
+    export OMP_NUM_THREADS=1
+    export OPENBLAS_NUM_THREADS=1
+    export MKL_NUM_THREADS=1
+    export RAYON_NUM_THREADS="${SLURM_CPUS_PER_TASK}"
+
+    srun --cpu-bind=cores ./my_mpi_app neb.con out.con
+
+Use a path visible to every rank for ``neb.con`` and ``out.con``.
+Leave ``READCON_RANKED_WRITE`` unset to let the writer choose the store
+from the file size and filesystem.
+
 Testing
 -------
 

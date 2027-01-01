@@ -132,6 +132,7 @@ Site map
    :maxdepth: 1
    :caption: Project meta
 
+   citing
    contributing
    changelog
    issue-status
