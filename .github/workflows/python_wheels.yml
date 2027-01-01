@@ -61,7 +61,7 @@ jobs:
 
       # The cxx upload refuses a tag without this hash, and a version that is
       # out on a registry cannot be tagged again.
-      - name: Refuse a tag without a recorded cxx wrap hash
+      - name: Refuse a version without a recorded cxx wrap hash
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           CHECK_WRAP_HASH_SKIP_ARCHIVE: "1"

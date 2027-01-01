@@ -95,7 +95,11 @@ def test_cog_bump_records_the_hash_before_it_tags():
 @pytest.mark.parametrize(
     ("workflow", "condition", "later"),
     [
-        ("crates_publish.yml", "github.event_name == 'push'", "cargo publish --locked"),
+        (
+            "crates_publish.yml",
+            "steps.check.outputs.already_published != 'true'",
+            "cargo publish --locked",
+        ),
         (
             "python_wheels.yml",
             "startsWith(github.ref, 'refs/tags/v')",
@@ -107,7 +111,7 @@ def test_registry_uploads_refuse_an_unrecorded_hash(
     workflow: str, condition: str, later: str
 ):
     text = (ROOT / ".github" / "workflows" / workflow).read_text(encoding="utf-8")
-    start = text.index("- name: Refuse a tag without a recorded cxx wrap hash")
+    start = text.index("- name: Refuse a version without a recorded cxx wrap hash")
     step = text[start : text.index("\n\n", start)]
     assert f"if: {condition}\n" in step
     assert "continue-on-error" not in step
