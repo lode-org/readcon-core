@@ -5,6 +5,115 @@ All notable changes to this project will be documented in this file. See [conven
 
 <!-- towncrier release notes start -->
 
+## v0.29.0 - 2026-12-31
+
+### Features
+
+- Cell geometry, force norms, and unit powers now call `rgsafemath-core`
+  (0.25.0). Parallel CON-bin sums merge exact superaccumulators, and
+  `clippy.toml` denies raw `f64` transcendental methods.
+- `readcon_core::rcso::RcsoExtended` writes and reads RCSO blobs that also hold
+  masses, constraints, the cell, energy, frame index, pbc, and symbol runs,
+  under the new flag bits 2 to 6.
+  These are the bytes that readcon-db stores in its cooked tier.
+
+### Bugfixes
+
+- A 9p mount of a btrfs, ZFS, overlay, tmpfs, or parallel server is treated as
+  a network filesystem and not as the filesystem of its server.
+- A failed rewrite with `keep_spare=False` removes its spare file.
+- A file on eCryptfs is treated as one on a network filesystem, so ranks on two
+  nodes no longer read zeros in the part that the other node wrote.
+- A filesystem on a block device that the library does not know, such as
+  StorNext or Oracle ACFS, is treated as a network filesystem and not as a
+  local disk.
+- A gzip, zstd or extxyz write to a pipe, such as `/dev/stdout` or a FIFO on
+  NFS, no longer fails after all bytes were written.
+- A parse error of `iter_con(path, stream=True)` names its line in the file,
+  and `ConFrameReader` checks `ids_persistent` across frames.
+- A ranked gather whose write fails on rank 0 returns an error on every rank
+  instead of blocking the job.
+  On a filesystem that other nodes share, every rank syncs what it wrote before
+  the rename, and a small file is read and written by rank 0 alone.
+  A shared-mode read opens the file once per rank, and the gather mode replaces
+  the destination with a rename.
+- A scatter-mode ranked read no longer sleeps on a file lock, which could add
+  30 s over several 9p clients and could block for as long as another program
+  locked the file.
+- A thread that ends no longer leaves parsed metadata lines in memory: all
+  threads share one cache of at most 64 lines.
+- A threaded write of many frames, and an extxyz write of one wide frame,
+  return the error of a full disk or quota instead of blocking.
+- A write no longer fails when the system refuses to map the file, and stores
+  the text with plain writes instead.
+- A write to NFS or SMB makes fewer requests: the class of a filesystem is not
+  asked for again while a process stays on it, a large write no longer reads
+  pages of the file it creates, and a ranked write opens and syncs that file
+  once.
+- A write to an NFS or SMB file that another node replaces or reads at the same
+  time tries the last rename again instead of failing.
+- CON-bin, extxyz, PDB and ranked shared-mode reads start again when another
+  node replaced the file and the read fails with `ESTALE`; the ranks of a
+  shared-mode read open the file again when one of them has the old one, and a
+  CON-bin read takes its header and its columns from one open file.
+- Converting a CON file to CON-bin returns the header it wrote, also when
+  another process replaces the file at the same time.
+- Files on network and parallel filesystems, and on FUSE without a block
+  device, are read and written without a memory map, so a lost server or a full
+  quota is an error and not a `SIGBUS`.
+  Plain CON text and CON-bin are synced there before the rename that publishes
+  them, and a whole-file read that fails with `ESTALE` is started again.
+  A read of one frame reads only the start of such a file.
+  Ranked writes use collective MPI-IO on Lustre, GPFS, BeeGFS, PanFS, CephFS,
+  WekaFS, GFS2, and OCFS2, and gather on rank 0 on OrangeFS, NFS, SMB, and
+  other network filesystems.
+  Scratch names differ between nodes, a new file takes its mode from the umask,
+  and a replaced file keeps its mode and group.
+  The CON bytes are unchanged.
+- Gzip, zstd, extxyz, and converted files, and those of `ConFrame.write_con`,
+  replace the old file only when they are complete, and are written in place
+  only for a symbolic link, a pipe, a device, a directory that takes no new
+  file, and on Unix a file with several hard links or another owner.
+- On CephFS, a stream read of a file that another node had just published could
+  return no frames and no error; the reader now asks for the length of the file
+  before it takes an empty read for the end.
+- On Linux a write that replaces a file no longer fails after the replacement
+  when another wait of the program collects the helper process first.
+- Overwriting a file on an SMB share no longer deletes it on Linux kernels
+  whose SMB client supports unnamed files.
+- The length unit `a0` is stored as `bohr`.
+  Its value is the same, and the bytes of a frame that is written with `a0`
+  change.
+  A frame whose units name `electron_charge` can be written. It was refused as
+  `InvalidUnits`.
+- The natural time unit is recognised in every accepted spelling, such as
+  `(u*angstrom^2/eV)^0.5` or `(Da*Å^2/eV)^0.5`.
+  It is stored as `(u*Å^2/eV)^0.5` on CON major 4 and as
+  `(amu*angstrom^2/eV)^0.5` on major 3 and earlier.
+  Before, 29 of the 30 spellings with `u`, `Da`, or `dalton` were stored as `(u
+  * angstrom^2 / eV) ^0.5`, so the bytes of a frame that is written with one of
+  them change.
+  `is_natural_time_spelling` and the `override_unit` of
+  `velocity_file_time_unit` accept the same spellings, and Python no longer
+  warns that such a label on major 3 is not applied.
+- Threaded and ranked writes to OrangeFS store a file from front to back on one
+  thread, because the Linux client can lose a range that is written out of
+  order.
+- `count_frames` and the C frame iterator no longer hold a whole plain file
+  over 128 MiB in memory on a filesystem where files are not mapped.
+- `rcso::decode_batch` no longer reserves memory for the blob count that a
+  damaged RCSB envelope claims.
+  A count near `u32::MAX` asked for about 100 GB before the first blob was
+  read.
+
+### Misc
+
+- On Linux a new plain CON text file gets its name from one `linkat`, and only
+  a replaced file starts the helper process that links and renames.
+- On Linux the helper process that replaces a file uses the memory of the
+  writer instead of a copy of its page tables.
+
+
 ## v0.28.0 - 2026-12-29
 
 ### Features
@@ -2574,6 +2683,7 @@ All notable changes to this project will be documented in this file. See [conven
 - (**version**) v0.1.0 - (fd6972a) - *HaoZeke*
 
 <!-- [[[cog exec(open("scripts/cog_inline.py").read()); emit_changelog_links(cog)]]] -->
+[v0.29.0]: https://github.com/lode-org/readcon-core/compare/v0.28.0...v0.29.0
 [v0.28.0]: https://github.com/lode-org/readcon-core/compare/v0.27.4...v0.28.0
 [v0.27.4]: https://github.com/lode-org/readcon-core/compare/v0.27.3...v0.27.4
 [v0.27.3]: https://github.com/lode-org/readcon-core/compare/v0.27.2...v0.27.3
