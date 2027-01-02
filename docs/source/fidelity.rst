@@ -11,7 +11,7 @@ Fixtures, under ``bench/fidelity/fixtures/``:
 
 - ``neb_band_3.con`` is the first three images of ``resources/examples/neb_band.con``, copied up to the line ``example NEB image 3``.
 
-- ``pt100_slab.con`` is the Pt(100) 2x2x2 slab with one hollow adatom. The paper lives in a separate repository. The bottom four atoms are fixed on every axis. The adatom is fixed in z only. Velocities are not in this file.
+- ``pt100_slab.con`` is the Pt(100) 2x2x2 slab with one hollow adatom. The paper lives in a separate repository. The bottom four atoms are fixed in all three directions. The adatom is fixed in z only. Velocities are not in this file.
 
 - ``tiny_multi_cuh2.convel`` and ``v30_fs_label.convel`` are byte copies of the files of the same name under ``resources/test/``.
 
@@ -27,7 +27,7 @@ Tools, each on the same path, with the entry point or format it documents:
 
 - chemfiles, asked for format ``CON``.
 
-- eOn's Python reader, ``eon.fileio.loadcons`` and ``savecon``, when ``EON_ROOT`` points at a checkout. The commit used for the numbers in ``bench/fidelity/results/`` is recorded in ``fidelity.json``. The C++ client is not built here: ``client/ConFileIO.cpp:612`` calls ``readcon::read_all_frames``, and meson is not required by this rule.
+- eOn's Python reader, ``eon.fileio.loadcons`` and ``savecon``, when ``EON_ROOT`` points at a checkout. The commit used for the numbers in ``bench/fidelity/results/`` is recorded in ``fidelity.json``. This benchmark omits the C++ client: ``client/ConFileIO.cpp:612`` calls ``readcon::read_all_frames``, and meson is not required by this rule.
 
 Fields:
 
@@ -43,7 +43,7 @@ Fields:
 
 - ``frame_order`` compares frames by their sorted coordinates.
 
-- ``positional_zip_error`` is only meaningful for ``claisen.con``. It is the norm of the index-wise displacement minus ``readcon.minimum_image_displacements``, after ``readcon.atom_id_permutation`` and ``readcon.reorder_like``. The input values are also stored under ``claisen_positional_zip`` in the JSON.
+- ``positional_zip_error`` applies only to ``claisen.con``. It is the norm of the index-wise displacement minus ``readcon.minimum_image_displacements``, after ``readcon.atom_id_permutation`` and ``readcon.reorder_like``. The input values are also stored under ``claisen_positional_zip`` in the JSON.
 
 A float is ``exact`` at a difference of zero. Anything larger is ``within_tolerance`` only inside the tolerance on that row. readcon's text tolerance is 0. ASE's eon writer prints the cell with ``%-10.6f`` (``ase/io/eon.py:257``), so that cell tolerance is ``5e-7``. A path through a 3x3 cell matrix uses ``1e-8``. The tolerance is the writer's format, not a fit to one run.
 

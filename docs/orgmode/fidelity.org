@@ -7,7 +7,7 @@ Fixtures, under =bench/fidelity/fixtures/=:
 
 - =claisen.con= is the two-frame Claisen case from =tests/python/test_atom_correspondence.py=. The product is stored oxygen-first, and C5 is one cell along +x.
 - =neb_band_3.con= is the first three images of =resources/examples/neb_band.con=, copied up to the line =example NEB image 3=.
-- =pt100_slab.con= is the Pt(100) 2x2x2 slab with one hollow adatom. The paper lives in a separate repository. The bottom four atoms are fixed on every axis. The adatom is fixed in z only. Velocities are not in this file.
+- =pt100_slab.con= is the Pt(100) 2x2x2 slab with one hollow adatom. The paper lives in a separate repository. The bottom four atoms are fixed in all three directions. The adatom is fixed in z only. Velocities are not in this file.
 - =tiny_multi_cuh2.convel= and =v30_fs_label.convel= are byte copies of the files of the same name under =resources/test/=.
 
 =PROVENANCE.txt= in that directory names the sources. Regenerate with =python bench/fidelity/make_fixtures.py=.
@@ -18,7 +18,7 @@ Tools, each on the same path, with the entry point or format it documents:
 - ASE formats =readcon-con= and =readcon-convel=, resolved through =ase.ioformats= to =ase_readcon.io=. Geometry files use =readcon-con=. convel files use =readcon-convel=.
 - ASE's built-in =eon= reader and writer, ~format="eon"~.
 - chemfiles, asked for format =CON=.
-- eOn's Python reader, =eon.fileio.loadcons= and =savecon=, when =EON_ROOT= points at a checkout. The commit used for the numbers in =bench/fidelity/results/= is recorded in =fidelity.json=. The C++ client is not built here: =client/ConFileIO.cpp:612= calls =readcon::read_all_frames=, and meson is not required by this rule.
+- eOn's Python reader, =eon.fileio.loadcons= and =savecon=, when =EON_ROOT= points at a checkout. The commit used for the numbers in =bench/fidelity/results/= is recorded in =fidelity.json=. This benchmark omits the C++ client: =client/ConFileIO.cpp:612= calls =readcon::read_all_frames=, and meson is not required by this rule.
 
 Fields:
 
@@ -28,7 +28,7 @@ Fields:
 - =cell= is the three lengths and three angles on every frame. =fidelity.json= records whether the input uses one cell for every frame.
 - =velocities= are the numbers in the file. =velocity_unit= is the =units.time= label. For spec 1, spec 2, and spec 3.0 the authoritative unit is the natural unit even when the file says =fs= (=src/units.rs:406=). =label_changed= means the numbers survived and the label did not.
 - =frame_order= compares frames by their sorted coordinates.
-- =positional_zip_error= is only meaningful for =claisen.con=. It is the norm of the index-wise displacement minus =readcon.minimum_image_displacements=, after =readcon.atom_id_permutation= and =readcon.reorder_like=. The input values are also stored under =claisen_positional_zip= in the JSON.
+- =positional_zip_error= applies only to =claisen.con=. It is the norm of the index-wise displacement minus =readcon.minimum_image_displacements=, after =readcon.atom_id_permutation= and =readcon.reorder_like=. The input values are also stored under =claisen_positional_zip= in the JSON.
 
 A float is =exact= at a difference of zero. Anything larger is =within_tolerance= only inside the tolerance on that row. readcon's text tolerance is 0. ASE's eon writer prints the cell with =%-10.6f= (=ase/io/eon.py:257=), so that cell tolerance is =5e-7=. A path through a 3x3 cell matrix uses =1e-8=. The tolerance is the writer's format, not a fit to one run.
 

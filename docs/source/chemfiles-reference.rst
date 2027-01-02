@@ -1,6 +1,6 @@
-==============================================
-Reference — Chemfiles conversion and selection
-==============================================
+=============================================
+Reference: Chemfiles conversion and selection
+=============================================
 
 
 .. note::
@@ -32,7 +32,7 @@ Feature and install matrix
     | Full editable | ``maturin develop --features python,chemfiles`` | n/a                   | true                                                  |
     +---------------+-------------------------------------------------+-----------------------+-------------------------------------------------------+
 
-Optional extra on lean package: ``readcon[chemfiles]`` → depends on
+Optional extra on lean package: ``readcon[chemfiles]`` depends on
 ``readcon-chemfiles==X.Y.Z`` (same version; avoid installing both modules).
 
 Rust modules
@@ -43,7 +43,7 @@ Rust modules
     +---------------------------------------+-----------------------------------+
     | Module                                | Role                              |
     +=======================================+===================================+
-    | ``readcon_core::chemfiles_import``    | Foreign format → ``ConFrame``     |
+    | ``readcon_core::chemfiles_import``    | Foreign format to ``ConFrame``    |
     +---------------------------------------+-----------------------------------+
     | ``readcon_core::chemfiles_selection`` | Selection grammar on ``ConFrame`` |
     +---------------------------------------+-----------------------------------+
@@ -67,7 +67,7 @@ Rust modules
     +------------------------------------------------------+-------------------------------------------------------------------------------+
     | ``con_frames_from_trajectory_path_with(path, opts)`` | Skip / stride / topology / ``guess_bonds``                                    |
     +------------------------------------------------------+-------------------------------------------------------------------------------+
-    | ``con_frames_from_memory(data, format)``             | Buffer + format name (``"XYZ"``, …)                                           |
+    | ``con_frames_from_memory(data, format)``             | Buffer + format name (``"XYZ"``, etc.)                                        |
     +------------------------------------------------------+-------------------------------------------------------------------------------+
     | ``con_frames_from_memory_with``                      | Memory + skip / stride / ``guess_bonds``                                      |
     +------------------------------------------------------+-------------------------------------------------------------------------------+
@@ -75,7 +75,7 @@ Rust modules
     +------------------------------------------------------+-------------------------------------------------------------------------------+
     | ``chemfiles_internal_units_json()``                  | Line-2 units chemfiles actually emits (Å, ps, amu)                            |
     +------------------------------------------------------+-------------------------------------------------------------------------------+
-    | ``bonds_from_chemfiles_frame``                       | Topology → ``Vec<Bond>``                                                      |
+    | ``bonds_from_chemfiles_frame``                       | Topology to ``Vec<Bond>``                                                     |
     +------------------------------------------------------+-------------------------------------------------------------------------------+
     | ``chemfiles_enabled()``                              | ``const fn`` probe                                                            |
     +------------------------------------------------------+-------------------------------------------------------------------------------+
@@ -95,7 +95,7 @@ available with the feature (needs ``chemfiles::Frame`` in the signature).
     +-------------------------------------------------+--------------------------------------+
     | ``evaluate_selection_on_con_frame(sel, frame)`` | Full result                          |
     +-------------------------------------------------+--------------------------------------+
-    | ``select_atom_indices(sel, frame)``             | Atom context → sorted unique indices |
+    | ``select_atom_indices(sel, frame)``             | Atom filter to sorted unique indices |
     +-------------------------------------------------+--------------------------------------+
     | ``parse_selection_string(sel)``                 | Context size only                    |
     +-------------------------------------------------+--------------------------------------+
@@ -104,9 +104,9 @@ Constants: ``CHEMFILES_EXTRA_PREFIX``, ``CHEMFILES_ATOM_PROPS_KEY``,
 ``CHEMFILES_ATOM_NAMES_KEY``, ``CHEMFILES_ATOM_TYPES_KEY``,
 ``CHEMFILES_RESIDUES_KEY``, ``CHEMFILES_UNIT_SYSTEM_KEY``.
 
-Imported frames stamp chemfiles **internal** units on CON line 2
+Imported frames write chemfiles **internal** units on CON line 2
 (``length`` ``angstrom``, ``time`` ``ps``, ``mass`` ``amu``). Chemfiles converts
-GRO nm → Å (and other format units) on read; the CON numbers are
+GRO nm to Å (and other format units) on read; the CON numbers are
 already in that system. Energy stays the CON default ``eV`` because
 chemfiles does not convert energies.
 
@@ -117,9 +117,9 @@ chemfiles does not convert energies.
     +-----------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
     | Chemfiles                                                                         | CON                                                                                                                                                                                                                                                                                                                                                                                              |
     +===================================================================================+==================================================================================================================================================================================================================================================================================================================================================================================================+
-    | Cell vectors                                                                      | Rows of ``lattice_vectors``; lengths and angles on lines 3 and 4. A frame without a cell has no ``lattice_vectors``                                                                                                                                                                                                                                                                              |
+    | Cell vectors                                                                      | Rows of ``lattice_vectors``; lengths and angles in header lines 3 and 4. A frame without a cell has no ``lattice_vectors``                                                                                                                                                                                                                                                                       |
     +-----------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
-    | ``pbc`` of an extended XYZ comment line                                           | ``pbc``. An axis is periodic when its cell vector has a length and this property does not call it open                                                                                                                                                                                                                                                                                           |
+    | ``pbc`` of an extended XYZ comment line                                           | ``pbc``. A direction is periodic when its cell vector has a length and this property does not call it open                                                                                                                                                                                                                                                                                       |
     +-----------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
     | Atom type                                                                         | The symbol. A type that is only a number, as in LAMMPS files, gives way to the element (the chemfiles name). Without an element the number stays the symbol, and Python gives a ``UserWarning``                                                                                                                                                                                                  |
     +-----------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
@@ -170,7 +170,7 @@ Python (``import readcon``)
 
 ``select`` / ``select_on_frame`` dict keys: ``selection``, ``context_size``, ``matches``
 (``list[list[int]]``), ``primary_indices``. ``format`` for memory import is a
-chemfiles name (``"XYZ"``, ``"PDB"``, ``"GRO"``, …).
+chemfiles name (``"XYZ"``, ``"PDB"``, ``"GRO"``, and others).
 
 ``n_threads`` on ``read_chemfiles`` sets the species-scan workers for a frame
 of at least 65536 atoms without velocities. ``None`` or ``0`` uses the machine
@@ -187,7 +187,7 @@ C / C++
     +=============================================================================================================+=======================================================================+
     | ``rkr_has_chemfiles_support``                                                                               | 0 or 1                                                                |
     +-------------------------------------------------------------------------------------------------------------+-----------------------------------------------------------------------+
-    | ``rkr_frame_select``                                                                                        | Fills ``RKRSelectionResult*``; stubs → ``RKR_STATUS_SELECTION_ERROR`` |
+    | ``rkr_frame_select``                                                                                        | Sets ``RKRSelectionResult*``; stubs -> ``RKR_STATUS_SELECTION_ERROR`` |
     +-------------------------------------------------------------------------------------------------------------+-----------------------------------------------------------------------+
     | ``rkr_selection_result_match_count`` / ``_context_size`` / ``_match_at`` / ``_primary_indices`` / ``_free`` | Always declared                                                       |
     +-------------------------------------------------------------------------------------------------------------+-----------------------------------------------------------------------+
@@ -238,7 +238,7 @@ Selection grammar (implemented on CON frames)
 
 These patterns are what CON selection implements (tests under
 ``chemfiles_selection_cpp_regression`` for topology cases). Format limits
-(``resname``, properties, impropers, geometry thresholds) are CON limits—see
+(``resname``, properties, impropers, geometry thresholds) are CON limits; see
 ``chemfiles-explain.org`` (**What selection cannot see on CON**). The optional
 conversion stack MAY reuse a third-party grammar engine; that is an
 implementation detail, not a second public API surface.

@@ -73,7 +73,7 @@ Parser (parser.rs)
 
 ``parse_frame_header``
     Consumes 9 header lines. Detects JSON
-    metadata on line 2 (starts with ``{``) for spec v2+; non-JSON line 2
+    metadata in header line 2 (starts with ``{``) for spec v2+; non-JSON line 2
     triggers legacy mode (``spec_version = 1``). Malformed JSON (starts
     with ``{`` but invalid) produces an error. Reserved metadata keys are
     checked against the spec schema.
@@ -132,12 +132,12 @@ Iterators (iterators.rs)
     (sequential fallback when ``parallel`` is off).
 
 - ``parse_frames_parallel()`` / ``parse_frames_parallel_with_threads()``
-  \:\: Rayon-based parallel parsing behind the ``parallel`` feature gate.
+  \:\: Rayon-based parallel parsing behind the ``parallel`` Cargo feature.
 
 FFI layer (ffi.rs)
 ------------------
 
-The ``ffi`` module and all unmangled ``rkr_*`` C ABI symbols are gated behind
+The ``ffi`` module and all unmangled ``rkr_*`` C ABI symbols require
 the ``capi`` Cargo feature (default off, so Rust ``rlib`` consumers do not
 export duplicate ``rkr_*`` symbols when two crate versions link into one
 binary). ``cargo-c``, Meson, and CMake enable ``capi`` automatically; direct
@@ -301,15 +301,15 @@ produces:
     | Windows DLL + import lib | ``target/.../readcon_core.dll{,.lib}`` | ``$PREFIX/{bin,lib}/readcon_core.dll{,.lib}``    |
     +--------------------------+----------------------------------------+--------------------------------------------------+
 
-The header is shipped pre-generated at ``include/readcon-core.h``.
+The pre-generated header lives at ``include/readcon-core.h``.
 That header includes ``readcon-core-version.h``, and the prebuilt C ABI
-tarball ships both files.
+tarball includes both files.
 CMake (``FetchContent`` / ``find_package``), Meson (wrap / ``pkg.generate``
 ``filebase: readcon-core``), and cargo-c (``generation = false``) all
 install that file. They MUST NOT run cbindgen. The cxx source tarball
-(``scripts/package-cxx.sh`` → ``readcon-core-cxx-$VERSION.tar.gz`` on the
+(``scripts/package-cxx.sh`` -> ``readcon-core-cxx-$VERSION.tar.gz`` on the
 GitHub Release) is the FetchContent / wrapdb URL. The prebuilt C ABI
-tarball (``scripts/package-clib.sh`` →
+tarball (``scripts/package-clib.sh`` ->
 ``readcon-core-clib-$VERSION-$target.tar.gz``) is the Julia / Fortran /
 ``pkg-config`` consumer path; attach it to an existing tag with
 ``.github/workflows/c_lib_tarball.yml`` (``workflow_dispatch`` ``tag``).
@@ -323,7 +323,7 @@ differ. Windows + chemfiles is not a clib asset. Maintainers only:
 The
 ``generation = false`` flag in ``[package.metadata.capi.header]`` tells
 cargo-c to copy it from the install assets list rather than running
-cbindgen at install time. Optional metatensor C exports are gated
+cbindgen at install time. Optional metatensor C exports are conditional
 (``READCON_CORE_HAS_METATENSOR``); prefer ``include/readcon-metatensor.h``
 (``metatensor.h`` first). Fat builds write
 ``target/<profile>/readcon-metatensor.env`` for include/lib. Ownership:
@@ -334,7 +334,7 @@ the committed header and checks that the library exports the declared
 ``rkr_*`` symbols.
 
 The ``[package.metadata.capi.pkg_config] filename = "readcon-core"``
-override is load-bearing: without it cargo-c defaults the .pc filename
+override is required: without it cargo-c defaults the .pc filename
 to the ``[lib]`` name (``readcon_core``), which downstream packagers check
 for at the hyphenated name.
 
@@ -359,7 +359,7 @@ a mimalloc allocation to the other copy of ``std`` for a glibc free.
 C ABI stability contract (``rkr_*``)
 ------------------------------------
 
-The published C surface is the ``rkr_*`` API in the shipped
+The published C surface is the ``rkr_*`` API in the committed
 ``include/readcon-core.h``. Consumers compile against that header. They
 MUST NOT run cbindgen. The C++ wrapper (``include/readcon-core.hpp``) is a
 header-only RAII layer over the same symbols.
@@ -403,7 +403,7 @@ classifier and the SONAME/semver major bump. Until that tag:
   in a patch.
 
 - A breaking C change requires a 0.15+ minor (0.x semver) and a
-  matching header/SONAME bump. Downstream packagers that ship
+  matching header/SONAME bump. Downstream packagers that provide
   ``run_exports`` SHOULD pin an ``upper_bound`` of ``x.x`` for that reason.
 
 Drift check \*\*

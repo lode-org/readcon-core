@@ -102,7 +102,7 @@ See [docs/orgmode/benchmarks.org](docs/orgmode/benchmarks.org).
 -   **Parallel frames:** Rayon behind the `parallel` Cargo feature. Pass `n_threads` of 2 or more. The default read stays on the calling thread. Equal-length frames skip the serial header walk.
 -   **Writers:** append an uncompressed file, flush the 8 KiB buffer, and stream one Python frame at a time. `.gz` and `.zst` select the codec.
 -   **ASE:** the `ase-readcon` package registers `readcon-con` and `readcon-convel` on `ase.ioformats`.
--   **Bindings:** Python (PyO3), Julia (ccall), C (shipped header), C++ (RAII header), Fortran (fpm); hourglass ABI patterned on [metatensor](https://github.com/metatensor/metatensor).
+-   **Bindings:** Python (PyO3), Julia (ccall), C (included header), C++ (RAII header), Fortran (fpm); hourglass ABI patterned on [metatensor](https://github.com/metatensor/metatensor).
 -   **Allocators:** Rust library builds do not install a process-wide allocator, and `default-features = false` does not include mimalloc. Applications choose their allocator in their final binary. The `mimalloc-allocator` feature is for final readcon artifacts only; the Python module and C cdylib enable it with local-dynamic TLS. The C static archive keeps the system allocator, and `static_system_alloc` remains accepted for compatibility.
 -   **Metadata helpers:** Typed `energy`, `frame_index`, `time`, `timestep`, `neb_bead`, `neb_band` across bindings; raw JSON still available.
 -   **Validation:** `validate=true` enforces finiteness, reserved keys, geometry, labels, symbols, section presence, identity columns.
@@ -127,10 +127,12 @@ hand-rolling XYZ and a private atoms object.
 -   **Plotting:** [chemparseplot](https://chemparseplot.rgoswami.me) (+ [rgpycrumbs](https://rgpycrumbs.rgoswami.me)) on the same files
 -   **Measurements:** Cachegrind I-refs; PR ASV (one runner, memray peaks); peer scripts in `benches/`. [benchmarks.org](docs/orgmode/benchmarks.org)
 
-    # foreign → CON (needs --features chemfiles)
-    cargo run --release --features chemfiles -- convert structure.xyz structure.con
-    # Python (readcon-chemfiles or maturin --features python,chemfiles)
-    # python -c "import readcon; readcon.convert_to_con('structure.xyz','structure.con')"
+```shell
+# foreign to CON (needs --features chemfiles)
+cargo run --release --features chemfiles -- convert structure.xyz structure.con
+# Python (readcon-chemfiles or maturin --features python,chemfiles)
+# python -c "import readcon; readcon.convert_to_con('structure.xyz','structure.con')"
+```
 
 How-to: [docs/orgmode/migrate.org](docs/orgmode/migrate.org). Chemfiles path (CI-run):
 [chemfiles-notebook](docs/orgmode/chemfiles-notebook.org). Corpora:
@@ -210,7 +212,7 @@ How-to: [docs/orgmode/migrate.org](docs/orgmode/migrate.org). Chemfiles path (CI
 </tbody>
 </table>
 
-The C/C++ headers are **shipped** (`include/readcon-core.h`). cbindgen is a maintainer tool, not a consumer dependency. C99 (`readcon-core.h`) or C++17 (`readcon-core.hpp`) compiler. FetchContent URL: `readcon-core-cxx-$VERSION.tar.gz` on the GitHub Release.
+The C/C++ headers are **included** (`include/readcon-core.h`). cbindgen is a maintainer tool, not a consumer dependency. C99 (`readcon-core.h`) or C++17 (`readcon-core.hpp`) compiler. FetchContent URL: `readcon-core-cxx-$VERSION.tar.gz` on the GitHub Release.
 Full matrix: [getting-started](docs/orgmode/getting-started.org).
 
 
@@ -239,7 +241,9 @@ Short Python path from the repository root:
 
 Rust smoke (same fixture):
 
-    cargo run --example rust_usage -- resources/test/tiny_multi_cuh2.con
+```shell
+cargo run --example rust_usage -- resources/test/tiny_multi_cuh2.con
+```
 
 Other languages and task recipes: [docs/orgmode/howto.org](docs/orgmode/howto.org).
 Conversion from XYZ/PDB/GRO: [chemfiles-tutorial](docs/orgmode/chemfiles-tutorial.org).
@@ -250,7 +254,7 @@ Conversion from XYZ/PDB/GRO: [chemfiles-tutorial](docs/orgmode/chemfiles-tutoria
 ## Design Decisions
 
 -   **Lazy parsing:** `ConFrameIterator` parses one frame at a time for large trajectories.
--   **Hourglass FFI:** shipped C header plus a hand-written C++ RAII wrapper, same pattern as [metatensor](https://github.com/metatensor/metatensor). CMake FetchContent, Meson wrap, and `readcon-core.pc` do not run cbindgen.
+-   **Hourglass FFI:** bundled C header plus a hand-written C++ RAII wrapper, same pattern as [metatensor](https://github.com/metatensor/metatensor). CMake FetchContent, Meson wrap, and `readcon-core.pc` do not run cbindgen.
 
 
 <a id="orgd88ce4e"></a>
@@ -260,9 +264,9 @@ Conversion from XYZ/PDB/GRO: [chemfiles-tutorial](docs/orgmode/chemfiles-tutoria
 Two exposure modes:
 
 1.  **Opaque handles** (`RKRConFrame*`): client calls Rust accessors
-    (`rkr_frame_get_header_line`, …). Hides layout; ABI can evolve behind the
+    (`rkr_frame_get_header_line`, and others). Hides layout; ABI can evolve behind the
     handle.
-2.  **Transparent `#[repr(C)]` extract** (`rkr_frame_to_c_frame` → `CFrame`):
+2.  **Transparent `#[repr(C)]` extract** (`rkr_frame_to_c_frame` -> `CFrame`):
     client owns a flat atom table for hot loops and frees it with
     `free_c_frame`.
 
@@ -341,7 +345,7 @@ Same as CON, with an additional velocity section after each frame's coordinates:
 
 <tr>
 <td class="org-left">Import</td>
-<td class="org-left">Optional chemfiles → CON</td>
+<td class="org-left">Optional chemfiles to CON</td>
 </tr>
 
 <tr>

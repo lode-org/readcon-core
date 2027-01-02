@@ -1,6 +1,6 @@
-============================
-How-to — CON I/O by language
-============================
+===========================
+How-to: CON I/O by language
+===========================
 
 
 .. note::
@@ -8,7 +8,7 @@ How-to — CON I/O by language
    Diátaxis *how-to* (goal-oriented recipes). Learning path first:
    :doc:`tutorial`. Conversion tasks: :doc:`chemfiles-howto`.
 
-These pages answer **how do I …** once you already know the shape of a CON file
+These pages answer **how do I ...** once you already know the shape of a CON file
 from the :doc:\`tutorial\`. Pick a language section and copy the block that matches
 your task. For XYZ/PDB/GRO ingress use the chemfiles how-to, not this page.
 Pairing atoms across frames by column 5 is :doc:\`atom-correspondence\`.
@@ -29,7 +29,7 @@ There are two distinct version queries:
    implements (compile-time constant).
 
 2. **File spec version**: the version a particular file was written
-   with, parsed from the JSON metadata on line 2. Legacy files
+   with, parsed from the JSON metadata in header line 2. Legacy files
    without JSON metadata report version 1.
 
 Rust
@@ -100,7 +100,7 @@ Working with JSON metadata
 /Added in v0.6.0.
 
 Line 2 of every v2 CON file contains a JSON object. The writer always
-stamps ``con_spec_version``; additional keys survive round-trips.
+writes ``con_spec_version``; additional keys survive round-trips.
 
 Rust: attaching custom metadata
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -248,7 +248,7 @@ Building frames from data
 
 Use ``ConFrameBuilder`` to construct frames programmatically. The
 ``atom_id`` parameter (6th argument to ``add_atom``) is the original atom
-index -- the position of this atom in your input before type-based
+index, the position of this atom in your input before type-based
 grouping. The builder groups atoms by symbol and mass automatically, but
 preserves each atom's ``atom_id`` so the original ordering can be
 reconstructed. Isotopes of one element, such as H and D, are separate
@@ -347,7 +347,7 @@ The path readers above decompress a ``.con.gz`` or ``.con.zst`` file into one bu
 Frames and parse errors are those of ``ConFrameIterator::from_bytes`` over the whole stream.
 The reader stops after the first error.
 When the source fails, the reader first returns the frames that ``from_bytes`` finds in the bytes read before the failure, then the input or output error.
-A frame is returned once the stream has ended, or once a line with text and one more line follow it, because the parser looks that far ahead to decide where a frame ends.
+A frame is returned once the stream has ended, or once a line with text and one more line follow it; the parser looks that far ahead to decide where a frame ends.
 A frame larger than one read makes the buffer grow to that frame plus one read.
 For a frame longer than eight reads, an eighth of the frame takes the place of that read.
 
@@ -477,7 +477,7 @@ Readers share it, including the C reader and a parallel parse.
 Versions 1, 2, and 3.0 store velocities in the natural time unit
 ``(amu*angstrom^2/eV)^0.5`` (about 10.18 fs). A ``units.time`` label of
 ``fs`` on those versions describes the header. It is not the unit of the
-numbers (CON-units.8, CON-units.9). A rewrite stamps minor 1. From
+numbers (CON-units.8, CON-units.9). A rewrite sets minor 1. From
 minor 1, ``units.time`` is authoritative (CON-units.10), so the writer
 replaces ``fs`` with that natural-unit spelling. The numbers stay as
 they were. From minor 1, ``units.time`` is the velocity time unit.
@@ -552,7 +552,7 @@ with no per-axis constraint is built from ``read_coords``. Each frame keeps
 its own line 2, so every image has its own energy, ``info``, periodic flags
 and cell vectors. It also keeps its own element order, so a later frame
 stored oxygen-first stays oxygen-first and each atom keeps that element's
-mass. Velocities, forces, a per-axis mask, and units other than Angstrom,
+mass. Velocities, forces, a per-axis mask, and units other than ångström,
 eV and amu use the frame objects.
 
 A write stores the energy and the forces that ``atoms.calc`` already has for
@@ -574,7 +574,7 @@ Column 5 is the per-atom array ``atom_id``. A read sets
 When the array is absent the atoms are numbered ``0 .. n-1``. ASE tags are
 not column 5.
 
-A hold on every axis is ``FixAtoms``. A hold on some axes is
+Holding all three directions uses ``FixAtoms``. Holding a subset of directions uses
 ``FixCartesian`` with that mask, for example a Pt(100) adatom held in z
 only. The mask round-trips.
 
@@ -635,11 +635,11 @@ Column arrays
 
 ``read_con`` keeps each frame's coordinates in the buffer the parse wrote.
 ``frame.xyz`` views that buffer, and every frame of one read has the same
-``base``, which owns the buffers. ``columns()`` returns the coordinates as one
+``base``, which holds the buffers. ``columns()`` returns the coordinates as one
 ``positions`` array, so a later call is the same array. A one-frame read
 returns its parse buffer; a longer read packs the frames once, on the
 first call, and the frames then read that array. ``masses`` is ``(frames, atoms)``, ``fixed``
-is ``(frames, atoms, 3)`` with ``1.0`` on a held axis, and ``cell`` is
+is ``(frames, atoms, 3)`` with ``1.0`` on a held direction, and ``cell`` is
 ``(frames, 6)``. ``velocities`` and ``forces`` are present when any frame has
 that section. ``atom_ids`` and ``atomic_numbers`` are ``(frames, atoms)``
 uint64 copies. ``symbols`` is an object array of that shape, one Python
@@ -1290,7 +1290,7 @@ PDB columns
 Positions are ``(frames, atoms, 3)``, masses are ``(frames, atoms)``, and the
 cell is ``(frames, 6)`` with lengths then angles. ``CRYST1`` fills the cell.
 ``ATOM`` and ``HETATM`` lines use the fixed coordinate columns. The element
-is the two characters at columns 77–78 when they are present. Masses are
+is the two characters at columns 77-78 when they are present. Masses are
 filled for H and Cu. Any other element is NaN. ``ENDMDL`` closes a frame.
 A file with no model records is one frame.
 
@@ -1340,8 +1340,8 @@ feature. A lean library returns a writer whose ``valid`` is false.
     end if
     call frame%free()
 
-Chemfiles — convert other formats into CON
-------------------------------------------
+Chemfiles: convert other formats into CON
+-----------------------------------------
 
 Foreign formats are a separate how-to track:
 

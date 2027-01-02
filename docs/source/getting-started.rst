@@ -89,7 +89,7 @@ Language API notes: :doc:`bindings`.
 Fortran / C / C++
 ~~~~~~~~~~~~~~~~~
 
-Headers in ``include/`` are shipped. cbindgen is **not** required.
+Headers in ``include/`` are included. cbindgen is **not** required.
 CMake FetchContent / ``find_package(readcon-core)``, Meson
 ``dependency('readcon-core')``, or ``pkg-config --libs readcon-core``
 after a prefix install. The cxx tarball on the GitHub Release is
@@ -107,7 +107,7 @@ after a prefix install. The cxx tarball on the GitHub Release is
     target_link_libraries(app PRIVATE readcon-core::shared)
 
 The slim cxx tarball on the ``v0.29.0`` GitHub Release is the FetchContent
-URL. A vendor tarball (``readcon-core-cxx-0.29.0-vendor.tar.gz``) ships
+URL. A vendor tarball (``readcon-core-cxx-0.29.0-vendor.tar.gz``) bundles
 crates for offline builds. The Meson wrap file is
 ``packaging/wrapdb/readcon-core.wrap`` on that same release.
 
@@ -134,7 +134,7 @@ Fortran smoke from a checkout (after ``cargo build --release --features capi``):
 Prebuilt C ABI (no local cargo): unpack
 ``readcon-core-clib-$VERSION-$target.tar.gz`` from the GitHub Release, then
 ``export READCON_CORE_LIB`` / ``PKG_CONFIG_PATH``. Attach assets to an
-already-published tag with Actions → **C ABI library tarball** →
+already-published tag with Actions > **C ABI library tarball** >
 ``tag=vX.Y.Z``. Windows + chemfiles is not a clib asset.
 
 ASE
@@ -200,13 +200,13 @@ Documentation follows `Diátaxis <https://diataxis.fr/>`_. Use one quadrant at a
     +-------------------------------------------------+------------------------------------------------+-------------+
     | Goal                                            | Page                                           | Kind        |
     +=================================================+================================================+=============+
-    | Learn CON I/O end-to-end                        | :doc:`tutorial`                                | Tutorial    |
+    | Learn full CON I/O                              | :doc:`tutorial`                                | Tutorial    |
     +-------------------------------------------------+------------------------------------------------+-------------+
-    | Migrate foreign formats → CON (+ db, selection) | :doc:`migrate`                                 | How-to      |
+    | Migrate foreign inputs to CON (+ db, selection) | :doc:`migrate`                                 | How-to      |
     +-------------------------------------------------+------------------------------------------------+-------------+
     | Task recipes by language                        | :doc:`howto`                                   | How-to      |
     +-------------------------------------------------+------------------------------------------------+-------------+
-    | XYZ / PDB / GRO → CON                           | :doc:`chemfiles-tutorial`                      | Tutorial    |
+    | XYZ / PDB / GRO to CON                          | :doc:`chemfiles-tutorial`                      | Tutorial    |
     +-------------------------------------------------+------------------------------------------------+-------------+
     | Batch convert / C conversion API                | :doc:`chemfiles-howto`                         | How-to      |
     +-------------------------------------------------+------------------------------------------------+-------------+

@@ -1,6 +1,6 @@
-=================================
-How-to — migrate a stack onto CON
-=================================
+================================
+How-to: migrate a stack onto CON
+================================
 
 
 .. note::
@@ -143,8 +143,8 @@ Screening indexes use the same field meanings as ``readcon_core::index_proj``
 (finite energy, formula, sections mask). That only works if the blob on disk is
 CON, not a private trajectory dialect.
 
-Batch: many foreign files → CON
--------------------------------
+Batch: many foreign files to CON
+--------------------------------
 
 .. code:: shell
 

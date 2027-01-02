@@ -7,11 +7,11 @@ Executable Chemfiles notebook
 
    This page is the *Org-mode Babel source* for the chemfiles conversion
    path. ``scripts/run-chemfiles-notebook.sh`` runs
-   ``org-babel-tangle`` → ``docs/notebooks/chemfiles_ingress.py``, **fails on
+   ``org-babel-tangle`` -> ``docs/notebooks/chemfiles_ingress.py``, **fails on
    tangle drift**, then ``python3`` that file (not a silent Babel-session
    fallback). CI (``ci_python.yml`` chemfiles matrix) runs that script after
    ``maturin develop --features python,chemfiles``. Learning narrative
-   (including Rust prose): :doc:`chemfiles-tutorial` — only this notebook's
+   (including Rust prose): :doc:`chemfiles-tutorial`; only this notebook's
    Python blocks are CI-executed.
 
 Literate, plain-text notebook (not a committed ``.ipynb``). Requires
@@ -158,4 +158,4 @@ Run from the shell
 
 Emacs: ``C-c C-c`` on blocks is fine interactively. CI and
 ``scripts/run-chemfiles-notebook.sh`` re-tangle, refuse drift, and run
-``docs/notebooks/chemfiles_ingress.py`` only — do not hand-edit the tangled ``.py``.
+``docs/notebooks/chemfiles_ingress.py`` only; do not hand-edit the tangled ``.py``.

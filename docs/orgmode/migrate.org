@@ -1,4 +1,4 @@
-#+title: How-to — migrate a stack onto CON
+#+title: How-to: migrate a stack onto CON
 #+options: toc:nil num:nil ^:nil
 #+description: Task guide: foreign formats to .con, Atomic Simulation Environment (ASE) hand-off, multi-language link.
 
@@ -138,7 +138,7 @@ Screening indexes use the same field meanings as =readcon_core::index_proj=
 (finite energy, formula, sections mask). That only works if the blob on disk is
 CON, not a private trajectory dialect.
 
-* Batch: many foreign files → CON
+* Batch: many foreign files to CON
 
 #+begin_src shell
 for f in structures/*.{xyz,pdb,gro}; do

@@ -1,4 +1,4 @@
-#+title: How-to — Chemfiles conversion and selection
+#+title: How-to: Chemfiles conversion and selection
 #+options: toc:nil num:nil ^:nil
 
 
@@ -13,9 +13,9 @@
 
 ([[file:howto.org][howto]]) or finish [[file:chemfiles-tutorial.org][the chemfiles tutorial]] once.
 
-* How to convert a single structure file (XYZ, PDB, GRO, …) to CON
+* How to convert a single structure file (XYZ, PDB, GRO) to CON
 
-*Goal:* one file on disk → one =.con=.
+*Goal:* one file on disk to one =.con=.
 
 *Rust* (requires =--features chemfiles=):
 
@@ -23,7 +23,7 @@
 use readcon_core::chemfiles_import::con_frame_from_trajectory_path;
 use readcon_core::writer::ConFrameWriter;
 
-let frame = con_frame_from_trajectory_path("input.pdb")?; // or .xyz, .gro, …
+let frame = con_frame_from_trajectory_path("input.pdb")?; // or .xyz, .gro, etc.
 let mut w = ConFrameWriter::from_path("output.con")?;
 w.write_frame(&frame)?;
 #+end_src
@@ -53,12 +53,12 @@ let every_other = con_frames_from_trajectory_path_with(
 
 #+begin_src python
 import readcon
-frame = readcon.read_chemfiles_first("input.pdb")  # or .xyz, .gro, …
+frame = readcon.read_chemfiles_first("input.pdb")  # or .xyz, .gro, etc.
 frame.write_con("output.con")
 # multi-frame:
 for i, f in enumerate(readcon.read_chemfiles("traj.xyz")):
     f.write_con(f"frame_{i}.con")
-# or one multi-frame CON via write_con(list) — use readcon.write_con(path, frames)
+# or one multi-frame CON via write_con(list); use readcon.write_con(path, frames)
 frames = readcon.read_chemfiles("traj.xyz")
 readcon.write_con("traj.con", frames)
 #+end_src
@@ -114,7 +114,7 @@ let oxygens = select_atom_indices("name O", frame)?;
 #+end_src
 
 Works *without* =bonds= for atom selectors. On lean builds / lean wheels,
-APIs exist but return =FeatureDisabled= / =RuntimeError= — install full
+APIs exist but return =FeatureDisabled= / =RuntimeError=; install full
 chemfiles support.
 
 * How to select bonds and angles

@@ -24,13 +24,13 @@ bcon file):
 
 | Cap'n Proto | Maps to |
 |-------------|---------|
-| =ConAtom.fixedMask= (u8, 0–7) | per-axis constraints (=encode_fixed_bitmask=) |
+| =ConAtom.fixedMask= (u8, 0-7) | per-axis constraints (=encode_fixed_bitmask=) |
 | =ConAtom= velocity / force / energy / charge / spin / magmom / displacement / spread | =AtomDatum= optional sections |
 | =ConFrameData.specVersion= | =FrameHeader.spec_version= (default 2) |
 | =hasForces= / =hasEnergies= / =hasCharges= / =hasSpins= / =hasMagmoms= / =hasDisplacements= / =hasSpreads= | section presence |
 | =massesPerType= / =natmsPerType= | type table |
 | =sections= | declared section names |
-| =metadataJson= | free-form + reserved JSON keys (=units=, energy, NEB, …) |
+| =metadataJson= | free-form + reserved JSON (=units=, energy, NEB, others) |
 | =strictValidation= / =sectionsDeclared= | parse policy flags |
 
 Round-trip helpers live in =src/rpc/convert.rs= (=fill_frame_builder= /

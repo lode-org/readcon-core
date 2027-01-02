@@ -1,6 +1,6 @@
-===========================================
-How-to — Chemfiles conversion and selection
-===========================================
+==========================================
+How-to: Chemfiles conversion and selection
+==========================================
 
 
 .. note::
@@ -15,10 +15,10 @@ The words MUST, MUST NOT, SHOULD, SHOULD NOT, and MAY on this page follow `RFC 2
 
 (:doc:`howto`) or finish :doc:`chemfiles-tutorial` once.
 
-How to convert a single structure file (XYZ, PDB, GRO, …) to CON
-----------------------------------------------------------------
+How to convert a single structure file (XYZ, PDB, GRO) to CON
+-------------------------------------------------------------
 
-**Goal:** one file on disk → one ``.con``.
+**Goal:** one file on disk to one ``.con``.
 
 **Rust** (requires ``--features chemfiles``):
 
@@ -27,7 +27,7 @@ How to convert a single structure file (XYZ, PDB, GRO, …) to CON
     use readcon_core::chemfiles_import::con_frame_from_trajectory_path;
     use readcon_core::writer::ConFrameWriter;
 
-    let frame = con_frame_from_trajectory_path("input.pdb")?; // or .xyz, .gro, …
+    let frame = con_frame_from_trajectory_path("input.pdb")?; // or .xyz, .gro, etc.
     let mut w = ConFrameWriter::from_path("output.con")?;
     w.write_frame(&frame)?;
 
@@ -57,12 +57,12 @@ Stride / random access uses chemfiles ``read_step``:
 .. code:: python
 
     import readcon
-    frame = readcon.read_chemfiles_first("input.pdb")  # or .xyz, .gro, …
+    frame = readcon.read_chemfiles_first("input.pdb")  # or .xyz, .gro, etc.
     frame.write_con("output.con")
     # multi-frame:
     for i, f in enumerate(readcon.read_chemfiles("traj.xyz")):
         f.write_con(f"frame_{i}.con")
-    # or one multi-frame CON via write_con(list) — use readcon.write_con(path, frames)
+    # or one multi-frame CON via write_con(list); use readcon.write_con(path, frames)
     frames = readcon.read_chemfiles("traj.xyz")
     readcon.write_con("traj.con", frames)
 
@@ -120,7 +120,7 @@ coincide).
     let oxygens = select_atom_indices("name O", frame)?;
 
 Works **without** ``bonds`` for atom selectors. On lean builds / lean wheels,
-APIs exist but return ``FeatureDisabled`` / ``RuntimeError`` — install full
+APIs exist but return ``FeatureDisabled`` / ``RuntimeError``; install full
 chemfiles support.
 
 How to select bonds and angles

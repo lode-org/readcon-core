@@ -14,7 +14,7 @@ choices from this page and the spec.
 
 | Feature | v1 (original eOn) | v2 (readcon-core 0.6.0+) |
 |---------------------------------+--------------------+-------------------------------------|
-| Machine-readable metadata | No | JSON object on line 2 |
+| Machine-readable metadata | No | JSON object in header line 2 |
 | Spec version in file | No | =con_spec_version= key |
 | Column 5 semantics | Undefined | =atom_id= (pre-grouping index) |
 | Per-direction constraints | No (single flag) | Bitmask column 4 (0-7) |
@@ -27,7 +27,7 @@ choices from this page and the spec.
 | NEB image identity | No | =neb_bead=, =neb_band= keys |
 | Compression | No | Transparent gzip (.con.gz) |
 
-* Why JSON on line 2 (not elsewhere)
+* Why JSON in header line 2 (not elsewhere)
 
 ** Alternatives considered
 
@@ -46,7 +46,7 @@ choices from this page and the spec.
 
 Line 2 was historically "Time" or empty in eOn files. No tool assigns
 it semantic meaning. The Python writer in eOn emits an empty string.
-The C++ writer round-trips whatever was there. Placing JSON on line 2
+The C++ writer round-trips whatever was there. Placing JSON in header line 2
 is invisible to old readers (they just see a different comment string)
 and detectable by new readers (starts with ={=).
 
@@ -158,13 +158,13 @@ so consumers MUST NOT see a corrupt parse on a zstd file.
 
 1. *bcon (Cap'n Proto on disk)*: serialize =ConFrame= with the existing
    =schema/ReadCon.capnp= layout (or a packed sibling) so a campaign
-   can =mmap= a frame without a text parse. Attractive for random
+   can =mmap= a frame without a text parse. Suited to random
    access over millions of images.
-2. *gzip/zstd of the text*: already shipped. Decompresses to a
+2. *gzip/zstd of the text*: already available. Decompresses to a
    =String= then parses. Smaller files, same grammar, no new
    authority.
 3. *readcon-db RCSO*: cooked SoA numerics inside LMDB. Fast screening
-   (energy, formula, section presence). Not a round-trippable
+   (energy, formula, section presence). It omits fields needed for a round-trippable
    checkpoint: =atom_id=, JSON keys, and generator comments are not the
    store's job.
 
@@ -188,7 +188,7 @@ A packed bcon remains a possible *derived* layout for mmap-heavy
 campaigns (one segment per frame, identity/constraints/sections
 copied losslessly, pointer back to the source CON hash). It is not
 the interchange file and it is not a replacement for LMDB. The paper
-lives in a separate repository. Shipping that layout is a separate
+lives in a separate repository. Implementing that layout is a separate
 feature.
 
 * Migration guide for existing tools
@@ -209,7 +209,7 @@ Degradation is safe: the reader gets coordinates and constraints
 
 ** Upgrading a v1 writer to v2
 
-1. Emit ={"con_spec_version":2}= on line 2.
+1. Emit ={"con_spec_version":2}= in header line 2.
 2. Emit 7 (not 1) for fully-fixed atoms.
 3. Store and preserve =atom_id= (column 5) through read-write cycles.
 4. If writing forces, add =,"sections":["forces"]= to the JSON and
@@ -247,7 +247,7 @@ v3 =units= when required by the library's write policy.
    that motivated CON.
 2. *Leave units forever optional*: rejected for *new* writes.
    Downstream optimizers and ML tools mis-scale energies and forces
-   silently.
+   without error.
 3. *Encode units only in filenames or READMEs*: rejected. Campaign
    stores lose the pairing.
 

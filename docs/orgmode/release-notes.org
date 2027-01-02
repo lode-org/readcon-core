@@ -42,9 +42,9 @@ or another owner.
 Plain CON text and CON-bin replace a symbolic link instead.
 
 A writer that stays open between frames (=ConFrameWriter::from_path=, its
-gzip and zstd forms, and the C writer handle) also writes in place, because
-other programs can follow the file while it grows and no last call says that
-it is complete.
+gzip and zstd forms, and the C writer handle) also writes in place;
+other programs can follow the file while it grows and no final call marks
+it complete.
 A failed write in place leaves a partial file under the published name, and
 a writer that is dropped early leaves the frames written so far.
 

@@ -21,7 +21,7 @@ Feature parity matrix
 
 The surfaces (Rust, Python, Julia, Fortran, C, C++) share the same core
 read/write/build functionality. The table below maps coarse features
-to bindings; multi-language panels follow for the common “read first frame”
+to bindings; multi-language panels follow for the common "read first frame"
 task.
 
 .. table::
@@ -45,7 +45,7 @@ task.
     +---------------------------------------------------------------------+------------------------------------------------+-----------------------------------------------------------------------------+--------------------------------------------------------------------+------------------------------------------------------------------+-------------------------------------------------------------------+--------------------------------------------+
     | Coordinate column                                                   | ``read_positions_with_threads``                | ``read_positions`` / ``read_coords``                                        | n/a                                                                | ``read_positions``                                               | ``rkr_read_positions`` / ``rkr_free_position_block``              | ``read_positions``                         |
     +---------------------------------------------------------------------+------------------------------------------------+-----------------------------------------------------------------------------+--------------------------------------------------------------------+------------------------------------------------------------------+-------------------------------------------------------------------+--------------------------------------------+
-    | Parallel multi-frame parse                                          | yes (``parallel``; 48 KiB gate; ``n_threads``) | yes (``n_threads``; wheels enable ``parallel``)                             | no (iterator walk)                                                 | yes (optional ``n_threads``; needs a ``parallel`` lib)           | yes (``rkr_read_all_frames_n_threads``)                           | yes (``read_all_frames(path, n)``)         |
+    | Parallel multi-frame parse                                          | yes (``parallel``; from 48 KiB; ``n_threads``) | yes (``n_threads``; wheels enable ``parallel``)                             | no (iterator walk)                                                 | yes (optional ``n_threads``; needs a ``parallel`` lib)           | yes (``rkr_read_all_frames_n_threads``)                           | yes (``read_all_frames(path, n)``)         |
     +---------------------------------------------------------------------+------------------------------------------------+-----------------------------------------------------------------------------+--------------------------------------------------------------------+------------------------------------------------------------------+-------------------------------------------------------------------+--------------------------------------------+
     | Builder API                                                         | ``ConFrameBuilder``                            | ``PyConFrameBuilder``                                                       | ``ConFrameBuilder``                                                | ``rkr_frame_new`` + ``rkr_frame_add_atom_full``                  | ``rkr_frame_new`` + ``rkr_frame_add_atom_full``                   | ``readcon::ConFrameBuilder``               |
     +---------------------------------------------------------------------+------------------------------------------------+-----------------------------------------------------------------------------+--------------------------------------------------------------------+------------------------------------------------------------------+-------------------------------------------------------------------+--------------------------------------------+
@@ -83,7 +83,7 @@ task.
     +---------------------------------------------------------------------+------------------------------------------------+-----------------------------------------------------------------------------+--------------------------------------------------------------------+------------------------------------------------------------------+-------------------------------------------------------------------+--------------------------------------------+
     | Builder DLPack 1.0 export (owned ``DLManagedTensorVersioned``)      | yes (``dlpk``)                                 | via NumPy                                                                   | n/a                                                                | yes (all six sections + ``dlpack_inspect``)                      | yes (``rkr_frame_builder_*_dlpack`` + ``rkr_dlpack_delete``)      | yes (same C ABI)                           |
     +---------------------------------------------------------------------+------------------------------------------------+-----------------------------------------------------------------------------+--------------------------------------------------------------------+------------------------------------------------------------------+-------------------------------------------------------------------+--------------------------------------------+
-    | metatensor ``TensorBlock`` export                                   | yes (``metatensor`` feature)                   | n/a                                                                         | n/a                                                                | yes (opaque ``c_ptr``; link fat lib)                             | yes (gated C ABI)                                                 | yes (same C ABI)                           |
+    | metatensor ``TensorBlock`` export                                   | yes (``metatensor`` feature)                   | n/a                                                                         | n/a                                                                | yes (opaque ``c_ptr``; link fat lib)                             | yes (optional C ABI)                                              | yes (same C ABI)                           |
     +---------------------------------------------------------------------+------------------------------------------------+-----------------------------------------------------------------------------+--------------------------------------------------------------------+------------------------------------------------------------------+-------------------------------------------------------------------+--------------------------------------------+
     | Optional frame ``bonds`` topology                                   | yes                                            | ``PyConFrame.bonds`` / ``has_bonds``                                        | ``metadata_json`` + ``frame_bond_count``                           | ``rkr_frame_bond_*``                                             | ``rkr_frame_bond_*``                                              | ``ConFrame::bonds()``                      |
     +---------------------------------------------------------------------+------------------------------------------------+-----------------------------------------------------------------------------+--------------------------------------------------------------------+------------------------------------------------------------------+-------------------------------------------------------------------+--------------------------------------------+
@@ -106,7 +106,7 @@ return) and ``write_con_string`` in Python,
 in a newline, so appending the remaining frames matches one whole-file write.
 
 **Selection (shared evaluator).** One evaluator core; every
-surface is a pass-through (``evaluate_selection_on_con_frame`` → chemfiles
+surface is a pass-through (``evaluate_selection_on_con_frame`` -> chemfiles
 ``Selection`` after projecting the frame). Build with ``--features chemfiles``;
 probe with ``rkr_has_chemfiles_support()`` / ``has_chemfiles_support()`` (Julia) /
 feature at build time (Rust/Python).
@@ -193,7 +193,7 @@ pairs): ``bonds:`` / ``angles:`` / ``dihedrals:`` / ``pairs:`` / ``two:`` / ``th
 sidecars ``chemfiles_atom_names`` / ``chemfiles_atom_types`` let ``name H1`` and
 ``type H`` differ after conversion. Hand-built frames use ``symbol`` for both.
 
-**Format limits.** No residues, pair ``bonds`` only, thin property sidecars—so
+**Format limits.** No residues, pair ``bonds`` only, thin property sidecars, so
 ``resname``, impropers, and most external property maps are not selectable.
 :doc:`chemfiles-explain`.
 
@@ -314,8 +314,8 @@ Types
 ``readcon.ConFrame``
     Constructable with cell, angles, atoms, and
     optional headers and metadata (v0.4.0+).  Properties: cell, angles,
-    ``cell_matrix`` (3×3, rows are lattice vectors, the same matrix as
-    ``FrameHeader::cell_matrix``), ``pbc_effective`` (a list of three booleans, one per axis; a
+    ``cell_matrix`` (3x3, rows are lattice vectors, the same matrix as
+    ``FrameHeader::cell_matrix``), ``pbc_effective`` (a list of three booleans, one per direction; a
     missing ``pbc`` key is fully periodic),
     atoms (live ``AtomSequence``), has\_velocities, has\_forces,
     prebox\_header, postbox\_header, spec\_version (v0.6.0+),
@@ -397,21 +397,21 @@ NumPy array views and DLPack interop (v0.10.0+)
 Every per-atom quantity has a contiguous NumPy ndarray accessor (type-grouped
 ``atom_data`` order). Prefer **DLPack** for cross-framework hand-off: read
 ``ndim``, ``shape``, and ``dtype`` (code/bits) from the tensor. Consumers MUST NOT
-assume that the host language allocates ``f64`` / ``real64`` copies. On-disk CON numerics are
+expect that the host language allocates ``f64`` / ``real64`` copies. On-disk CON numerics are
 IEEE binary64 today, and current exports report ``kDLFloat`` / 64 for vectors and
 scalars (``kDLUInt`` / 64 for ``atom_id``). Consumers SHOULD branch on the
 tensor metadata so a future dtype change does not force a host ``f64`` ABI.
 
 C / C++ / Fortran: ``rkr_frame_*_dlpack`` / builder ``\*_dlpack`` (and
 ``rkr_dlpack_delete``) are the portable path. **Choose output dtype and device**
-with ``RKRDlpackExportOptions`` on ``\*_dlpack_ex`` — fields are DLPack
+with ``RKRDlpackExportOptions`` on ``\*_dlpack_ex``; fields are DLPack
 ``DLDataType`` (``code`` / ``bits`` / ``lanes``) and ``DLDevice`` (``device_type`` /
 ``device_id``), layout-compatible with ``<dlpack/dlpack.h>``.
 
 On **CPU**, float sections accept the DLPack host types we can fill from CON
 binary64 storage: ``kDLFloat`` 32/64, ``kDLInt`` / ``kDLUInt`` 8/16/32/64, ``kDLBool``
-(8-bit). Complex / bfloat / float8 / opaque / ``lanes≠1`` → validation error
-until implemented. Non-CPU ``device_type`` without ``--features cuda`` →
+(8-bit). Complex / bfloat / float8 / opaque / ``lanes≠1`` -> validation error
+until implemented. Non-CPU ``device_type`` without ``--features cuda`` ->
 ``RKR_STATUS_FEATURE_DISABLED`` (or validation error on Rust ``as_dlpack``). With
 optional ``cuda``, ``kDLCUDA`` / ``RKR_DL_CUDA`` allocates real device memory and
 frame/FFI export uses H2D for CPU-resident SoA (not host pointers labeled as
@@ -600,7 +600,7 @@ Include ``readcon-core.h`` and link against ``libreadcon_core`` built with the
 ``capi`` Cargo feature (``cargo-c``, Meson, and CMake enable ``capi``
 automatically; direct Cargo builds pass ``--features capi``).
 
-Migration note (``capi`` feature gate)
+Migration note (``capi`` feature flag)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Default Cargo builds no longer export unmangled C ABI symbols (``rkr_*``
@@ -716,7 +716,7 @@ Coordinate column
 
 ``rkr_read_positions`` reads every frame's coordinates in one pass and does
 not build frame objects. On success the ``n_frames`` and ``n_atoms`` counts are set and
-the caller owns the handle. ``rkr_position_block_values`` is row-major ``x y z``,
+the caller frees the handle. ``rkr_position_block_values`` is row-major ``x y z``,
 index ``frame * n_atoms * 3 + atom * 3``. ``rkr_free_position_block`` frees the
 handle and that buffer. NULL is a no-op, and the values pointer is invalid
 afterwards. ``rkr_read_positions_n_threads`` is the same call with a worker
@@ -768,13 +768,13 @@ Atom-context trajectory positions (e.g. ``name H``) without re-selecting in user
   ``ChemfilesImportError::FeatureDisabled``).
 
 - Python: ``readcon.evaluate_selection_on_frames(sel, frames)`` and
-  ``readcon.select_atom_positions_on_frames("name H", frames)`` →
+  ``readcon.select_atom_positions_on_frames("name H", frames)`` ->
   ``{"selection", "frames": [{"frame_index", "result", "atom_indices", "positions"}, ...]}``.
   Single-frame: ``select_on_frame`` / ``select_atom_indices`` / ``ConFrame.select`` /
   ``select_atoms`` remain. Indices are CON ``atom_data`` order (species-contiguous).
 
 No C ABI multi-frame selection entry in this cut (call per-frame ``rkr_frame_select``
-or use Rust/Python). Lean builds: gated selection / metatensor return
+or use Rust/Python). Lean builds: optional selection / metatensor return
 ``RKR_STATUS_FEATURE_DISABLED`` (``-11``). Callers MUST NOT confuse that status with internal error (``-7``).
 
 Metadata builder helpers:
@@ -889,11 +889,11 @@ CMake FetchContent
 metatensor TensorBlock export (v0.10.0+; C/Fortran ABI v0.13.1+)
 ----------------------------------------------------------------
 
-**Design (option A):** high-level construction in Rust
+**Design (option A):** Rust-side construction in Rust
 (``metatensor_export`` / ``TensorBlock``); **C boundary = metatensor-sys only**
 (``mts_block_t *``, ``mts_block_data`` / ``mts_block_labels`` / ``mts_block_free`` from
 ``metatensor.h``). Single ownership transfer in Rust
-(``tensor_block_into_raw_mts`` → ``rkr_*`` out-param; free with ``rkr_mts_block_free``
+(``tensor_block_into_raw_mts`` -> ``rkr_*`` out-param; free with ``rkr_mts_block_free``
 or ``mts_block_free``, not both). We do **not** merge metatensor's cbindgen
 header into ``readcon-core.h``; two headers, one pointer ABI.
 
@@ -923,12 +923,12 @@ After a fat ``cargo build --features capi,metatensor``, ``build.rs`` writes
     +================================================+==============================================================================================================================================================+
     | ``include/readcon-core.h``                     | Always; metatensor + zstd entry points **always declared** (lean stubs ``-11=/NULL); opaque =mts_block_t``; ``READCON_CORE_HAS_*`` documents capability only |
     +------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------+
-    | ``include/readcon-metatensor.h``               | Prefer for C consumers: includes **``metatensor.h`` first**, then defines the gate and ``readcon-core.h``                                                    |
+    | ``include/readcon-metatensor.h``               | Prefer for C consumers: includes **``metatensor.h`` first**, then defines the flag and ``readcon-core.h``                                                    |
     +------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------+
     | ``metatensor.h`` (from env INCLUDE or install) | Values/labels/free via sys C API; **required** to interpret the pointer                                                                                      |
     +------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------+
 
-The shipped ``readcon-core.h`` is the C ABI. cbindgen is a maintainer draft tool only.
+The bundled ``readcon-core.h`` is the C ABI. cbindgen is a maintainer draft tool only.
 
 **Status codes (C/Fortran)**
 
@@ -963,7 +963,7 @@ The shipped ``readcon-core.h`` is the C ABI. cbindgen is a maintainer draft tool
     +---------------+---------------------+-------------------------------------------------------------+----------------------------------------------+
     | atom energies | ``[N,1]`` or absent | ``…_atom_energies_block``                                   | ``frame_metatensor_atom_energies_block``     |
     +---------------+---------------------+-------------------------------------------------------------+----------------------------------------------+
-    | free          | —                   | ``rkr_mts_block_free`` **or** ``mts_block_free`` (not both) | ``mts_block_free_rkr``                       |
+    | free          | -                   | ``rkr_mts_block_free`` **or** ``mts_block_free`` (not both) | ``mts_block_free_rkr``                       |
     +---------------+---------------------+-------------------------------------------------------------+----------------------------------------------+
 
 Sample labels ``atom_id``; properties ``xyz`` (0/1/2) or single ``energy``. No full
@@ -1008,7 +1008,7 @@ Sample labels ``atom_id``; properties ``xyz`` (0/1/2) or single ``energy``. No f
 runs lean (``capi,chemfiles``) and fat (``capi,chemfiles,metatensor``) via
 ``scripts/run_fortran_tests.sh``. Fortran suite does **not** call chemfiles C++
 on CI (SIGFPE under gfortran traps); chemfiles stays on Rust CI. Python/Julia:
-no first-class TensorBlock helpers (matrix ``n/a``); use C or Rust.
+no native TensorBlock helpers (matrix ``n/a``); use C or Rust.
 
 Builder and frame DLPack export (C / Fortran)
 ---------------------------------------------
@@ -1046,7 +1046,7 @@ take ``double*`` for hosts that already use f64; prefer DLPack when interoperati
 Release each tensor exactly once, through ``rkr_dlpack_delete``,
 ``bd%dlpack_delete`` or the tensor's own ``deleter``, and never touch it again.
 The deleter frees the ``DLManagedTensorVersioned`` it is given, so a second call
-on the same tensor is a use-after-free; the DLPack contract allows one call.
+on the same tensor is a use-after-free; the DLPack spec allows one call.
 
 Compression formats
 -------------------

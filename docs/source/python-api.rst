@@ -54,11 +54,11 @@ that same shape, ``masses`` is ``(frames, atoms)``, and ``cell`` is
 is one list of ``(symbol, count)`` runs when every frame uses that order,
 and one list per frame when a later frame does not. ``has_section`` is
 true when a frame carries velocities or another per-atom section.
-``partial_fixed`` is true when a mask holds some axes only. ``metadata``
+``partial_fixed`` is true when a mask fixes only some directions. ``metadata``
 is one dict per frame with the keys of line 2, for example ``energy`` and
 ``pbc``, without the version and the section list. It is ``None`` when no
 frame has such a key. It can be ``None`` as well when the only such key is
-``units`` with angstrom and eV, which are the units of a file without that key. The dict also carries ``n_frames``, ``n_atoms``, ``parse_s``, ``convert_s``, and
+``units`` with ``angstrom`` and ``eV``, which are the units of a file without that key. The dict also carries ``n_frames``, ``n_atoms``, ``parse_s``, ``convert_s``, and
 ``copy_s``. A file whose frames do not share one atom count raises
 ``ValueError``.
 
@@ -87,11 +87,11 @@ frame has such a key. It can be ``None`` as well when the only such key is
 
 A ``read_con`` result keeps each frame's coordinates in the buffer the parse
 wrote. ``frame.xyz`` views that buffer, and every frame of one read has the
-same ``base``, which owns the buffers. ``columns()`` returns the coordinates
+same ``base``, which holds the buffers. ``columns()`` returns the coordinates
 as one ``positions`` array; a second call is the same array object. A
 one-frame read returns its parse buffer. A longer read packs the frames once,
 on the first call, and the frames then read that array. ``masses`` is ``(frames, atoms)``. ``fixed``
-is ``(frames, atoms, 3)``, with ``1.0`` where that axis is held. ``cell`` is
+is ``(frames, atoms, 3)``, with ``1.0`` where that direction is fixed. ``cell`` is
 ``(frames, 6)``, lengths then angles. ``velocities`` and ``forces`` are
 ``(frames, atoms, 3)`` when any frame carries that section, and ``None``
 otherwise. ``atom_ids`` and ``atomic_numbers`` are ``(frames, atoms)``
@@ -110,8 +110,8 @@ spec_version=None, spec_patch=None)`` writes the dict. Every atom is
 with the GIL released. There is no per-atom Python loop. ``n_threads`` of
 2 or more is the parallel writer. ``spec_version`` is 3 or 4 and defaults
 to 4. ``spec_patch`` sets ``con_spec_patch`` on a major 4 header; when it
-is omitted the writer stamps the current patch. ``spec_version=3`` with
-``spec_patch`` raises ``ValueError``, because a major 3 header has no
+is omitted the writer records the current patch. ``spec_version=3`` with
+``spec_patch`` raises ``ValueError``; a major 3 header has no
 patch.
 
 .. code:: python
@@ -190,7 +190,7 @@ numeric column. None of these array getters, ``len``, ``repr``, or
 One frame is converted and written, then dropped, before the next frame is
 converted. A ``read_con`` result is written from the stored frames, so the
 write does not build a Python frame per index. Those frames receive the same
-header stamp as the C, Fortran, and Julia rewrites, and ``comm=`` writes that
+header fields as the C, Fortran, and Julia rewrites, and ``comm=`` writes that
 same stored result, so the serial file and the collective file match. The
 writer buffer is flushed before the function returns.
 
@@ -218,7 +218,7 @@ when the process is killed. ``append`` and compression are refused.
                             start=0, stop=None)
 
 ``start`` and ``stop`` are a half-open index range. A ``read_con`` result in
-that range is written from the stored frames, with the same header stamp as
+that range is written from the stored frames, with the same header fields as
 ``write_con``.
 
 ``read_extxyz`` and ``write_extxyz``
@@ -327,11 +327,11 @@ The format names are ``readcon-con`` and ``readcon-convel``. A read of
 ``index=":"`` returns every frame. A geometry file uses ``readcon-con``.
 A file with velocities uses ``readcon-convel``, and that writer keeps the
 velocities. Column 5 is ``arrays["atom_id"]``. A missing array is written
-as ``0 .. n-1``. ASE tags are not column 5. A hold on every axis is
-``FixAtoms``. A hold on some axes is ``FixCartesian`` with that mask.
+as ``0 .. n-1``. ASE tags are not column 5. Fixing all three directions produces
+``FixAtoms``. Fixing a subset of directions produces ``FixCartesian`` with that mask.
 Masses are the per-atom masses from the file, including a later frame
 whose element order differs. The example below builds two frames, one
-atom fixed on every axis and one fixed on z only, then reads them back.
+atom fixed in all three directions and one fixed in z only, then reads them back.
 
 .. code:: python
 

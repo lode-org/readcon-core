@@ -1,6 +1,6 @@
 #+title: Convert other formats into CON
 #+options: toc:nil num:nil ^:nil
-#+description: Learning-oriented walkthrough — install chemfiles support, convert XYZ to CON, select, write.
+#+description: Learning-oriented walkthrough: install chemfiles support, convert XYZ to CON, select, write.
 
 #+begin_export rst
 .. note::
@@ -20,7 +20,7 @@
        XYZ[XYZ]
        PDB[PDB]
        GRO[GRO]
-       OTH[…]
+       OTH[other]
      end
      CF[chemfiles reader]
      RC[readcon ConFrame]
@@ -65,7 +65,7 @@ wider ecosystem into CON*.
 Pick *one* environment. Do not install both =readcon= and =readcon-chemfiles=
 in the same venv (both provide =import readcon=).
 
-** Path A — Python full wheel (recommended)
+** Path A: Python full wheel (recommended)
 
 #+begin_src shell
 python -m venv .venv && source .venv/bin/activate
@@ -73,14 +73,14 @@ pip install -U 'readcon-chemfiles==0.29.0'
 python -c "import readcon; print(readcon.has_chemfiles_support())"  # True
 #+end_src
 
-** Path B — Rust with chemfiles
+** Path B: Rust with chemfiles
 
 #+begin_src shell
 cargo build --features chemfiles
 cargo test --features chemfiles --lib chemfiles
 #+end_src
 
-** Path C — Editable Python from this repo
+** Path C: Editable Python from this repo
 
 #+begin_src shell
 maturin develop --features python,chemfiles
@@ -99,9 +99,9 @@ H  0.957  0.000  0.000
 H -0.240  0.927  0.000
 #+end_src
 
-Any chemfiles-readable file works the same way (=structure.pdb=, =conf.gro=, …).
+Any chemfiles-readable file works the same way (=structure.pdb=, =conf.gro=, and others).
 
-* Convert XYZ → CON (Rust)
+* Convert XYZ to CON (Rust)
 
 #+begin_src rust
 use readcon_core::chemfiles_import::{
@@ -133,7 +133,7 @@ Build with =--features chemfiles=. Line 2 of the CON file is JSON
 (=con_spec_version= 2). Topology, if present in the source format, becomes
 =metadata["bonds"]= (indices in =atom_data= order; see :doc:`chemfiles-explain`).
 
-* Convert XYZ → CON (Python)
+* Convert XYZ to CON (Python)
 
 With =readcon-chemfiles=, Python mirrors the Rust ingress APIs:
 
@@ -167,7 +167,7 @@ next section) for =angles:= / =bonds:=.
 
 #+begin_src rust
 let frame = con_frame_from_trajectory_path("ligand.pdb")?;
-// has_bonds() often true → angles: / is_bonded work after projection
+// has_bonds() often true -> angles: / is_bonded work after projection
 #+end_src
 
 ** Or attach bonds after ingress (indices = atom_data order)

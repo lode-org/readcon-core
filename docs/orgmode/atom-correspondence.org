@@ -1,4 +1,4 @@
-#+title: How-to — atom correspondence
+#+title: How-to: atom correspondence
 #+options: toc:nil num:nil ^:nil
 #+description: Pair atoms across CON frames by column-5 atom_id.
 
@@ -38,8 +38,8 @@ checks and allows a mass or mask difference.
 
 The displacement uses the reference frame's cell. =FrameHeader::cell_matrix=
 supplies the lattice (a stored =lattice_vectors= matrix, otherwise the
-matrix built from lines 3–4) and =pbc_effective= supplies the periodic
-axes. A missing =pbc= key is fully periodic. Each displacement goes to the
+matrix built from lines 3-4) and =pbc_effective= supplies the periodic
+directions. A missing =pbc= key is fully periodic. Each displacement goes to the
 closest image over the periodic lattice vectors, in a cell of any shape. The
 component normal to those vectors is left unchanged. Rounding each fraction
 to the nearest integer finds that image only where the periodic vectors are

@@ -31,19 +31,19 @@ What we measure
     | local  | ``benches/stream_compressed.py``                                              | Peak resident memory and wall time of Python ``iter_con`` by mode, plain and gzip |
     +--------+-------------------------------------------------------------------------------+-----------------------------------------------------------------------------------+
 
-Regression gates in CI:
+Regression checks in CI:
 
-- **Cachegrind I-refs** — path-filtered + weekly job (``ci_cachegrind.yml``); commits
+- **Cachegrind I-refs**: path-filtered + weekly job (``ci_cachegrind.yml``); commits
   ``docs/source/_generated/cachegrind_results.*`` on ``main`` when counts change.
 
-- **Python ASV** — every PR (``ci_benchmark.yml``), one runner, comment via asv-perch.
+- **Python ASV**: every PR (``ci_benchmark.yml``), one runner, comment via asv-perch.
 
 Peer scripts under ``benches/`` are for local re-runs. JSON under
-``benches/results/`` is what you produce when you run them — this page does not
+``benches/results/`` is what you produce when you run them; this page does not
 embed host wall-clock tables.
 
-CI Cachegrind (instruction-count gate)
---------------------------------------
+CI Cachegrind (instruction-count check)
+---------------------------------------
 
 Workflow ``ci_cachegrind.yml`` runs Valgrind **Cachegrind** on
 ``examples/cachegrind_harness.rs`` when CON-path sources (or this doc) change on
@@ -62,7 +62,7 @@ Reproduce (needs Valgrind):
     # writes docs/source/_generated/cachegrind_results.{json,rst}
 
 I-refs for a fixed binary are stable across noisy shared runners; wall-clock
-medians on GHA are not. That is why Cachegrind is the commit-stable gate and
+medians on GHA are not. That is why Cachegrind is the commit-stable check and
 ASV is the PR Python surface compare.
 
 Python ASV (PR surface)
@@ -100,7 +100,7 @@ benchmarks.
    did not change. The log also records the widest side-median ratio, the
    pairwise 99th percentile of the side-median ratios, and the
    median + 3\*MAD fence of those ratios. Three raw MADs are about 2.02
-   standard deviations when the ratios are normal, because a normal MAD is
+   standard deviations when the ratios are normal; a normal MAD is
    sigma times the 75th percentile of the standard normal. Those three
    recorded numbers do not set the bound.
    The timing comparison runs after the timing repetitions and before the
@@ -109,7 +109,7 @@ benchmarks.
    ``number``. asv\_runner's default sample time is 0.01 s.
    Each sample targets that default.
    Memory classes are separate and set ``number = 1``. Memory uses successive
-   one-round ``asv run`` calls, because a memray ``ray_*`` result is one peak and
+   one-round ``asv run`` calls; a memray ``ray_*`` result is one peak and
    asv does not keep that scalar in ``samples`` across rounds. Odd rounds vs
    even rounds, six peaks a side. The memory upper bound is the within-run
    bound widened by one allocator granule over the median base peak. The
@@ -142,7 +142,7 @@ benchmarks.
    written, the job exits non-zero when a row is a significant slowdown or
    is missing samples. A significant speedup stays in the table.
 
-Suite (calls shipped ``readcon`` only):
+Suite (calls built ``readcon`` only):
 
 .. table::
 
@@ -153,7 +153,7 @@ Suite (calls shipped ``readcon`` only):
     +----------------------+---------------------------------------------------------------------------+
     | ``TimeReadConCuh2``  | ``read_con`` on multi-frame ``cuh2.con`` (218 atoms/frame)                |
     +----------------------+---------------------------------------------------------------------------+
-    | ``TimeChemfilesXyz`` | ``read_chemfiles`` multi-frame XYZ → ``ConFrame`` (skipped if lean)       |
+    | ``TimeChemfilesXyz`` | ``read_chemfiles`` multi-frame XYZ to ``ConFrame`` (skipped if lean)      |
     +----------------------+---------------------------------------------------------------------------+
     | ``TimeSelectAtoms``  | ``frame.select_atoms("name Cu")`` (skipped if lean)                       |
     +----------------------+---------------------------------------------------------------------------+
@@ -219,7 +219,7 @@ constraints, ``atom_id``, and JSON. Report all three; do not drop H5MD.
     python benches/multiformat_traj.py --fixtures cuh2 --ladder 100 --repeats 5 \
       --out benches/results/multiformat_traj.json
 
-    # ASE .traj / NetCDF / multi-frame XYZ vs chemfiles→CON vs native CON
+    # ASE .traj / NetCDF / multi-frame XYZ vs chemfiles->CON vs native CON
     maturin develop --features python,chemfiles --release
     python benches/ase_traj_vs_con.py --frames 100 --repeats 5
 
@@ -242,7 +242,7 @@ the code, not a promise about every host):
 - File load: ``read_to_string`` below 64 KiB, mmap at/above (``MMAP_THRESHOLD`` in
   ``src/compression.rs``)
 
-- Multi-frame parallel parse: Rayon when buffer ≥ 48 KiB and ``parallel`` is on
+- Multi-frame parallel parse: Rayon when buffer >= 48 KiB and ``parallel`` is on
   (``PARALLEL_BYTES_THRESHOLD`` in ``src/iterators.rs``). Sequential vs
   pinned workers: ``examples/wall_scale_harness.rs`` writes
   ``benches/results/wall_scale.json`` (host, date, commit). That JSON is
@@ -269,7 +269,7 @@ sizes and load times next to uncompressed CON. Gzip of multi-frame CON is often
 the same order as positions-only H5MD for near-repeated rare-event frames; that
 is a size fact, not advice to store campaigns as H5MD instead of CON +
 ``readcon-db``. Compressed CON always fully decompresses before parse (no mmap);
-uncompressed ≥ 64 KiB uses ``memmap2``.
+uncompressed >= 64 KiB uses ``memmap2``.
 
 Plots under ``docs/orgmode/img/`` are produced by ``benches/make_plots.py`` from
 JSON you generate; regenerate after peer runs if you need them current.
@@ -293,7 +293,7 @@ Public API model and hot path
 
 - Coordinates on a **loaded** frame: SoA / Python ``coords_array()``
 
-- No separate public “coords-only” trajectory load
+- No separate public "coords-only" trajectory load
 
 ****Python****
 
@@ -347,14 +347,14 @@ Feature matrix plot
 
 CON v2 on the wire can carry positions, velocities, forces, unit cell,
 per-direction constraints, ``atom_id``, structured JSON, compression, multi-frame
-concatenation, and streaming iteration — see :doc:`spec`.
+concatenation, and streaming iteration; see :doc:`spec`.
 
 Statistical analysis (optional)
 -------------------------------
 
 `bayescomp <https://github.com/HaoZeke/bayescomp>`_ can fit Gamma-family models
 to Criterion JSON and ``compare_readers.py`` timings when you want credible
-intervals; it is not part of the PR gate.
+intervals; it is not part of the PR check.
 
 Head to head
 ------------
@@ -390,7 +390,7 @@ Reproduce (one place)
     snakemake -s benchmarks/workflow/Snakefile --cores 1 \
       --config base=HEAD~1 head=HEAD
 
-    # CON peers / multi-format / traj / H5MD — see Peer scripts above
+    # CON peers / multi-format / traj / H5MD: see Peer scripts above
 
     # Plots from your JSON
     uv run --with matplotlib --with numpy python benches/make_plots.py

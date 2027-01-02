@@ -19,7 +19,7 @@ Each rank owns a contiguous block of frames, and the frames of ranks
 A collective write of those blocks produces the same bytes (sha256) as a
 serial write, for any rank count.
 
-The library MUST NOT call ``MPI_Init`` or ``MPI_Finalize`` and MUST NOT assume
+The library MUST NOT call ``MPI_Init`` or ``MPI_Finalize`` and MUST NOT default to
 ``MPI_COMM_WORLD``.
 Every entry point takes the communicator the host passes in (an eOn band
 communicator, a LAMMPS sub-communicator, an mpi4py ``Split``), and the
@@ -71,7 +71,7 @@ Equal frames still tile when the file ends in whitespace.
 A ``shared`` read maps a file on a local filesystem and uses ``pread`` on any
 other.
 The ranks compare the inode number of the file that each of them opened.
-When it differs, because the file was replaced, all ranks open it again.
+When it differs after a file replacement, all ranks open it again.
 A client can name the old file for longer than that, and sshfs, or SMB with
 ``noserverino``, numbers files on each node in its own way.
 Rank 0 then reads for all ranks, as in ``scatter``.
@@ -107,9 +107,9 @@ do the other local filesystems that the implementation notes list.
 Lustre, GPFS, BeeGFS, PanFS, CephFS, WekaFS, GFS2, and OCFS2 use
 collective MPI-IO into the same scratch.
 NFS, SMB, 9p, FUSE without a block device, and every filesystem that the
-library does not know gather onto rank 0, because independent writes on
+library does not know gather onto rank 0; independent writes on
 those clients are not coherent.
-OrangeFS gathers too, because its client can lose a write out of order.
+OrangeFS gathers too; its client can lose a write out of order.
 So does a disk that is local to rank 0 and a network mount on another rank.
 On a parallel or network filesystem each rank syncs what it wrote before the
 rename, so a quota or writeback error on any node fails the write on all ranks.

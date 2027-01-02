@@ -27,7 +27,7 @@ The readers reject a file whose magic or version differs.
 They ignore the other bytes of the header block, and flag bits above bit 1.
 The payload offset has to be at least 40, at most the file length, and a multiple of 8.
 A stored offset of 0 fails that check.
-A file written on a 4 KiB host still opens on a 16 KiB or 64 KiB host, because the stored offset is the one the writer wrote.
+A file written on a 4 KiB host still opens on a 16 KiB or 64 KiB host; the stored offset is the one the writer wrote.
 
 * Payload
 
@@ -55,7 +55,7 @@ The default prefetch asks for =MADV_POPULATE_READ=.
 A failed hint leaves the mapping in place, and one byte of each page is read before the function returns.
 
 The accessors =positions_f64=, =velocities_f64=, =positions_f32= and =velocities_f32= return the runs in place on a little-endian host.
-A big-endian host gets an error from those accessors, because they return the file bytes in place.
+A big-endian host gets an error from those accessors; they return the file bytes in place.
 A run that does not fit in the file fails, and so does a run that is not aligned for its type.
 =read_conbin= calls the binary64 accessors.
 It returns one position array and one velocity array.

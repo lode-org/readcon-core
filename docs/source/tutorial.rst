@@ -1,6 +1,6 @@
-====================================
-Tutorial — your first CON checkpoint
-====================================
+===================================
+Tutorial: your first CON checkpoint
+===================================
 
 
 .. note::
@@ -23,8 +23,8 @@ checkpoint with total energy.
 
 We use **Python** and the package ``readcon`` only (no chemfiles, no ASE).
 Paths are relative to the repository root. Locally you may ``C-c C-c`` blocks in
-Emacs; ****CI does not use session execute as a second path**** — it only runs the
-tangled ``.py`` after a drift check so session vs tangle cannot disagree silently.
+Emacs; ****CI does not use session execute as a second path****; it only runs the
+tangled ``.py`` after a drift check so session vs tangle cannot disagree unnoticed.
 
 What we will do
 ---------------
@@ -81,8 +81,8 @@ Setup
     assert MULTI.is_file(), f"missing fixture {MULTI}"
     assert FORCES.is_file(), f"missing fixture {FORCES}"
 
-Step 1 — open a multi-frame CON
--------------------------------
+Step 1: open a multi-frame CON
+------------------------------
 
 The fixture ``resources/test/tiny_multi_cuh2.con`` holds two small Cu/H frames.
 
@@ -100,8 +100,8 @@ The fixture ``resources/test/tiny_multi_cuh2.con`` holds two small Cu/H frames.
 You should see two frames with four atoms each and cell roughly
 ``[15.3456, 21.702, 100.0]``.
 
-Step 2 — inspect identity columns
----------------------------------
+Step 2: inspect identity columns
+--------------------------------
 
 .. code:: python
     :name: step2_inspect
@@ -130,8 +130,8 @@ Step 2 — inspect identity columns
 Look at ``atom_id``: column 5 of the coordinate block, the pre-grouping index
 used by NEB and dimer tools. Fixed flags come from column 4.
 
-Step 3 — write a round-trip
----------------------------
+Step 3: write a round-trip
+--------------------------
 
 .. code:: python
     :name: step3_roundtrip
@@ -146,8 +146,8 @@ Step 3 — write a round-trip
 Open the written file under ``docs/notebooks/out/tutorial_core/`` if you like:
 line 2 is JSON metadata.
 
-Step 4 — build a checkpoint with energy
----------------------------------------
+Step 4: build a checkpoint with energy
+--------------------------------------
 
 Read a forces-bearing fixture, then build a tiny frame of your own:
 
@@ -217,7 +217,7 @@ Run from the shell
 
 Emacs: open this file and ``C-c C-c`` each Python block for interactive use.
 CI and ``scripts/run-tutorial-core.sh`` re-tangle, refuse drift, and run
-``docs/notebooks/tutorial_core.py`` only — do not hand-edit the tangled ``.py``.
+``docs/notebooks/tutorial_core.py`` only; do not hand-edit the tangled ``.py``.
 
 Next steps
 ----------
@@ -229,9 +229,9 @@ Next steps
     +================================================+=================================================================================================+
     | Same tasks in Rust / C / C++ / Julia / Fortran | :doc:`howto`                                                                                    |
     +------------------------------------------------+-------------------------------------------------------------------------------------------------+
-    | XYZ / PDB / GRO → CON (Babel + CI)             | :doc:`chemfiles-tutorial` / :doc:`chemfiles-notebook`                                           |
+    | XYZ / PDB / GRO to CON (Babel + CI)            | :doc:`chemfiles-tutorial` / :doc:`chemfiles-notebook`                                           |
     +------------------------------------------------+-------------------------------------------------------------------------------------------------+
-    | Declared sections (``forces``, ``charges``, …) | :doc:`faq`, :doc:`spec`                                                                         |
+    | Declared sections (``forces``, ``charges``)    | :doc:`faq`, :doc:`spec`                                                                         |
     +------------------------------------------------+-------------------------------------------------------------------------------------------------+
     | Full API tables                                | :doc:`bindings`                                                                                 |
     +------------------------------------------------+-------------------------------------------------------------------------------------------------+

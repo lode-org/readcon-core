@@ -1,14 +1,14 @@
-#+title: Explanation — Chemfiles ingress and CON topology
+#+title: Explanation: Chemfiles ingress and CON topology
 #+options: toc:nil num:nil ^:nil
 
 #+begin_export rst
-   *Anatomy + geometry* — layered CON layout next to an in-memory structure
+   *Anatomy + geometry*: layered CON layout next to an in-memory structure
    (``tiny_cuh2.con``). Selection indices follow ``atom_data`` order.
 
-   *Why CON matters for viz* — chemparseplot / rgpycrumbs 2D reaction-valley
+   *Why CON matters for viz*: chemparseplot / rgpycrumbs 2D reaction-valley
    landscapes consume CON NEB paths; readcon-core is the reliable I/O layer.
 
-   *Full ecosystem* — eOn, rgpot, LODE consumers; chemparseplot, rgpycrumbs,
+   *Full ecosystem*: eOn, rgpot, LODE consumers; chemparseplot, rgpycrumbs,
    pychum for viz and inputs.
 #+end_export
 
@@ -98,7 +98,7 @@ exist.
 
 * Index spaces: chemfiles order vs atom_data vs atom_id
 
-CON writers *type-group* atoms (all Cu, then all H, …). Column 5 =atom_id=
+CON writers *type-group* atoms (all Cu, then all H, then each remaining element). Column 5 =atom_id=
 stores the *pre-group* index so NEB and comparisons can recover original
 order.
 
@@ -112,7 +112,7 @@ On chemfiles *import*:
 
 Selection results are returned in *=atom_data= index space*. Parity tests
 against chemfiles C++ compare *undirected multisets* of matches after
-remap—not byte-identical index lists.
+remap rather than exact index-list order.
 
 Display =name= (e.g. =H1=) vs atomic =type= (=H=) cannot both live in CON's
 single symbol column; import stores optional sidecars

@@ -21,7 +21,7 @@ Prerequisites
 
 - `cocogitto <https://github.com/cocogitto/cocogitto>`_ (``cog``) for conventional commits and the git changelog
 
-- `cogapp <https://cog.readthedocs.io/en/latest/>`_ (``python -m cogapp``) to stamp generated copies of the package version
+- `cogapp <https://cog.readthedocs.io/en/latest/>`_ (``python -m cogapp``) to write generated copies of the package version
 
 - `towncrier <https://towncrier.readthedocs.io/en/stable/>`_ for news fragments under ``changelog.d/``
 
@@ -79,7 +79,7 @@ range. A push whose previous tip is not in the clone, including a
 rewritten branch, is checked from the merge-base with origin/main,
 the same as a new branch. Some historical commits use ``docs+bench:``
 or untyped merges;
-``cog check --from-latest-tag`` is the local equivalent of the PR gate.
+``cog check --from-latest-tag`` is the local equivalent of the PR check.
 ``scripts/release-prep.sh`` calls ``scripts/bump-version.sh``, so towncrier
 writes the ``## vX.Y.Z`` heading from the fragments in ``changelog.d/``.
 
@@ -368,7 +368,7 @@ on a tag that predates the workflow (for example ``v0.14.7``):
     gh workflow run cxx_tarball.yml --repo lode-org/readcon-core --ref main -f tag=v0.14.7
     gh workflow run c_lib_tarball.yml --repo lode-org/readcon-core --ref main -f tag=v0.14.7
 
-1. Open Actions → **C ABI library tarball**.
+1. Open Actions > **C ABI library tarball**.
 
 2. Run the workflow from a branch that **has** ``scripts/package-clib.sh``
    (usually ``main`` after this lands).
@@ -391,7 +391,7 @@ tarball twice from a clean target directory and fails when the sha256
 differs. Linux and macOS pack those same libraries a second time and fail
 the same check. ``scripts/reproducible-tar.sh`` dates members with
 ``SOURCE_DATE_EPOCH``, owns them as uid 0, sorts the names, and runs
-``gzip -n``. PDB files are not shipped. ``scripts/source-date-epoch.sh``
+``gzip -n``. PDB files are not distributed. ``scripts/source-date-epoch.sh``
 marks the checkout as ``safe.directory`` on each git lookup and does not
 write the global git config, so the lookup still works when that config
 is read-only.
@@ -450,13 +450,13 @@ Workflow file: ``.github/workflows/crates_publish.yml`` (name: **Publish to crat
 - **Action**: ``cargo publish --locked`` for the ``readcon-core`` crate.
 
 - **Idempotent skip**: if ``https://crates.io/api/v1/crates/readcon-core/<version>``
-  already returns 200, the job logs “already published” and does **not** call
-  ``cargo publish`` (avoids “crate already exists” on re-runs).
+  already returns 200, the job logs "already published" and does **not** call
+  ``cargo publish`` (avoids "crate already exists" on re-runs).
 
 - **Secret**: repository secret **exactly named** ``CARGO_REGISTRY_TOKEN``. Value is
   a crates.io API token for an account allowed to publish ``readcon-core``
   (create at `https://crates.io/settings/tokens <https://crates.io/settings/tokens>`_ ). Without it, the publish
-  step fails with “please provide a non-empty token” / our explicit empty-secret
+  step fails with "please provide a non-empty token" / our explicit empty-secret
   guard.
 
 Set or rotate the secret (example using ``pass`` and ``gh``; run as a repo admin):
@@ -494,7 +494,7 @@ errors are mitigated with ``CARGO_HTTP_MULTIPLEXING=false`` and a one-shot
 maturin retry; tag runs are not cancelled mid-flight by concurrency.
 
 The Linux wheels include free-threaded Python 3.14.
-Free-threaded Python 3.13 gets no wheel, because PyO3 0.29 supports the free-threaded build only from Python 3.14 on.
+Free-threaded Python 3.13 gets no wheel; PyO3 0.29 supports the free-threaded build only from Python 3.14 on.
 A wheel job that fails keeps the wheels it has finished.
 The PyPI upload runs only when the sdist and every wheel job have passed.
 
@@ -528,7 +528,7 @@ The C and Fortran strings, the Python and Julia and Fortran package
 files, citation metadata, and the changelog compare links are cogapp
 output. The Fortran parameter does not repeat ``public``, because the
 module already lists ``readcon_version``. Python ``__version__`` follows
-the Cargo package version, which cogapp stamps from ``VERSION``. A
+the Cargo package version, which cogapp writes from ``VERSION``. A
 Windows checkout can store a carriage return before the newline in
 ``VERSION``. ``build.rs`` strips that carriage return. Python reads
 ``VERSION`` in text mode, which already drops it.
@@ -545,7 +545,7 @@ News for a release is a fragment under ``changelog.d/``, collected by
 config imports ``readcon_meta.__version__``, which reads ``VERSION``.
 Authors MUST NOT hand-edit the generated release section of ``CHANGELOG.md``.
 Cocogitto still checks commit subjects and can render the git changelog;
-it is a separate program from cogapp, so version stamps call
+it is a separate program from cogapp, so version updates call
 ``python -m cogapp``.
 
 The release date is the one in the ``## vX.Y.Z`` heading.
@@ -557,7 +557,7 @@ hand. Then run ``scripts/stamp-version.sh`` again.
 ``scripts/check_version_sot.sh`` fails while one of the files differs.
 
 ``scripts/check_version_sot.sh`` greps every copy of the version string and
-compares it to ``VERSION``. CI runs ``python -m cogapp --check`` on the stamp
+compares it to ``VERSION``. CI runs ``python -m cogapp --check`` on the versioned
 file list and that script. The ``cog`` executable is cocogitto, so the drift
 job does not call it.
 ``scripts/release-prep.sh X.Y.Z`` is the release path: it calls
@@ -577,7 +577,7 @@ Fast path (preferred):
     scripts/release-prep.sh X.Y.Z
     # review staged files, then:
     git commit -m "maint: bump to vX.Y.Z"
-    # push a branch, open PR → cargo-dist Release workflow runs dist plan
+    # push a branch, open PR -> cargo-dist Release workflow runs dist plan
     # merge PR to main, then:
     git checkout main && git pull
     git tag -s vX.Y.Z -m "vX.Y.Z"
@@ -656,7 +656,7 @@ archives (headers + ``libreadcon_core.{a,so}`` via ``cargo build --release --fea
 Initial PyPI setup (first release only)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-For the very first release, PyPI trusted publisher is not yet
+For the first release, PyPI trusted publisher is not yet
 configured. Publish manually:
 
 .. code:: shell
@@ -668,7 +668,7 @@ configured. Publish manually:
     uvx twine upload target/wheels/*
 
 
-Python ships **two** distributions from ``python_wheels.yml``:
+Python distributes **two** packages from ``python_wheels.yml``:
 
 .. table::
 
@@ -706,10 +706,10 @@ After this, all subsequent tagged releases auto-publish via OIDC.
 Adding new features
 -------------------
 
-Feature gates
+Feature flags
 ~~~~~~~~~~~~~
 
-Optional functionality is gated behind Cargo features:
+Optional functionality is controlled by Cargo features:
 
 .. table::
 
@@ -735,7 +735,7 @@ Adding a new binding
 1. Add the binding source under ``src/`` (e.g., ``src/python.rs``) or as
    a separate package (e.g., ``julia/ReadCon/``).
 
-2. Gate behind a feature flag if it adds dependencies.
+2. Place behind a feature flag if it adds dependencies.
 
 3. Add tests under ``tests/`` or the binding's own test directory.
 
@@ -746,7 +746,7 @@ Adding a new binding
 Updating the C header
 ~~~~~~~~~~~~~~~~~~~~~
 
-The C header ``include/readcon-core.h`` is the shipped ABI, the same
+The C header ``include/readcon-core.h`` is the distributed ABI, the same
 model as metatensor/metatomic. CMake, Meson, cargo-c, CI, and the
 cxx tarball MUST NOT run cbindgen. Edit the header (or optionally
 draft with ``scripts/regen-capi-headers.sh``) and commit it with the

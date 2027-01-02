@@ -37,7 +37,7 @@ lose the mask or the identity on the first rewrite.
     +--------------------------+----------------------------------------------------------------------------------------------------+
     | Optional sections        | Velocities, forces, energies, charges, spins, magmoms, displacements, spreads (v2/v3 ``sections``) |
     +--------------------------+----------------------------------------------------------------------------------------------------+
-    | Line-2 JSON              | ``con_spec_version``, ``energy``, ``neb_bead``, ``units``, …                                       |
+    | Line-2 JSON              | ``con_spec_version``, ``energy``, ``neb_bead``, ``units``, and others                              |
     +--------------------------+----------------------------------------------------------------------------------------------------+
 
 Saddle, dimer, and NEB pipelines already depend on that payload.
@@ -108,7 +108,7 @@ external property maps, impropers, and geometry-threshold minidialects are not
 on the selection surface: there is simply no data for them. Detail:
 ``chemfiles-explain.org`` (**What selection cannot see on CON**).
 
-Foreign formats (XYZ, PDB, …) enter through an **optional** conversion feature
+Foreign formats (XYZ, PDB, and others) enter through an **optional** conversion feature
 (Cargo ``chemfiles``, PyPI ``readcon-chemfiles``). Lean builds still expose the
 selection **symbols** but error clearly until that feature is linked. Docs for
 conversion live under ``docs/orgmode/chemfiles-*.org``; language APIs in
@@ -127,7 +127,7 @@ C, C, C, O, C, C (indices 0-5) gets written as five C atoms followed
 by one O atom. Without a persistent identity field, the original
 ordering vanishes after one read-write cycle.
 
-This matters for:
+It affects:
 
 - **NEB calculations**: interpolated images MUST maintain consistent
   atom ordering across the band. If atom ordering drifts, the
@@ -143,8 +143,8 @@ The ``atom_id`` field (column 5) stores the pre-grouping index,
 allowing exact reconstruction of the original ordering after any
 number of read-write cycles.
 
-Why JSON on line 2?
--------------------
+Why JSON in header line 2?
+--------------------------
 
 Line 2 was historically unused ("Time" or empty in eOn files). JSON
 provides:
@@ -161,7 +161,7 @@ provides:
 - **Provenance**: ``potential``, ``energy``, ``generator`` keys make files
   self-documenting.
 
-- **Backward compatibility**: pre-v2 files have non-JSON on line 2.
+- **Backward compatibility**: pre-v2 files have non-JSON in header line 2.
   The parser detects this (line 2 does not start with ``{``) and falls
   back to legacy mode (``spec_version = 1``).
 
@@ -173,7 +173,7 @@ optional mmap, and ``forward`` / ``forward_fast`` when you only need counts.
 CI: Cachegrind I-refs (``ci_cachegrind.yml``). PRs: Python ASV on one runner, memray peaks
 (``ci_benchmark.yml``, suite in ``benchmarks/``). Local peer scripts:
 ``benches/compare_readers.py``, ``multiformat_traj.py``, ``ase_traj_vs_con.py``,
-``h5md_vs_con.py``. How to re-run and what each gate means:
+``h5md_vs_con.py``. How to re-run and what each check means:
 :doc:`benchmarks`.
 
 Uncompressed files under 64 kibibytes (KiB) are read into memory, and larger ones can use the optional mmap.
@@ -255,10 +255,10 @@ Per-atom data uses declared ``sections``:
 
 - **Magnetic moments** (3-vector): ``magmoms``
 
-- **Displacement vectors** (3-vector, Angstrom, e.g. a normal mode):
+- **Displacement vectors** (3-vector, ångström, e.g. a normal mode):
   ``displacements``
 
-- **Spreads** (3-vector, Angstrom): ``spreads``, the root-mean-square
+- **Spreads** (3-vector, ångström): ``spreads``, the root-mean-square
   spread of each atom along x, y, z about its written coordinates; a
   standard deviation, 0 for a classical point
 
@@ -301,7 +301,7 @@ Writing through ``ConFrameWriter::from_path_gzip`` /
 ``from_path_gzip_with_precision`` or (with the ``zstd`` feature) the
 matching ``from_path_zstd`` constructors compresses output transparently.
 
-Force data adds three floats per atom (roughly 3× the coordinate payload
+Force data adds three floats per atom (roughly 3x the coordinate payload
 alone). Gzip and (with the ``zstd`` feature) zstd reduce on-disk size; measure
 on your trajectories rather than treating a single ratio as fixed.
 
@@ -464,7 +464,7 @@ It has hourglass bindings in Fortran, C, C++, Python, Julia and Rust, campaign s
 All of them share one interchange file and one API.
 
 On disk, the .con file is the checkpoint: the cell, the coordinates grouped by element, the constraints, ``atom_id``, optional sections and the JavaScript Object Notation (JSON) metadata.
-The library is worth using even from one code in one language, because the code then does not convert atoms, constraint masks, selections or energy fields itself.
+The library is worth using even from one code in one language; the code then does not convert atoms, constraint masks, selections or energy fields itself.
 
 .. table::
 
@@ -583,7 +583,7 @@ Source: `github.com/lode-org/readcon-db <https://github.com/lode-org/readcon-db>
 Where do large campaigns and many frames go?
 --------------------------------------------
 
-In this stack: **CON text** remains the structure contract; ``readcon-db`` is the
+In this stack: **CON text** remains the structure format; ``readcon-db`` is the
 LMDB corpus on top of it (indexes for energy / formula / section
 presence, content-hash dedup, multi-reader SWMR). Multi-frame CON files
 (optionally gzip/zstd) and ``iter_con`` / ``forward`` cover trajectory-style loads
